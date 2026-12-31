@@ -1,0 +1,116 @@
+#!/bin/bash
+# Run only on a macOS graphical runner with synthetic/public fixtures.
+set -euo pipefail
+work="$(mktemp -d)"
+pid=""
+report="$PWD/mac-smoke-report"
+mkdir -p "$report"
+cleanup() {
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+sw_vers
+uname -m
+sysctl -n hw.model hw.memsize hw.ncpu
+archive="dist/DT-Office-macOS-$(uname -m).zip"
+ditto -x -k "$archive" "$work"
+app="$work/DT-Office.app"
+bin="$app/Contents/MacOS/dt-office"
+codesign --verify --deep --strict "$app"
+file "$bin"
+du -sk "$app"
+stat -f '%z' "$archive"
+cat > "$work/window.swift" <<'SWIFT'
+import Foundation
+import CoreGraphics
+let pid = Int(CommandLine.arguments[1])!
+let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+for w in windows {
+    guard let owner = w[kCGWindowOwnerPID as String] as? Int, owner == pid,
+          let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+          let rect = w[kCGWindowBounds as String] as? [String: Any],
+          let width = rect["Width"] as? NSNumber, let height = rect["Height"] as? NSNumber,
+          width.doubleValue > 100, height.doubleValue > 100,
+          let id = w[kCGWindowNumber as String] as? NSNumber else { continue }
+    print(id)
+    exit(0)
+}
+exit(1)
+SWIFT
+swiftc "$work/window.swift" -o "$work/window"
+python3 - "$work/sample.pdf" <<'PY'
+import sys
+objects = [
+    b'<< /Type /Catalog /Pages 2 0 R >>',
+    b'<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>',
+    b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>',
+    b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+]
+for i in (1, 2):
+    stream = f'BT /F1 24 Tf 72 720 Td (Alpha smoke test - page {i}) Tj ET\n0.1 0.4 0.8 rg 72 550 120 80 re f\n'.encode()
+    objects.append(b'<< /Length '+str(len(stream)).encode()+b' >>\nstream\n'+stream+b'endstream')
+pdf = bytearray(b'%PDF-1.4\n')
+offsets = [0]
+for i, obj in enumerate(objects, 1):
+    offsets.append(len(pdf))
+    pdf += f'{i} 0 obj\n'.encode() + obj + b'\nendobj\n'
+xref = len(pdf)
+pdf += f'xref\n0 {len(offsets)}\n0000000000 65535 f \n'.encode()
+for x in offsets[1:]:
+    pdf += f'{x:010d} 00000 n \n'.encode()
+pdf += f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode()
+open(sys.argv[1], 'wb').write(pdf)
+PY
+run_case() {
+  local name="$1"
+  shift
+  local log="$report/$name.log" window="" elapsed=0
+  echo "=== $name ==="
+  "$bin" "$@" >"$log" 2>&1 &
+  pid=$!
+  for ((elapsed=1; elapsed<=25; elapsed++)); do
+    sleep 1
+    if ! kill -0 "$pid" 2>/dev/null; then
+      cat "$log"
+      echo "SMOKE: $name process exited before window creation" >&2
+      return 1
+    fi
+    if window="$("$work/window" "$pid")"; then break; fi
+  done
+  if [[ -z "$window" ]]; then
+    cat "$log"
+    echo "SMOKE: $name no visible app window within 25 seconds (runner display may be unavailable)" >&2
+    return 1
+  fi
+  echo "SMOKE: $name visible window after about $elapsed seconds (window $window)"
+  for interval in 2 10 18; do
+    sleep "$interval"
+    if ! kill -0 "$pid" 2>/dev/null; then cat "$log"; return 1; fi
+    echo "SMOKE: $name process snapshot (RSS KiB, CPU percent)"
+    ps -p "$pid" -o rss= -o %cpu=
+  done
+  if ! "$work/window" "$pid" >/dev/null; then
+    echo "SMOKE: $name lost its visible window" >&2
+    return 1
+  fi
+  screencapture -x -l "$window" "$report/$name.png" || echo "Screenshot unavailable"
+  if grep -E 'panicked at|fatal runtime error' "$log"; then return 1; fi
+  cat "$log"
+  echo "SMOKE: $name PASS (visible window persisted 30 seconds)"
+  kill "$pid"
+  wait "$pid" 2>/dev/null || true
+  pid=""
+}
+run_case home
+run_case pdf "$work/sample.pdf"
+if [[ -f rust/dt-sheets/tests/data/ha-long.xlsx ]]; then
+  cp rust/dt-sheets/tests/data/ha-long.xlsx "$work/sample.xlsx"
+  run_case sheets "$work/sample.xlsx"
+else
+  echo "SMOKE: public XLSX fixture not found"
+fi
