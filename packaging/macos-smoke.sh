@@ -114,3 +114,9 @@ if [[ -f rust/dt-sheets/tests/data/ha-long.xlsx ]]; then
 else
   echo "SMOKE: public XLSX fixture not found"
 fi
+python3 packaging/docx-smoke.py create "$work/sample.docx"
+DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
+  cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture
+python3 packaging/docx-smoke.py verify "$work/sample.docx" "$work/sample-edited.docx"
+run_case docs "$work/sample.docx"
+run_case docs_saved "$work/sample-edited.docx"

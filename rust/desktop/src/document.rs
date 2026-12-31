@@ -1,5 +1,5 @@
 use crate::ooxml::{self, Package};
-use crate::{pdf::PdfView, pdf_export};
+use crate::{pdf::PdfView, pdf_export, word::WordDoc};
 use ironcalc::{
     base::{Model, UserModel},
     export::save_xlsx_to_writer,
@@ -122,6 +122,7 @@ pub enum Content {
         source: Option<Package>,
         index: usize,
     },
+    Word(Box<WordDoc>),
     Grid(Box<Grid>),
     Pdf(Box<PdfView>),
 }
@@ -191,8 +192,9 @@ impl Document {
         let content = match ext.as_str() {
             "pdf" => Content::Pdf(Box::new(PdfView::new(bytes)?)),
             "xlsx" | "csv" => Content::Grid(Box::new(Grid::open(Some(&bytes), ext == "csv")?)),
-            "docx" | "pptx" => {
-                let (source, pages) = Package::open(bytes, ext == "pptx")?;
+            "docx" => Content::Word(Box::new(WordDoc::open(bytes)?)),
+            "pptx" => {
+                let (source, pages) = Package::open_slides(bytes)?;
                 Content::Text {
                     pages,
                     index: 0,
@@ -230,6 +232,7 @@ impl Document {
         }
         let bytes = match &mut self.content {
             Content::Text { pages, .. } => pdf_export::text_pdf(pages, self.ext == "pptx")?,
+            Content::Word(word) => pdf_export::text_pdf(&[word.body_text()], false)?,
             Content::Grid(grid) => pdf_export::grid_pdf(grid)?,
             Content::Pdf(_) => return Err("Tài liệu PDF ở chế độ chỉ đọc".into()),
         };
@@ -262,10 +265,14 @@ impl Document {
                 return Err("Tệp đã thay đổi bên ngoài. Hãy lưu thành bản mới.".into());
             }
         }
-        let dir = path.parent().ok_or("Thiếu thư mục lưu")?;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
         let file = tmp.as_file_mut();
         match &mut self.content {
+            Content::Word(word) => word.save(file)?,
             Content::Grid(g) => g.write(file, self.ext == "csv")?,
             Content::Pdf(_) => return Err("Tài liệu PDF ở chế độ chỉ đọc".into()),
             Content::Text { pages, source, .. } => {
@@ -299,7 +306,8 @@ impl Document {
             .to_string_lossy()
             .into_owned();
         self.dirty = false;
-        self.copy_only = false;
+        // Imported Word always writes a new version; never replace even a previous copy.
+        self.copy_only = matches!(self.content, Content::Word(_));
         Ok(())
     }
 }
@@ -332,20 +340,48 @@ mod tests {
             d.save(&p).unwrap();
             let bytes = fs::read(&p).unwrap();
             let mut opened = Document::open(2, &p).unwrap();
-            assert_eq!(text(&mut opened), text(&mut d));
-            text(&mut opened)[0] = "Thử nghiệm\n\nNội dung & 'dấu'".into();
-            assert!(opened.save(&p).is_err());
-            let copy = dir.path().join(format!("copy.{ext}"));
-            opened.save(&copy).unwrap();
-            assert_eq!(
-                text(&mut Document::open(3, &copy).unwrap()),
-                text(&mut opened)
-            );
+            if let Content::Word(word) = &mut opened.content {
+                assert_eq!(word.body_text(), "Đà Nẵng & Huế <2026>\n\nĐổi mới");
+                word.parts[0].paragraphs[0].runs[0].text = "Thử nghiệm".into();
+                word.parts[0].paragraphs[2].runs[0].text = "Nội dung & 'dấu'".into();
+                opened.dirty = true;
+                assert!(opened.save(&p).is_err());
+                let copy = dir.path().join("copy.docx");
+                opened.save(&copy).unwrap();
+                let saved = fs::read(&copy).unwrap();
+                assert!(!opened.dirty);
+                let Content::Word(reopened) = Document::open(3, &copy).unwrap().content else {
+                    panic!()
+                };
+                assert_eq!(reopened.body_text(), "Thử nghiệm\n\nNội dung & 'dấu'");
+                assert!(opened.copy_only);
+                assert!(opened.save(&copy).is_err());
+                assert_eq!(fs::read(&copy).unwrap(), saved);
+                let Content::Word(word) = &mut opened.content else {
+                    panic!()
+                };
+                word.parts[0].paragraphs[0].runs[0].text = "Không hợp lệ\nđoạn mới".into();
+                opened.dirty = true;
+                let failed = dir.path().join("failed.docx");
+                assert!(opened.save(&failed).is_err());
+                assert!(opened.dirty);
+                assert!(!failed.exists());
+            } else {
+                assert_eq!(text(&mut opened), text(&mut d));
+                text(&mut opened)[0] = "Thử nghiệm\n\nNội dung & 'dấu'".into();
+                assert!(opened.save(&p).is_err());
+                let copy = dir.path().join(format!("copy.{ext}"));
+                opened.save(&copy).unwrap();
+                assert_eq!(
+                    text(&mut Document::open(3, &copy).unwrap()),
+                    text(&mut opened)
+                );
+                text(&mut opened)[0].push_str("\nĐoạn mới");
+                let before = fs::read(&copy).unwrap();
+                assert!(opened.save(&copy).is_err());
+                assert_eq!(fs::read(&copy).unwrap(), before);
+            }
             assert_eq!(fs::read(&p).unwrap(), bytes);
-            text(&mut opened)[0].push_str("\nĐoạn mới");
-            let before = fs::read(&copy).unwrap();
-            assert!(opened.save(&copy).is_err());
-            assert_eq!(fs::read(&copy).unwrap(), before);
         }
     }
     #[test]

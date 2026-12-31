@@ -5,6 +5,7 @@ mod pdf;
 mod pdf_export;
 mod picker;
 mod view;
+mod word;
 use document::{Content, Document};
 use eframe::egui::{self, *};
 use picker::{Pick, Picker};
@@ -653,7 +654,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α");
+                        ui.weak("DT Office   /   Rust 2.0 α4");
                     });
                 });
             });

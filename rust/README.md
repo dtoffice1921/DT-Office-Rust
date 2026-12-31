@@ -16,6 +16,21 @@ cargo run --locked --manifest-path rust/Cargo.toml -p dt-sheets -- rust/dt-sheet
 
 Tệp ví dụ có ba trang tính, trong đó “Ghi chú” được ẩn. Trong giao diện, mở “Ngân sách”, chọn ô B2 và đổi 2 thành 3. Ô tổng D6 phải chuyển từ 53000000 sang 61000000. Kiểm tra Hoàn tác, Làm lại rồi lưu một bản sao và mở lại để đối chiếu.
 
+### Kiểm tra DOCX
+
+Bản DOCX nhập mở bằng trình sửa bảo toàn cấu trúc: mỗi trường nhập sửa đúng một thẻ chữ `w:t`. Chọn nội dung, đầu hoặc chân trang trong danh sách; bảng được nhận diện theo hàng/ô, chưa dựng lưới Word. Đoạn phức tạp chỉ đọc. Lưu bản sao mới, sau đó mở trong Word để đối chiếu bố cục.
+
+Bộ kiểm tra độc lập dùng Python chuẩn để tạo mẫu OOXML có bảng gộp, bảng lồng, hình, công thức, ngắt phần, đầu/chân trang và trường PAGE. Lệnh sau sửa thông qua `Document::save` và kiểm tra từng thành phần ZIP/định dạng XML:
+
+```sh
+python3 packaging/docx-smoke.py create /tmp/dt-input.docx
+DT_WORD_SMOKE_INPUT=/tmp/dt-input.docx DT_WORD_SMOKE_OUTPUT=/tmp/dt-edited.docx \
+  cargo test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture
+python3 packaging/docx-smoke.py verify /tmp/dt-input.docx /tmp/dt-edited.docx
+```
+
+Chọn tên đích mới mỗi lần. CI macOS chạy các lệnh trên và mở cả bản gốc/bản sửa bằng app đóng gói.
+
 ### Kiểm tra PDF
 
 Mở một tệp PDF nhiều trang từ hộp chọn tệp hoặc truyền đường dẫn cho ứng dụng. Chuyển trang, thu phóng, đóng tab và kiểm tra lỗi tệp hỏng. Tệp PDF chỉ đọc; tệp xuất từ Office phải có tên mới. Nội dung tiếng Việt và các giá trị tính toán được kiểm tra bằng bộ kiểm thử Rust. Có thể xuất mẫu để đối chiếu với trình đọc PDF độc lập:

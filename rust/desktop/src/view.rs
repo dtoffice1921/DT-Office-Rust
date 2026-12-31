@@ -197,6 +197,10 @@ pub fn document(ctx: &Context, d: &mut Document, zoom: f32, sidebar: bool) -> Re
         pdf.show(ctx, id, zoom);
         return Ok(());
     }
+    if let Content::Word(word) = &mut d.content {
+        word_view(ctx, word, id, zoom, &mut d.dirty);
+        return Ok(());
+    }
     let Content::Text {
         pages,
         index,
@@ -381,4 +385,67 @@ pub fn document(ctx: &Context, d: &mut Document, zoom: f32, sidebar: bool) -> Re
             });
         });
     Ok(())
+}
+
+// Each field maps to one original Word text node, not to a flattened line.
+// This avoids moving content across cells, paragraphs or formatting runs.
+fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32, dirty: &mut bool) {
+    const PER_PAGE: usize = 30;
+    CentralPanel::default().show(ctx, |ui| {
+        ui.heading("Docs · Chỉnh sửa bảo toàn tệp gốc");
+        ui.weak("Tách từng đoạn chữ theo định dạng gốc; giữ nguyên bảng, ảnh, công thức, ngắt phần và các thành phần chưa hỗ trợ. Đây chưa phải chế độ bố cục Word.");
+        if let Some(reason) = &word.locked_reason {
+            ui.colored_label(Color32::from_rgb(190, 110, 30), reason);
+        }
+        let mut selected=word.part_index;
+        ComboBox::from_id_salt(("word-part", id)).selected_text(&word.parts[selected].title).show_ui(ui, |ui| {
+            for (i, part) in word.parts.iter().enumerate() {
+                ui.selectable_value(&mut selected, i, &part.title);
+            }
+        });
+        if selected != word.part_index {
+            word.part_index=selected;
+            word.page=0;
+        }
+        let part=&mut word.parts[word.part_index];
+        let count=part.paragraphs.len();
+        let total=count.div_ceil(PER_PAGE).max(1);
+        word.page=word.page.min(total-1);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(word.page>0,Button::new("‹ Trước")).clicked(){word.page-=1;}
+            ui.label(format!("Nhóm {}/{} · {} đoạn",word.page+1,total,count));
+            if ui.add_enabled(word.page+1<total,Button::new("Sau ›")).clicked(){word.page+=1;}
+            let locked=part.paragraphs.iter().filter(|p|!p.editable()).count();
+            ui.weak(format!("{locked} đoạn giữ nguyên"));
+        });
+        ui.separator();
+        let start=word.page*PER_PAGE;
+        let end=(start+PER_PAGE).min(count);
+        let locked=word.locked_reason.is_some();
+        ScrollArea::vertical().id_salt(("word-rows",id,word.part_index,word.page)).show(ui, |ui|{
+            if count==0{ui.weak("Không có đoạn chỉnh sửa; phần gốc vẫn được giữ nguyên.");}
+            for (offset,p) in part.paragraphs[start..end].iter_mut().enumerate(){
+                let idx=start+offset;
+                ui.push_id((id,word.part_index,idx), |ui|{
+                    ui.group(|ui|{
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui|{
+                            ui.weak(format!("Đoạn {}",idx+1));
+                            if !p.location.is_empty(){ui.label(&p.location);}
+                        });
+                        if locked || !p.editable(){
+                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");
+                            let plain=p.plain();
+                            if !plain.is_empty(){ui.label(RichText::new(plain).size(15.0*zoom));}
+                        }else{
+                            if p.runs.len()>1{ui.label(RichText::new(p.plain()).size(15.0*zoom));ui.weak("Các mảnh chữ/định dạng gốc:");}
+                            for (n,run) in p.runs.iter_mut().enumerate(){
+                                if ui.add(TextEdit::singleline(&mut run.text).id_salt(("word-run",n)).desired_width(f32::INFINITY).font(FontId::proportional(16.0*zoom))).changed(){*dirty=true;}
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    });
 }
