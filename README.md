@@ -1,3 +1,13 @@
+# DT Office Rust
+
+Dự án phát triển DT Office 2.0 bằng Rust, khởi đầu từ mã nguồn mở 1.1.9. [Hướng dẫn chạy và kiểm thử](rust/README.md) · [Phạm vi mã nguồn](PUBLIC-SOURCE.md)
+
+Bản thử nghiệm hiện có công cụ đọc thông tin XLSX và một bản mẫu giao diện độc lập. Các liên kết tải xuống bên dưới thuộc ứng dụng 1.x.
+
+![Giao diện đề xuất cho DT Office 2.0](rust/prototype/Docs.png)
+
+## DT Office 1.1.9
+
 <p align="center">
   <a href="https://github.com/dtoffice1921/DT-Office">
     <picture>

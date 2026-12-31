@@ -1,0 +1,3 @@
+[workspace]
+members = ["dt-sheets"]
+resolver = "3"

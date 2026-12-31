@@ -1,0 +1,1 @@
+{"name":"dt-office-design","version":"0.1.0","private":true,"scripts":{"build":"node build.cjs"},"dependencies":{"lucide":"1.8.0"}}
