@@ -1,0 +1,420 @@
+/**
+ * Shared launcher for Electron E2E tests.
+ *
+ * Each test boots the built shell (`apps/shell/out`) against a scratch
+ * userData dir (via DTOFFICE_USER_DATA) so runs never touch real settings
+ * and never collide with a running install's single-instance lock.
+ * Build first: `npm run build:all`.
+ */
+import {
+  _electron as electron,
+  expect,
+  type ElectronApplication,
+  type Page,
+} from '@playwright/test'
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import http from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createRequire } from 'node:module'
+import { createServer } from 'node:net'
+
+export const SHELL_DIR = resolve(__dirname, '../apps/shell')
+export const ARTIFACTS_DIR = resolve(__dirname, 'artifacts')
+
+const SHELL_MAIN = join(SHELL_DIR, 'out/main/index.js')
+
+interface LaunchOptions {
+  /** reuse a previous scratch dir to simulate a second launch */
+  userDataDir?: string
+  /** UI language override (DTOFFICE_LANG); defaults to English for stable assertions */
+  lang?: string
+  /** pre-seed app-settings.json with onboardingSeen=true to start at the home screen */
+  onboardingSeen?: boolean
+  /** extra app-settings.json keys (e.g. defaultSaveDir) written before launch */
+  settings?: Record<string, unknown>
+  /** subdir of e2e/artifacts to store this launch's video in */
+  videoDir: string
+  /** absolute document path passed as argv, opened in an editor tab on launch */
+  openFile?: string
+  /** extra environment variables for the launched app */
+  env?: Record<string, string>
+}
+
+export interface LaunchedApp {
+  app: ElectronApplication
+  page: Page
+  userDataDir: string
+}
+
+export async function launchShell(options: LaunchOptions): Promise<LaunchedApp> {
+  if (!existsSync(SHELL_MAIN)) {
+    throw new Error(`Missing build output at ${SHELL_MAIN} — run \`npm run build:all\` first`)
+  }
+  const userDataDir = options.userDataDir ?? (await mkdtemp(join(tmpdir(), 'genoffice-e2e-')))
+  if (options.onboardingSeen || options.settings) {
+    await writeFile(
+      join(userDataDir, 'app-settings.json'),
+      JSON.stringify({
+        ...(options.onboardingSeen ? { onboardingSeen: true } : {}),
+        ...options.settings,
+      }),
+    )
+  }
+  const require = createRequire(join(SHELL_DIR, 'package.json'))
+  const executablePath = require('electron') as unknown as string
+  // ELECTRON_RUN_AS_NODE (set by VS Code/CI hosts) would boot Electron as
+  // plain Node with no windows — strip it so the app always starts as an app
+  const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...hostEnv } = process.env
+  // Linux CI runners restrict unprivileged user namespaces (no usable SUID
+  // sandbox) and run under xvfb without GPU — without these the window opens
+  // but the renderer never loads. The suite drives trusted local builds only.
+  // Switches go before the app path so Chromium is guaranteed to consume them
+  // and they never leak into the argv the app parses for documents to open.
+  const args: string[] = []
+  if (process.platform === 'linux') args.push('--no-sandbox', '--disable-gpu')
+  args.push(SHELL_DIR)
+  if (options.openFile) args.push(options.openFile)
+  const app = await electron.launch({
+    executablePath,
+    args,
+    env: {
+      ...hostEnv,
+      DTOFFICE_USER_DATA: userDataDir,
+      DTOFFICE_SKIP_EXTERNAL_CACHE: '1',
+      DTOFFICE_LANG: options.lang ?? 'en',
+      ...(options.env ?? {}),
+      ...(process.platform === 'linux' ? { ELECTRON_DISABLE_SANDBOX: '1' } : {}),
+    },
+    // Playwright's Electron screencast wedges the page CDP session on Linux
+    // (page.url() stays empty, no lifecycle events, evaluate hangs) — record
+    // only where it works
+    recordVideo:
+      process.platform === 'linux'
+        ? undefined
+        : {
+            dir: join(ARTIFACTS_DIR, options.videoDir),
+            size: { width: 1280, height: 800 },
+          },
+  })
+  const page = await app.firstWindow()
+  await waitForDocumentReady(app, page)
+  return { app, page, userDataDir }
+}
+
+/**
+ * Playwright can attach to the Electron window mid-navigation and miss the
+ * load lifecycle events entirely (Linux timing) — waitForLoadState then hangs
+ * on a page that is actually loaded. Polling through evaluate uses the live
+ * CDP session instead of the missed events.
+ */
+async function waitForDocumentReady(
+  app: ElectronApplication,
+  page: Page,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    // the pre-navigation about:blank document also reports readyState complete
+    const ready = await page
+      .evaluate(() =>
+        document.readyState !== 'loading' && window.location.href !== 'about:blank'
+          ? document.readyState
+          : null,
+      )
+      .catch(() => null)
+    if (ready) return
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  // process list tells renderer-spawn failures apart from slow loads
+  const diag = await app
+    .evaluate(({ app: electronApp, BrowserWindow }) => ({
+      processes: electronApp.getAppMetrics().map((m) => m.type),
+      contents: BrowserWindow.getAllWindows().map((w) => w.webContents.getURL()),
+    }))
+    .catch((e) => String(e))
+  throw new Error(`Shell window never loaded (url: ${page.url()}, diag: ${JSON.stringify(diag)})`)
+}
+
+/**
+ * Close the app and return the recorded video path for the given page.
+ *
+ * Open editor tabs trigger a native Save/Don't Save/Cancel dialog on close,
+ * which would block app.close() forever — stub the dialog to answer
+ * "Don't Save" (button index 1) so shutdown stays unattended. If close still
+ * hangs, force-kill the process after 20s and wait for close to finish.
+ */
+export async function closeAndSaveVideo(
+  launched: LaunchedApp,
+  name: string,
+): Promise<string | undefined> {
+  const video = launched.page.video()
+  await launched.app
+    .evaluate(({ dialog }) => {
+      dialog.showMessageBox = (async () => ({
+        response: 1,
+        checkboxChecked: false,
+      })) as typeof dialog.showMessageBox
+    })
+    .catch(() => {})
+  const child = launched.app.process()
+  const killTimer = setTimeout(() => {
+    // SIGTERM can enter Electron's graceful quit path and leave it alive.
+    // child.killed only means a signal was sent, not that the process exited.
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+  }, 20_000)
+  try {
+    await launched.app.close()
+  } finally {
+    clearTimeout(killTimer)
+  }
+  if (!video) return undefined
+  const target = join(ARTIFACTS_DIR, 'videos', `${name}.webm`)
+  try {
+    await video.saveAs(target)
+    return target
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Open Settings on its AI pages the way an assistant pane does. While the AI
+ * entries are hidden, Settings opened from the sidebar does not list them.
+ */
+export async function openAiSettings({ app, page }: LaunchedApp): Promise<void> {
+  await app.evaluate(({ webContents }, url) => {
+    for (const wc of webContents.getAllWebContents())
+      if (wc.getURL() === url) wc.send('home:open-settings', { section: 'aiModel' })
+  }, page.url())
+  await expect(page.locator('.set-nav-item.active')).toBeVisible()
+}
+
+export function screenshotPath(name: string): string {
+  return join(ARTIFACTS_DIR, 'screenshots', `${name}.png`)
+}
+
+/**
+ * Wait for a page whose URL contains `urlPart` (e.g. an editor WebContentsView).
+ * Checks windows that already exist before listening, so it never races the
+ * view being created between launch and the first waitForEvent call.
+ */
+export async function waitForPageWithUrl(
+  app: ElectronApplication,
+  urlPart: string,
+  timeoutMs = 30_000,
+): Promise<Page> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    for (const candidate of app.windows()) {
+      if (candidate.url().includes(urlPart)) return candidate
+      // page.url() stays empty when attach raced navigation; ask the document
+      const href = await candidate.evaluate(() => window.location.href).catch(() => '')
+      if (href.includes(urlPart)) return candidate
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error(`No window with URL containing "${urlPart}"`)
+    await app.waitForEvent('window', { timeout: Math.min(remaining, 1_000) }).catch(() => {})
+  }
+}
+
+/**
+ * Turns the Docs ruler on unless it already is. The ruler is on by default but
+ * renders a few hundred ms after the editor is ready, so probing `.ruler`
+ * visibility races it (and a click then hides it). The View tab's Ruler button
+ * carries the preference from the first render, so decide from that.
+ */
+export async function ensureDocsRuler(page: Page): Promise<void> {
+  await page.locator('.ribbon-tab', { hasText: /^View$/ }).click()
+  const toggle = page.getByRole('button', { name: 'Ruler', exact: true })
+  await expect(toggle).toBeEnabled()
+  if (!/\bactive\b/.test((await toggle.getAttribute('class')) ?? '')) await toggle.click()
+  await expect(toggle).toHaveClass(/\bactive\b/)
+  await expect(page.locator('.ruler')).toBeVisible()
+}
+
+// Below the ephemeral range: an outbound connection could otherwise take the probed port before the app listens.
+export async function freeMcpPort(): Promise<number> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const port = 20000 + Math.floor(Math.random() * 12000)
+    const free = await new Promise<boolean>((resolve) => {
+      const server = createServer()
+      server.once('error', () => resolve(false))
+      server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)))
+    })
+    if (free) return port
+  }
+  throw new Error('no free port found below the ephemeral range')
+}
+
+export interface McpRawResponse {
+  status: number
+  headers: http.IncomingHttpHeaders
+  body: string
+}
+
+export interface McpParsedResponse {
+  status: number
+  headers: http.IncomingHttpHeaders
+  body: unknown
+}
+
+export function parseMcpBody(text: string): unknown {
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed)
+    } catch {
+      return trimmed
+    }
+  }
+  const out: unknown[] = []
+  for (const line of trimmed.split('\n')) {
+    if (!line.startsWith('data: ')) continue
+    try {
+      out.push(JSON.parse(line.slice(6)))
+    } catch {
+      /* endpoint/heartbeat line */
+    }
+  }
+  return out.length === 1 ? out[0] : out
+}
+
+/** Read the shell MCP server's persisted Bearer token from `<userDataDir>/mcp-token`. */
+export async function readMcpToken(userDataDir: string, timeoutMs = 20_000): Promise<string> {
+  const tokenPath = join(userDataDir, 'mcp-token')
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      const value = (await readFile(tokenPath, 'utf8')).trim()
+      if (value) return value
+    } catch {
+      /* wait for shell startup to write mcp-token */
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for MCP Bearer token at ${tokenPath}`)
+    }
+    await new Promise((r) => setTimeout(r, 150))
+  }
+}
+
+export async function waitForMcpHealth(port: number, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      const ok = await new Promise<boolean>((resolve) => {
+        const req = http.get({ hostname: '127.0.0.1', port, path: '/health' }, (res) => {
+          res.resume()
+          resolve(res.statusCode === 200)
+        })
+        req.on('error', () => resolve(false))
+      })
+      if (ok) return
+    } catch {
+      /* retry */
+    }
+    if (Date.now() > deadline) throw new Error('MCP server never became healthy')
+    await new Promise((r) => setTimeout(r, 250))
+  }
+}
+
+export function postMcpRaw(
+  port: number,
+  sessionId: string | null,
+  payload: unknown,
+  token: string,
+): Promise<McpRawResponse> {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(payload)
+    const headers: Record<string, string | number> = {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(data),
+      Accept: 'application/json, text/event-stream',
+      Authorization: `Bearer ${token}`,
+    }
+    if (sessionId) headers['Mcp-Session-Id'] = sessionId
+    const req = http.request(
+      { hostname: '127.0.0.1', port, path: '/mcp', method: 'POST', headers },
+      (res) => {
+        let text = ''
+        res.on('data', (c) => (text += c))
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text }),
+        )
+      },
+    )
+    req.on('error', reject)
+    req.write(data)
+    req.end()
+  })
+}
+
+export async function postMcpParsed(
+  port: number,
+  sessionId: string | null,
+  payload: unknown,
+  token: string,
+): Promise<McpParsedResponse> {
+  const res = await postMcpRaw(port, sessionId, payload, token)
+  return { status: res.status, headers: res.headers, body: parseMcpBody(res.body) }
+}
+
+/**
+ * Wait for /health, read the Bearer token from `<userDataDir>/mcp-token`,
+ * perform the Streamable HTTP MCP handshake, and return a `tools/call` helper.
+ */
+export async function connectMcpSession(
+  port: number,
+  userDataDir: string,
+): Promise<
+  (name: string, args: Record<string, unknown>) => Promise<{ isError: boolean; text: string }>
+> {
+  await waitForMcpHealth(port)
+  const token = await readMcpToken(userDataDir)
+  const init = await postMcpParsed(
+    port,
+    null,
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'e2e', version: '1.0' },
+      },
+    },
+    token,
+  )
+  if (init.status !== 200) {
+    throw new Error(`MCP initialize failed with HTTP ${init.status}: ${JSON.stringify(init.body)}`)
+  }
+  const sessionId = String(init.headers['mcp-session-id'] ?? '')
+  if (!sessionId) throw new Error('MCP initialize did not return mcp-session-id')
+  await postMcpParsed(
+    port,
+    sessionId,
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    token,
+  )
+  return async (name: string, args: Record<string, unknown>) => {
+    const res = await postMcpParsed(
+      port,
+      sessionId,
+      {
+        jsonrpc: '2.0',
+        id: Math.floor(Math.random() * 1e6),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      },
+      token,
+    )
+    const body = res.body as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> }
+    }
+    const text = body?.result?.content?.map((c) => c.text ?? '').join('') ?? ''
+    return { isError: body?.result?.isError === true, text }
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "name": "dtoffice",
+  "productName": "DTOffice",
+  "version": "1.1.9",
+  "private": true,
+  "description": "AI-native office suite (docs, sheets, slides, pdf, markdown, html)",
+  "author": "Van Loi Nguyen",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.12.0",
+    "npm": ">=10"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dtoffice1921/DT-Office.git"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "postinstall": "install-electron",
+    "format": "node tools/format-changed.mjs --write",
+    "format:check": "node tools/format-changed.mjs --check",
+    "check:theme-colors": "node tools/check-theme-colors.mjs",
+    "check:inline-rules": "node tools/check-inline-rules.mjs",
+    "check:font-metrics-provenance": "node tools/check-font-metrics-provenance.mjs",
+    "check:generated-fonts": "node tools/check-generated-fonts.mjs",
+    "check:word-truths": "node tools/truths-coverage.mjs --check",
+    "check:english-comments": "node tools/check-english-comments.mjs",
+    "check:skill-version": "node tools/check-skill-version.mjs",
+    "check:help-langs": "node tools/check-help-langs.mjs",
+    "check:tooling-versions": "node tools/check-workspace-tooling-versions.mjs",
+    "check:build": "npm run build:all && node scripts/check-renderer-bundles.mjs",
+    "check:build:cli": "npm run build -w @dtoffice/cli",
+    "lint": "eslint .",
+    "fixtures": "npm run fixtures -w @dtoffice/docx-engine",
+    "test": "npm run test -w @dtoffice/i18n && npm run test -w @dtoffice/electron-utils && npm run test -w @dtoffice/font-metrics && npm run test -w @dtoffice/zip-gate && npm run test -w @dtoffice/docx-engine && npm run test -w @dtoffice/odf2ooxml && npm run test -w @dtoffice/pdf2docx && npm run test -w @dtoffice/html2docx && npm run test -w @dtoffice/compound-file && npm run test -w @dtoffice/doc2docx && npm run test -w @dtoffice/hwp2docx && npm run test -w @dtoffice/ppt2pptx && npm run test -w @dtoffice/file-parse && npm run test -w @dtoffice/pptx-engine && npm run test -w @dtoffice/xlsx-gateway && npm run test -w @dtoffice/pptx-ops && npm run test -w @dtoffice/pptx-render && npm run test -w @dtoffice/pipelines && npm run test -w @dtoffice/ai-search && npm run test -w @dtoffice/agent-core && npm run test -w @dtoffice/ai-provider && npm run test -w @dtoffice/project-store && npm run test -w @dtoffice/cli && npm run test -w @dtoffice/ui && npm run test -w @dtoffice/docs && npm run test -w @dtoffice/sheets && npm run test -w @dtoffice/shell && npm run test -w @dtoffice/slides && npm run test -w @dtoffice/pdf && npm run test -w @dtoffice/markdown && npm run test -w @dtoffice/html",
+    "typecheck": "npm run typecheck -w @dtoffice/i18n && npm run typecheck -w @dtoffice/electron-utils && npm run typecheck -w @dtoffice/font-metrics && npm run typecheck -w @dtoffice/zip-gate && npm run typecheck -w @dtoffice/docx-engine && npm run typecheck -w @dtoffice/odf2ooxml && npm run typecheck -w @dtoffice/pdf2docx && npm run typecheck -w @dtoffice/html2docx && npm run typecheck -w @dtoffice/compound-file && npm run typecheck -w @dtoffice/doc2docx && npm run typecheck -w @dtoffice/hwp2docx && npm run typecheck -w @dtoffice/ppt2pptx && npm run typecheck -w @dtoffice/file-parse && npm run typecheck -w @dtoffice/pptx-engine && npm run typecheck -w @dtoffice/xlsx-gateway && npm run typecheck -w @dtoffice/pptx-ops && npm run typecheck -w @dtoffice/pptx-render && npm run typecheck -w @dtoffice/pipelines && npm run typecheck -w @dtoffice/ai-search && npm run typecheck -w @dtoffice/agent-core && npm run typecheck -w @dtoffice/ai-provider && npm run typecheck -w @dtoffice/project-store && npm run typecheck -w @dtoffice/cli && npm run typecheck -w @dtoffice/ui && npm run typecheck -w @dtoffice/docs && npm run typecheck -w @dtoffice/sheets && npm run typecheck -w @dtoffice/shell && npm run typecheck -w @dtoffice/slides && npm run typecheck -w @dtoffice/pdf && npm run typecheck -w @dtoffice/markdown && npm run typecheck -w @dtoffice/html",
+    "predev": "node tools/build-stale-preloads.mjs",
+    "dev": "concurrently -k -n docs,sheets,slides,pdf,markdown,html,shell -c blue,green,yellow,red,cyan,white,magenta \"npm run dev:renderer -w @dtoffice/docs\" \"npm run dev:renderer -w @dtoffice/sheets\" \"npm run dev:renderer -w @dtoffice/slides\" \"npm run dev:renderer -w @dtoffice/pdf\" \"npm run dev:renderer -w @dtoffice/markdown\" \"npm run dev:renderer -w @dtoffice/html\" \"cross-env DOCS_RENDERER_URL=http://localhost:5173 SHEETS_RENDERER_URL=http://localhost:5174 SLIDES_RENDERER_URL=http://localhost:5175 PDF_RENDERER_URL=http://localhost:5176 MARKDOWN_RENDERER_URL=http://localhost:5177 HTML_RENDERER_URL=http://localhost:5178 npm run dev -w @dtoffice/shell\"",
+    "dev:docs": "npm run dev -w @dtoffice/docs",
+    "build": "npm run build -w @dtoffice/docs",
+    "build:all": "npm run build -w @dtoffice/docs && npm run build -w @dtoffice/sheets && npm run build -w @dtoffice/slides && npm run build -w @dtoffice/pdf && npm run build -w @dtoffice/markdown && npm run build -w @dtoffice/html && npm run build -w @dtoffice/cli && npm run build -w @dtoffice/shell",
+    "shell": "npm run build:all && electron apps/shell",
+    "test:e2e": "playwright test --config e2e/playwright.config.ts",
+    "notices": "node tools/gen-third-party-notices.mjs",
+    "licenses": "node tools/check-licenses.mjs",
+    "dist:mac": "npm run notices && npm run build:all && npm run native:build:universal -w @dtoffice/sheets && npm run dist:mac -w @dtoffice/shell",
+    "release": "npm run notices && npm run build:all && npm run native:build:universal -w @dtoffice/sheets && npm run release -w @dtoffice/shell",
+    "release:win": "npm run notices && npm run build:all && npm run native:build:win -w @dtoffice/sheets && npm run release:win -w @dtoffice/shell",
+    "release:all": "npm run notices && npm run build:all && npm run native:build:universal -w @dtoffice/sheets && npm run native:build:win -w @dtoffice/sheets && npm run release:all -w @dtoffice/shell",
+    "dist:win": "npm run notices && npm run build:all && npm run native:build:win -w @dtoffice/sheets && npm run dist:win -w @dtoffice/shell",
+    "dist:linux": "npm run notices && npm run build:all && npm run dist:linux -w @dtoffice/shell"
+  },
+  "overrides": {
+    "nanoid@3": "^3.3.17",
+    "nanoid@5": "^5.1.16",
+    "katex": "^0.18.2",
+    "electron-updater": {
+      "semver": "^7.8.6"
+    },
+    "semver@7": "^7.8.6",
+    "minimatch@9": "^11.0.31",
+    "minimatch@10": "^11.0.31",
+    "tar": "^8.2.3",
+    "node-forge": "^1.7.0",
+    "image-size": "^2.4.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.61.1",
+    "acorn": "^8.18.0",
+    "concurrently": "^9.2.5",
+    "cross-env": "^10.1.0",
+    "esbuild": "^0.25.12",
+    "eslint": "^10.8.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.8.0",
+    "pixelmatch": "^7.2.0",
+    "playwright-core": "^1.61.1",
+    "pngjs": "^7.0.0",
+    "prettier": "^3.9.6",
+    "typescript-eslint": "^8.65.0"
+  }
+}
