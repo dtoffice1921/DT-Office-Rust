@@ -26,9 +26,17 @@ for pkg in data["packages"]:
         ("license", "copying", "copyright", "notice", "licence")) and p.is_file()]
     if name == "epaint_default_fonts":
         files.extend((root / "fonts").glob("*.txt"))
-    for f in sorted(files):
+    # Hayro bundles standard PDF fonts, Adobe CMaps and color profiles;
+    # Krilla includes ICC assets. Their notices are under nested asset folders.
+    if name.startswith("hayro-") or name == "krilla":
+        for subdir in ("assets", "icc", "fonts"):
+            files.extend(p for p in (root / subdir).rglob("*")
+                         if p.is_file() and ("license" in p.name.lower()
+                             or p.name.lower().startswith(
+                                 ("copying", "copyright", "notice", "licence"))))
+    for f in sorted(set(files)):
         text = f.read_text(encoding="utf-8", errors="replace").strip()
-        texts.setdefault(text, []).append(f"{name} {version} / {f.name}")
+        texts.setdefault(text, []).append(f"{name} {version} / {f.relative_to(root)}")
 with Path(sys.argv[1]).open("w",encoding="utf-8") as out:
     print("DT Office — dependency information and included notices", *index, sep="\n", file=out)
     for text, sources in texts.items():

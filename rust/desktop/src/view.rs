@@ -193,6 +193,10 @@ fn grid(ui: &mut Ui, g: &mut Grid, dirty: &mut bool) -> Result<(), String> {
 }
 pub fn document(ctx: &Context, d: &mut Document, zoom: f32, sidebar: bool) -> Result<(), String> {
     let id = d.id;
+    if let Content::Pdf(pdf) = &mut d.content {
+        pdf.show(ctx, id, zoom);
+        return Ok(());
+    }
     let Content::Text {
         pages,
         index,

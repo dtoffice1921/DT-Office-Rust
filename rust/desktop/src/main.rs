@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod document;
 mod ooxml;
+mod pdf;
+mod pdf_export;
 mod picker;
 mod view;
 use document::{Content, Document};
@@ -13,7 +15,7 @@ const ORANGE: Color32 = Color32::from_rgb(209, 86, 42);
 fn color(ext: &str) -> Color32 {
     match ext {
         "xlsx" | "csv" => GREEN,
-        "pptx" => ORANGE,
+        "pptx" | "pdf" => ORANGE,
         _ => BLUE,
     }
 }
@@ -21,6 +23,7 @@ fn label(ext: &str) -> &'static str {
     match ext {
         "xlsx" | "csv" => "Sheets",
         "pptx" => "Slides",
+        "pdf" => "PDF",
         "md" => "Markdown",
         "html" => "HTML",
         "txt" => "Văn bản",
@@ -46,6 +49,7 @@ struct Office {
     night: bool,
     zoom: f32,
     picker: Option<Picker>,
+    exporting_pdf: bool,
     directory: PathBuf,
     close: Option<usize>,
     quitting: bool,
@@ -94,6 +98,7 @@ impl Office {
             night: false,
             zoom: 1.,
             picker: None,
+            exporting_pdf: false,
             directory: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             close: None,
             quitting: false,
@@ -184,11 +189,17 @@ impl Office {
         }
     }
     fn browse(&mut self) {
+        self.exporting_pdf = false;
         self.picker = Some(Picker::new(false, self.directory.clone(), String::new()))
     }
     fn save(&mut self, as_new: bool) {
         let Some(i) = self.current else { return };
         let doc = &mut self.docs[i];
+        if doc.ext == "pdf" {
+            self.notice = "Tài liệu PDF ở chế độ chỉ đọc".into();
+            return;
+        }
+        self.exporting_pdf = false;
         if as_new || doc.path.is_none() || doc.copy_only {
             let name = if doc.path.is_some() {
                 format!(
@@ -203,6 +214,32 @@ impl Office {
         } else {
             let p = doc.path.clone().unwrap();
             self.save_to(p)
+        }
+    }
+    fn export_pdf(&mut self) {
+        let Some(i) = self.current else { return };
+        let doc = &self.docs[i];
+        if doc.ext == "pdf" {
+            return;
+        }
+        let stem = doc
+            .title
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(&doc.title);
+        self.exporting_pdf = true;
+        self.picker = Some(Picker::new(
+            true,
+            self.directory.clone(),
+            format!("{stem}.pdf"),
+        ));
+    }
+    fn export_pdf_to(&mut self, p: PathBuf) {
+        if let Some(i) = self.current {
+            match self.docs[i].export_pdf(&p) {
+                Ok(()) => self.notice = "Đã xuất PDF nội dung; tài liệu gốc không thay đổi".into(),
+                Err(e) => self.notice = e,
+            }
         }
     }
     fn save_to(&mut self, p: PathBuf) {
@@ -245,9 +282,12 @@ impl Office {
         if let Some(p) = &mut self.picker {
             if let Some(event) = p.show(ctx) {
                 let save = p.save;
+                let exporting_pdf = std::mem::take(&mut self.exporting_pdf);
                 self.picker = None;
                 if let Pick::Path(path) = event {
-                    if save {
+                    if save && exporting_pdf {
+                        self.export_pdf_to(path)
+                    } else if save {
                         self.save_to(path)
                     } else {
                         self.open(path)
@@ -473,7 +513,7 @@ impl Office {
                                         });
                                 }
                                 ui.menu_button("+  Mới", |ui| {
-                                    for ext in document::FORMATS {
+                                    for ext in document::CREATABLE_FORMATS {
                                         if ui.button(format!("{}   .{}", label(ext), ext)).clicked()
                                         {
                                             self.new(ext);
@@ -508,19 +548,24 @@ impl Office {
                     ui.horizontal_wrapped(|ui| {
                         let ext = self.docs[i].ext.clone();
                         let hue = color(&ext);
-                        if button(
-                            ui,
-                            if self.docs[i].copy_only {
-                                "Lưu bản sao"
-                            } else {
-                                "Lưu"
-                            },
-                            hue,
-                        ) {
-                            self.save(false)
-                        }
-                        if ui.button("Lưu thành…").clicked() {
-                            self.save(true)
+                        if ext != "pdf" {
+                            if button(
+                                ui,
+                                if self.docs[i].copy_only { "Lưu bản sao" } else { "Lưu" },
+                                hue,
+                            ) {
+                                self.save(false)
+                            }
+                            if ui.button("Lưu thành…").clicked() {
+                                self.save(true)
+                            }
+                            if ui.button("Xuất PDF…")
+                                .on_hover_text("Xuất nội dung dạng chữ/bảng cơ bản; chưa giữ bố cục, hình ảnh và biểu đồ Office")
+                                .clicked() {
+                                self.export_pdf()
+                            }
+                        } else {
+                            ui.weak("PDF chỉ đọc");
                         }
                         ui.separator();
                         let doc = &mut self.docs[i];
@@ -529,15 +574,13 @@ impl Office {
                                 self.notice = e
                             }
                         } else {
-                            ui.toggle_value(
-                                &mut self.side,
-                                if ext == "pptx" {
-                                    "Trang chiếu"
-                                } else {
-                                    "Mục lục"
-                                },
-                            );
-                            ui.separator();
+                            if ext != "pdf" {
+                                ui.toggle_value(
+                                    &mut self.side,
+                                    if ext == "pptx" { "Trang chiếu" } else { "Mục lục" },
+                                );
+                                ui.separator();
+                            }
                             if ui.button("−").clicked() {
                                 self.zoom = (self.zoom - 0.1).max(0.6)
                             }
@@ -547,7 +590,7 @@ impl Office {
                             if ui.button("+").clicked() {
                                 self.zoom = (self.zoom + 0.1).min(2.5)
                             }
-                            ui.toggle_value(&mut self.focus, "Tập trung");
+                            if ext != "pdf" { ui.toggle_value(&mut self.focus, "Tập trung"); }
                         }
                     });
                 });
@@ -586,6 +629,13 @@ impl eframe::App for Office {
             }
         }
         self.chrome(ctx);
+        for (n, doc) in self.docs.iter_mut().enumerate() {
+            if self.current != Some(n)
+                && let Content::Pdf(pdf) = &mut doc.content
+            {
+                pdf.release_inactive();
+            }
+        }
         if let Some(i) = self.current {
             self.art = None;
             let d = &mut self.docs[i];

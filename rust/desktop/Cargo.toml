@@ -1,6 +1,6 @@
 [package]
 name = "dt-office"
-version = "2.0.0-alpha.2"
+version = "2.0.0-alpha.3"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -12,3 +12,7 @@ quick-xml = "0.38"
 tempfile = "3"
 ironcalc = "0.9.1"
 csv = "1"
+hayro = "0.10.0"
+krilla = { version = "0.8.2", default-features = false, features = ["simple-text"] }
+rustybuzz = "0.20.1"
+unicode-segmentation = "1"

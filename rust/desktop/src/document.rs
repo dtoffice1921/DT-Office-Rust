@@ -1,4 +1,5 @@
 use crate::ooxml::{self, Package};
+use crate::{pdf::PdfView, pdf_export};
 use ironcalc::{
     base::{Model, UserModel},
     export::save_xlsx_to_writer,
@@ -122,6 +123,7 @@ pub enum Content {
         index: usize,
     },
     Grid(Box<Grid>),
+    Pdf(Box<PdfView>),
 }
 pub struct Document {
     pub id: u64,
@@ -133,7 +135,8 @@ pub struct Document {
     stamp: Option<SystemTime>,
     pub copy_only: bool,
 }
-pub const FORMATS: &[&str] = &["docx", "xlsx", "pptx", "csv", "txt", "md", "html"];
+pub const CREATABLE_FORMATS: &[&str] = &["docx", "xlsx", "pptx", "csv", "txt", "md", "html"];
+pub const FORMATS: &[&str] = &["docx", "xlsx", "pptx", "csv", "txt", "md", "html", "pdf"];
 pub fn extension(path: &Path) -> String {
     path.extension()
         .unwrap_or_default()
@@ -142,6 +145,9 @@ pub fn extension(path: &Path) -> String {
 }
 impl Document {
     pub fn new(id: u64, ext: &str) -> Result<Self> {
+        if !CREATABLE_FORMATS.contains(&ext) {
+            return Err("Không thể tạo mới định dạng này".into());
+        }
         let content = match ext {
             "xlsx" | "csv" => Content::Grid(Box::new(Grid::open(None, ext == "csv")?)),
             _ => Content::Text {
@@ -173,7 +179,7 @@ impl Document {
         if !meta.is_file() {
             return Err("Chọn một tệp tài liệu".into());
         }
-        let limit = if matches!(ext.as_str(), "xlsx" | "docx" | "pptx") {
+        let limit = if matches!(ext.as_str(), "xlsx" | "docx" | "pptx" | "pdf") {
             64 << 20
         } else {
             8 << 20
@@ -183,6 +189,7 @@ impl Document {
             return Err("Tệp vượt giới hạn mở của bản thử nghiệm".into());
         }
         let content = match ext.as_str() {
+            "pdf" => Content::Pdf(Box::new(PdfView::new(bytes)?)),
             "xlsx" | "csv" => Content::Grid(Box::new(Grid::open(Some(&bytes), ext == "csv")?)),
             "docx" | "pptx" => {
                 let (source, pages) = Package::open(bytes, ext == "pptx")?;
@@ -214,7 +221,34 @@ impl Document {
             dirty: false,
         })
     }
+    pub fn export_pdf(&mut self, path: &Path) -> Result<()> {
+        if extension(path) != "pdf" {
+            return Err("Tên tệp phải kết thúc bằng .pdf".into());
+        }
+        if path.try_exists().map_err(err)? {
+            return Err("Tệp PDF đã tồn tại. Hãy chọn tên mới.".into());
+        }
+        let bytes = match &mut self.content {
+            Content::Text { pages, .. } => pdf_export::text_pdf(pages, self.ext == "pptx")?,
+            Content::Grid(grid) => pdf_export::grid_pdf(grid)?,
+            Content::Pdf(_) => return Err("Tài liệu PDF ở chế độ chỉ đọc".into()),
+        };
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+        tmp.write_all(&bytes).map_err(err)?;
+        tmp.as_file().sync_all().map_err(err)?;
+        // Export is independent of Save: do not overwrite any existing file
+        // and do not change the source document's identity or dirty state.
+        tmp.persist_noclobber(path).map_err(err)?;
+        Ok(())
+    }
     pub fn save(&mut self, path: &Path) -> Result<()> {
+        if matches!(self.content, Content::Pdf(_)) {
+            return Err("Tài liệu PDF ở chế độ chỉ đọc".into());
+        }
         if extension(path) != self.ext {
             return Err(format!("Tên tệp phải kết thúc bằng .{}", self.ext));
         }
@@ -233,6 +267,7 @@ impl Document {
         let file = tmp.as_file_mut();
         match &mut self.content {
             Content::Grid(g) => g.write(file, self.ext == "csv")?,
+            Content::Pdf(_) => return Err("Tài liệu PDF ở chế độ chỉ đọc".into()),
             Content::Text { pages, source, .. } => {
                 if pages.iter().any(|s| {
                     s.chars()
@@ -348,6 +383,65 @@ mod tests {
                 .unwrap(),
             "Hạ Long, Việt Nam"
         );
+    }
+    #[test]
+    fn pdf_export_does_not_change_source_or_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.docx");
+        let output = dir.path().join("export.pdf");
+        let mut doc = Document::new(1, "docx").unwrap();
+        text(&mut doc)[0] = "Vật lí lớp 12 – Nhiệt độ".into();
+        doc.save(&source).unwrap();
+        let original = fs::read(&source).unwrap();
+        text(&mut doc)[0].push_str("\nÔn tập học kỳ");
+        doc.dirty = true;
+        doc.export_pdf(&output).unwrap();
+        assert_eq!(doc.path.as_ref(), Some(&source));
+        assert!(doc.dirty);
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let exported = fs::read(&output).unwrap();
+        assert!(doc.export_pdf(&output).is_err());
+        assert_eq!(fs::read(&output).unwrap(), exported);
+        let mut opened = Document::open(2, &output).unwrap();
+        assert!(matches!(opened.content, Content::Pdf(_)));
+        assert!(opened.save(&output).is_err());
+        assert!(Document::new(3, "pdf").is_err());
+    }
+    #[test]
+    fn pdf_export_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentence = "Trường học Việt Nam – Vật lí nhiệt";
+        for ext in ["docx", "xlsx", "pptx"] {
+            let source = dir.path().join(format!("sample.{ext}"));
+            let output = dir.path().join(format!("sample-{ext}.pdf"));
+            let mut doc = Document::new(1, ext).unwrap();
+            if ext == "xlsx" {
+                let g = grid(&mut doc);
+                g.model.set_user_input(0, 1, 1, sentence.into()).unwrap();
+                g.model.set_user_input(0, 2, 1, "5".into()).unwrap();
+                g.model.set_user_input(0, 2, 2, "8".into()).unwrap();
+                g.model
+                    .set_user_input(0, 2, 3, "=SUM(A2:B2)".into())
+                    .unwrap();
+            } else {
+                text(&mut doc)[0] = sentence.into();
+                if ext == "pptx" {
+                    text(&mut doc).push("Trang chiếu thứ hai".into());
+                }
+            }
+            doc.save(&source).unwrap();
+            let mut opened = Document::open(2, &source).unwrap();
+            opened.export_pdf(&output).unwrap();
+            let bytes = fs::read(&output).unwrap();
+            let pdf = hayro::hayro_syntax::Pdf::new(bytes).unwrap();
+            assert_eq!(pdf.pages().len(), if ext == "pptx" { 2 } else { 1 });
+            // Optional manual smoke output for external PDF inspection.
+            if let Some(out) = std::env::var_os("DT_PDF_SMOKE_DIR") {
+                let out = PathBuf::from(out);
+                fs::create_dir_all(&out).unwrap();
+                fs::copy(&output, out.join(format!("sample-{ext}.pdf"))).unwrap();
+            }
+        }
     }
     #[test]
     fn invalid_archives_and_non_documents_are_rejected() {
