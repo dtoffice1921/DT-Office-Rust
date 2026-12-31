@@ -65,3 +65,12 @@ Part 4, Transitional) XML Schema files for PresentationML and DrawingML, as
 distributed in the python-docx repository (ref/xsd), with one marked local
 amendment (see tools/ooxml-validate/README.md). They are used only by tests
 and development tooling and are not shipped in the application.
+
+DT Office Rust 2.0
+
+The preceding notices are retained for the historical DT Office distribution.
+The native 2.0 application uses the original empty document templates and
+spreadsheet code. It does not ship the original Electron runtime or apps.
+Open Sans Regular and Semibold: digitized data copyright (c) 2010-2011,
+Google Corporation. Licensed under Apache License 2.0.
+For the current library notices see THIRD-PARTY.txt in packaged builds.

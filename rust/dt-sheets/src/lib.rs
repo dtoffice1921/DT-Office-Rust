@@ -37,8 +37,7 @@ mod tests {
 
     #[test]
     fn reads_the_bundled_workbook_without_modifying_it() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../apps/shell/build/shell-new/blank.xlsx");
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../desktop/assets/blank.xlsx");
         let before = std::fs::read(&file).unwrap();
         let sheets = inspect(&file).unwrap();
         assert!(!sheets.is_empty());

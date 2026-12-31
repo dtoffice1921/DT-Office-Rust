@@ -1,3 +1,0 @@
-fonttools
-brotli
-cu2qu

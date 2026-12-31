@@ -1,23 +1,26 @@
-# DT Office 2.0 · Rust
+# Phát triển DT Office
 
-Bước đầu tiên tích hợp bộ xử lý Excel của DT Office 1.1.9 vào Rust qua thư viện. Lệnh `dt-sheets` đọc tên và kích thước từng trang tính, đánh dấu trang đang mở bằng dấu sao và ghi rõ trang ẩn. Lệnh chỉ đọc tệp, chưa hỗ trợ chỉnh sửa hay tính lại công thức. Giữ nguyên tệp gốc khi thử nghiệm.
+Các lệnh dưới đây chạy tại thư mục gốc của repository.
 
-## Chạy tại thư mục gốc của dự án
+- `rust/desktop` chứa ứng dụng native, hộp chọn tệp và trình đọc ghi Office. Chỉ các ô bảng tính trong vùng nhìn thấy được vẽ. Thư viện IronCalc vẫn nạp dữ liệu sổ tính vào bộ nhớ.
+- `rust/dt-sheets` cung cấp lệnh xem thông tin XLSX ở chế độ chỉ đọc.
+- `rust/xlsx-engine` là thư viện và công cụ xử lý XLSX được giữ từ 1.1.9. Lệnh dt-sheets dùng thư viện này. Bản desktop gọi IronCalc trực tiếp và không cần chạy tiến trình phụ.
 
-Cài Rust stable có hỗ trợ Edition 2024. Lần chạy đầu cần tải các thư viện từ crates.io.
+## Kiểm thử
 
 ```sh
-cargo run --locked --manifest-path rust/Cargo.toml -- rust/dt-sheets/tests/data/ha-long.xlsx
-cargo test --locked --manifest-path rust/Cargo.toml
-cargo test --locked --manifest-path apps/sheets/native/xlsx-engine/Cargo.toml
+cargo fmt --manifest-path rust/Cargo.toml -p dt-office -p dt-sheets --check
+cargo test --locked --workspace --manifest-path rust/Cargo.toml
+cargo run --locked --manifest-path rust/Cargo.toml -p dt-sheets -- rust/dt-sheets/tests/data/ha-long.xlsx
 ```
 
-Tệp mẫu có ba trang tính. Trang đang mở là “Tổng hợp” và trang “Ghi chú” được ẩn. Để đọc tệp khác, thay đường dẫn sau `--`.
+Tệp ví dụ có ba trang tính, trong đó “Ghi chú” được ẩn. Trong giao diện, mở “Ngân sách”, chọn ô B2 và đổi 2 thành 3. Ô tổng D6 phải chuyển từ 53000000 sang 61000000. Kiểm tra Hoàn tác, Làm lại rồi lưu một bản sao và mở lại để đối chiếu.
 
-## Giao diện
+## Đóng gói
 
-Mở [DT-Office.html](prototype/DT-Office.html) sau khi tải về để xem thiết kế tiếng Việt. Bản mẫu chạy độc lập bằng trình duyệt. Phần giao diện native và kết nối với thư viện Rust đang chờ triển khai.
+```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml -p dt-office
+bash packaging/package.sh
+```
 
-## Phạm vi
-
-Mã ứng dụng 1.1.9 nằm tại `apps/` và `packages/`. Chức năng cập nhật và đóng gói ở đó vẫn dành cho nhánh sản phẩm 1.x. Không dùng chúng để xuất bản bản 2.0. Thư mục `rust/` có Cargo workspace riêng để phát triển 2.0 và dùng lại thư viện `xlsx-sidecar` qua đường dẫn cục bộ.
+Cần Python 3 để thu thập thông báo bản quyền. Windows dùng Git Bash. Kết quả nằm trong thư mục dist. Trên Mac, gói .app dùng chữ ký ad hoc cho kiểm thử nội bộ và chưa được Apple công chứng. Trên Windows, ứng dụng chưa có chữ ký phát hành.

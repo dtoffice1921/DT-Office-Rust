@@ -1,0 +1,361 @@
+use crate::ooxml::{self, Package};
+use ironcalc::{
+    base::{Model, UserModel},
+    export::save_xlsx_to_writer,
+    import::load_from_xlsx_bytes,
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+type Result<T> = std::result::Result<T, String>;
+fn err(e: impl ToString) -> String {
+    e.to_string()
+}
+
+pub struct Grid {
+    pub model: UserModel<'static>,
+    pub sheet: u32,
+    pub row: i32,
+    pub col: i32,
+    pub input: String,
+    pub pending: bool,
+}
+impl Grid {
+    pub fn open(data: Option<&[u8]>, csv: bool) -> Result<Self> {
+        let mut raw;
+        if let Some(bytes) = data {
+            if csv {
+                raw = Model::new_empty("DT Sheets", "en", "UTC", "en")?;
+                let reader = csv::ReaderBuilder::new()
+                    .has_headers(false)
+                    .flexible(true)
+                    .from_reader(bytes);
+                for (r, rec) in reader.into_records().enumerate() {
+                    for (c, s) in rec.map_err(err)?.iter().enumerate() {
+                        if !s.is_empty() {
+                            raw.set_user_input(0, r as i32 + 1, c as i32 + 1, s.to_owned())?;
+                        }
+                    }
+                }
+            } else {
+                ooxml::check(bytes)?;
+                let book = load_from_xlsx_bytes(bytes, "DT Sheets", "en", "UTC").map_err(err)?;
+                raw = Model::from_workbook(book, "en")?;
+            }
+        } else {
+            raw = Model::new_empty("DT Sheets", "en", "UTC", "en")?
+        }
+        raw.evaluate();
+        let model = UserModel::from_model(raw);
+        let sheet = model
+            .get_worksheets_properties()
+            .iter()
+            .position(|v| v.state == "visible")
+            .ok_or("Không có trang tính hiển thị")? as u32;
+        let input = model.get_cell_content(sheet, 1, 1)?;
+        Ok(Self {
+            model,
+            sheet,
+            row: 1,
+            col: 1,
+            input,
+            pending: false,
+        })
+    }
+    pub fn commit(&mut self) -> Result<()> {
+        if self.pending {
+            self.model
+                .set_user_input(self.sheet, self.row, self.col, &self.input)?;
+            self.model.flush_send_queue();
+            self.pending = false;
+        }
+        Ok(())
+    }
+    pub fn select(&mut self, sheet: u32, row: i32, col: i32) -> Result<()> {
+        self.commit()?;
+        let input = self.model.get_cell_content(sheet, row, col)?;
+        if sheet != self.model.get_selected_sheet() {
+            self.model.set_selected_sheet(sheet)?;
+        }
+        self.model.set_selected_cell(row, col)?;
+        self.input = input;
+        self.sheet = sheet;
+        self.row = row;
+        self.col = col;
+        Ok(())
+    }
+    fn write(&mut self, file: &mut fs::File, csv: bool) -> Result<()> {
+        self.commit()?;
+        if !csv {
+            save_xlsx_to_writer(self.model.get_model(), file).map_err(err)?;
+            return Ok(());
+        }
+        let mut writer = csv::Writer::from_writer(file);
+        let mut rows = 1;
+        let mut cols = 1;
+        for cell in self.model.get_model().get_all_cells() {
+            if cell.index == 0 {
+                rows = rows.max(cell.row);
+                cols = cols.max(cell.column)
+            }
+        }
+        if rows as i64 * cols as i64 > 5_000_000 {
+            return Err("Vùng xuất CSV quá lớn".into());
+        }
+        for r in 1..=rows {
+            let fields = (1..=cols)
+                .map(|c| self.model.get_cell_content(0, r, c))
+                .collect::<Result<Vec<_>>>()?;
+            writer.write_record(fields).map_err(err)?;
+        }
+        writer.flush().map_err(err)
+    }
+}
+
+pub enum Content {
+    Text {
+        pages: Vec<String>,
+        source: Option<Package>,
+        index: usize,
+    },
+    Grid(Box<Grid>),
+}
+pub struct Document {
+    pub id: u64,
+    pub path: Option<PathBuf>,
+    pub ext: String,
+    pub title: String,
+    pub dirty: bool,
+    pub content: Content,
+    stamp: Option<SystemTime>,
+    pub copy_only: bool,
+}
+pub const FORMATS: &[&str] = &["docx", "xlsx", "pptx", "csv", "txt", "md", "html"];
+pub fn extension(path: &Path) -> String {
+    path.extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+impl Document {
+    pub fn new(id: u64, ext: &str) -> Result<Self> {
+        let content = match ext {
+            "xlsx" | "csv" => Content::Grid(Box::new(Grid::open(None, ext == "csv")?)),
+            _ => Content::Text {
+                pages: vec![String::new()],
+                source: None,
+                index: 0,
+            },
+        };
+        Ok(Self {
+            id,
+            path: None,
+            title: format!("Tài liệu {id}.{ext}"),
+            ext: ext.into(),
+            content,
+            dirty: false,
+            stamp: None,
+            copy_only: false,
+        })
+    }
+    pub fn open(id: u64, path: &Path) -> Result<Self> {
+        let path = path.canonicalize().map_err(err)?;
+        let ext = extension(&path);
+        if !FORMATS.contains(&ext.as_str()) {
+            return Err("Định dạng chưa hỗ trợ".into());
+        }
+        let file = fs::File::open(&path).map_err(err)?;
+        let meta = file.metadata().map_err(err)?;
+        let mut bytes = vec![];
+        if !meta.is_file() {
+            return Err("Chọn một tệp tài liệu".into());
+        }
+        let limit = if matches!(ext.as_str(), "xlsx" | "docx" | "pptx") {
+            64 << 20
+        } else {
+            8 << 20
+        };
+        file.take(limit + 1).read_to_end(&mut bytes).map_err(err)?;
+        if bytes.len() as u64 > limit {
+            return Err("Tệp vượt giới hạn mở của bản thử nghiệm".into());
+        }
+        let content = match ext.as_str() {
+            "xlsx" | "csv" => Content::Grid(Box::new(Grid::open(Some(&bytes), ext == "csv")?)),
+            "docx" | "pptx" => {
+                let (source, pages) = Package::open(bytes, ext == "pptx")?;
+                Content::Text {
+                    pages,
+                    index: 0,
+                    source: Some(source),
+                }
+            }
+            _ => Content::Text {
+                pages: vec![String::from_utf8(bytes).map_err(err)?],
+                source: None,
+                index: 0,
+            },
+        };
+        let title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Ok(Self {
+            id,
+            title,
+            copy_only: matches!(ext.as_str(), "xlsx" | "pptx" | "docx" | "csv"),
+            path: Some(path),
+            stamp: meta.modified().ok(),
+            ext,
+            content,
+            dirty: false,
+        })
+    }
+    pub fn save(&mut self, path: &Path) -> Result<()> {
+        if extension(path) != self.ext {
+            return Err(format!("Tên tệp phải kết thúc bằng .{}", self.ext));
+        }
+        let exists = path.try_exists().map_err(err)?;
+        if exists {
+            if self.copy_only || self.path.as_deref() != Some(path) {
+                return Err("Tệp đã tồn tại. Hãy chọn tên mới để giữ bản gốc.".into());
+            }
+            let meta = path.symlink_metadata().map_err(err)?;
+            if !meta.is_file() || self.stamp.is_none() || meta.modified().ok() != self.stamp {
+                return Err("Tệp đã thay đổi bên ngoài. Hãy lưu thành bản mới.".into());
+            }
+        }
+        let dir = path.parent().ok_or("Thiếu thư mục lưu")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+        let file = tmp.as_file_mut();
+        match &mut self.content {
+            Content::Grid(g) => g.write(file, self.ext == "csv")?,
+            Content::Text { pages, source, .. } => {
+                if pages.iter().any(|s| {
+                    s.chars()
+                        .any(|c| c < ' ' && !matches!(c, '\n' | '\r' | '\t'))
+                }) {
+                    return Err("Có ký tự điều khiển không hợp lệ".into());
+                }
+                if let Some(p) = source {
+                    p.save(pages, file)?
+                } else if self.ext == "docx" || self.ext == "pptx" {
+                    ooxml::create(pages, self.ext == "pptx", file)?
+                } else {
+                    file.write_all(pages[0].as_bytes()).map_err(err)?
+                }
+            }
+        }
+        file.sync_all().map_err(err)?;
+        let saved = if exists {
+            tmp.persist(path)
+        } else {
+            tmp.persist_noclobber(path)
+        }
+        .map_err(err)?;
+        self.stamp = saved.metadata().ok().and_then(|m| m.modified().ok());
+        self.path = Some(path.into());
+        self.title = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.dirty = false;
+        self.copy_only = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn text(doc: &mut Document) -> &mut Vec<String> {
+        match &mut doc.content {
+            Content::Text { pages, .. } => pages,
+            _ => panic!(),
+        }
+    }
+    fn grid(doc: &mut Document) -> &mut Grid {
+        match &mut doc.content {
+            Content::Grid(g) => g,
+            _ => panic!(),
+        }
+    }
+    #[test]
+    fn ooxml_round_trips_and_protects_original() {
+        for ext in ["docx", "pptx"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(format!("Tài liệu.{ext}"));
+            let mut d = Document::new(1, ext).unwrap();
+            text(&mut d)[0] = "Đà Nẵng & Huế <2026>\n\nĐổi mới".into();
+            if ext == "pptx" {
+                text(&mut d).push("Lịch trình\nThứ bảy".into());
+            }
+            d.save(&p).unwrap();
+            let bytes = fs::read(&p).unwrap();
+            let mut opened = Document::open(2, &p).unwrap();
+            assert_eq!(text(&mut opened), text(&mut d));
+            text(&mut opened)[0] = "Thử nghiệm\n\nNội dung & 'dấu'".into();
+            assert!(opened.save(&p).is_err());
+            let copy = dir.path().join(format!("copy.{ext}"));
+            opened.save(&copy).unwrap();
+            assert_eq!(
+                text(&mut Document::open(3, &copy).unwrap()),
+                text(&mut opened)
+            );
+            assert_eq!(fs::read(&p).unwrap(), bytes);
+            text(&mut opened)[0].push_str("\nĐoạn mới");
+            let before = fs::read(&copy).unwrap();
+            assert!(opened.save(&copy).is_err());
+            assert_eq!(fs::read(&copy).unwrap(), before);
+        }
+    }
+    #[test]
+    fn formulas_recalculate_and_survive_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ngân sách.xlsx");
+        let mut d = Document::new(1, "xlsx").unwrap();
+        let g = grid(&mut d);
+        for (column, s) in [(1, "5"), (2, "8"), (3, "=SUM(A1:B1)")] {
+            g.select(0, 1, column).unwrap();
+            g.input = s.into();
+            g.pending = true;
+        }
+        d.save(&p).unwrap();
+        let mut second = Document::open(2, &p).unwrap();
+        let g = grid(&mut second);
+        assert_eq!(g.model.get_formatted_cell_value(0, 1, 3).unwrap(), "13");
+        g.model.set_user_input(0, 1, 1, "4").unwrap();
+        assert_eq!(g.model.get_formatted_cell_value(0, 1, 3).unwrap(), "12");
+        g.model.undo().unwrap();
+        assert_eq!(g.model.get_formatted_cell_value(0, 1, 3).unwrap(), "13");
+    }
+    #[test]
+    fn csv_unicode_and_escaped_commas() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.csv");
+        fs::write(&p, "Tên,Địa điểm\nLan,\"Hạ Long, Việt Nam\"").unwrap();
+        let mut d = Document::open(1, &p).unwrap();
+        let cp = dir.path().join("copy.csv");
+        d.save(&cp).unwrap();
+        assert_eq!(
+            grid(&mut Document::open(2, &cp).unwrap())
+                .model
+                .get_cell_content(0, 2, 2)
+                .unwrap(),
+            "Hạ Long, Việt Nam"
+        );
+    }
+    #[test]
+    fn invalid_archives_and_non_documents_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["bad.pptx", "bad.docx", "bad.xlsx", "bad.mp4"] {
+            let p = dir.path().join(name);
+            fs::write(&p, "bad").unwrap();
+            assert!(Document::open(1, &p).is_err());
+        }
+    }
+}

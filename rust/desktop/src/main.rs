@@ -1,0 +1,634 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod document;
+mod ooxml;
+mod picker;
+mod view;
+use document::{Content, Document};
+use eframe::egui::{self, *};
+use picker::{Pick, Picker};
+use std::path::PathBuf;
+const BLUE: Color32 = Color32::from_rgb(47, 96, 220);
+const GREEN: Color32 = Color32::from_rgb(14, 134, 106);
+const ORANGE: Color32 = Color32::from_rgb(209, 86, 42);
+fn color(ext: &str) -> Color32 {
+    match ext {
+        "xlsx" | "csv" => GREEN,
+        "pptx" => ORANGE,
+        _ => BLUE,
+    }
+}
+fn label(ext: &str) -> &'static str {
+    match ext {
+        "xlsx" | "csv" => "Sheets",
+        "pptx" => "Slides",
+        "md" => "Markdown",
+        "html" => "HTML",
+        "txt" => "Văn bản",
+        _ => "Docs",
+    }
+}
+fn button(ui: &mut Ui, title: &str, fill: Color32) -> bool {
+    ui.add(
+        Button::new(RichText::new(title).color(Color32::WHITE))
+            .fill(fill)
+            .corner_radius(7)
+            .min_size(vec2(74., 30.)),
+    )
+    .clicked()
+}
+fn font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("strong".into()))
+}
+struct Office {
+    docs: Vec<Document>,
+    current: Option<usize>,
+    serial: u64,
+    night: bool,
+    zoom: f32,
+    picker: Option<Picker>,
+    directory: PathBuf,
+    close: Option<usize>,
+    quitting: bool,
+    notice: String,
+    art: Option<TextureHandle>,
+    recent: Vec<PathBuf>,
+    side: bool,
+    focus: bool,
+}
+impl Office {
+    fn init(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
+        let mut fonts = FontDefinitions::default();
+        fonts.font_data.insert(
+            "text".into(),
+            FontData::from_static(include_bytes!("../assets/OpenSans-Regular.ttf")).into(),
+        );
+        fonts.font_data.insert(
+            "bold".into(),
+            FontData::from_static(include_bytes!("../assets/OpenSans-Semibold.ttf")).into(),
+        );
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "text".into());
+        let mut bold = fonts.families[&FontFamily::Proportional].clone();
+        bold.insert(0, "bold".into());
+        fonts
+            .families
+            .insert(FontFamily::Name("strong".into()), bold);
+        ctx.set_fonts(fonts);
+        ctx.style_mut(|s| {
+            s.spacing.button_padding = vec2(11., 6.);
+            s.spacing.interact_size.y = 28.;
+            s.text_styles
+                .insert(TextStyle::Button, FontId::proportional(14.));
+            s.text_styles
+                .insert(TextStyle::Body, FontId::proportional(14.));
+            s.text_styles.insert(TextStyle::Heading, font(23.));
+        });
+        let mut o = Self {
+            docs: vec![],
+            current: None,
+            serial: 0,
+            night: false,
+            zoom: 1.,
+            picker: None,
+            directory: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+            close: None,
+            quitting: false,
+            notice: String::new(),
+            art: None,
+            recent: vec![],
+            side: true,
+            focus: false,
+        };
+        o.theme(ctx);
+        for path in std::env::args_os().skip(1) {
+            o.open(path.into());
+        }
+        o
+    }
+    fn theme(&self, ctx: &Context) {
+        let mut v = if self.night {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
+        v.panel_fill = if self.night {
+            Color32::from_rgb(27, 36, 51)
+        } else {
+            Color32::WHITE
+        };
+        v.extreme_bg_color = if self.night {
+            Color32::from_rgb(17, 25, 39)
+        } else {
+            Color32::from_rgb(248, 250, 254)
+        };
+        v.selection.bg_fill = if self.night {
+            Color32::from_rgb(49, 74, 114)
+        } else {
+            Color32::from_rgb(198, 221, 254)
+        };
+        v.widgets.inactive.weak_bg_fill = if self.night {
+            Color32::from_rgb(44, 56, 78)
+        } else {
+            Color32::from_rgb(234, 240, 251)
+        };
+        v.widgets.inactive.fg_stroke.color = if self.night {
+            Color32::from_rgb(216, 226, 246)
+        } else {
+            Color32::from_rgb(36, 55, 81)
+        };
+        v.widgets.noninteractive.fg_stroke.color = v.widgets.inactive.fg_stroke.color;
+        ctx.set_visuals(v)
+    }
+    fn new(&mut self, ext: &str) {
+        self.serial += 1;
+        match Document::new(self.serial, ext) {
+            Ok(d) => {
+                self.current = Some(self.docs.len());
+                self.docs.push(d)
+            }
+            Err(e) => self.notice = e,
+        }
+    }
+    fn remember(&mut self, path: PathBuf) {
+        if let Some(p) = path.parent() {
+            self.directory = p.to_owned()
+        }
+        self.recent.retain(|p| p != &path);
+        self.recent.insert(0, path);
+        self.recent.truncate(8);
+    }
+    fn open(&mut self, path: PathBuf) {
+        if let Ok(real) = path.canonicalize() {
+            if let Some(n) = self
+                .docs
+                .iter()
+                .position(|d| d.path.as_ref() == Some(&real))
+            {
+                self.current = Some(n);
+                return;
+            }
+        }
+        self.serial += 1;
+        match std::panic::catch_unwind(|| Document::open(self.serial, &path)) {
+            Ok(Ok(d)) => {
+                self.remember(d.path.clone().unwrap());
+                self.current = Some(self.docs.len());
+                self.docs.push(d);
+            }
+            Ok(Err(e)) => self.notice = e,
+            Err(_) => self.notice = "Không thể phân tích cấu trúc tệp".into(),
+        }
+    }
+    fn browse(&mut self) {
+        self.picker = Some(Picker::new(false, self.directory.clone(), String::new()))
+    }
+    fn save(&mut self, as_new: bool) {
+        let Some(i) = self.current else { return };
+        let doc = &mut self.docs[i];
+        if as_new || doc.path.is_none() || doc.copy_only {
+            let name = if doc.path.is_some() {
+                format!(
+                    "{} - bản sao.{}",
+                    doc.title.rsplit_once('.').unwrap().0,
+                    doc.ext
+                )
+            } else {
+                doc.title.clone()
+            };
+            self.picker = Some(Picker::new(true, self.directory.clone(), name));
+        } else {
+            let p = doc.path.clone().unwrap();
+            self.save_to(p)
+        }
+    }
+    fn save_to(&mut self, p: PathBuf) {
+        if let Some(i) = self.current {
+            if self
+                .docs
+                .iter()
+                .enumerate()
+                .any(|(n, d)| n != i && d.path.as_ref() == Some(&p))
+            {
+                self.notice = "Tệp đã được mở ở tab khác".into();
+                return;
+            }
+            match self.docs[i].save(&p) {
+                Ok(()) => {
+                    self.remember(p);
+                    self.notice = "Đã lưu tài liệu".into()
+                }
+                Err(e) => self.notice = e,
+            }
+        }
+    }
+    fn request_close(&mut self, n: usize) {
+        if self.docs[n].dirty {
+            self.close = Some(n);
+            return;
+        }
+        self.docs.remove(n);
+        self.current = self.current.and_then(|i| {
+            if self.docs.is_empty() {
+                None
+            } else if i > n {
+                Some(i - 1)
+            } else {
+                Some(i.min(self.docs.len() - 1))
+            }
+        });
+    }
+    fn dialogs(&mut self, ctx: &Context) {
+        if let Some(p) = &mut self.picker {
+            if let Some(event) = p.show(ctx) {
+                let save = p.save;
+                self.picker = None;
+                if let Pick::Path(path) = event {
+                    if save {
+                        self.save_to(path)
+                    } else {
+                        self.open(path)
+                    }
+                }
+            }
+        } else if let Some(n) = self.close {
+            let exit = n == usize::MAX;
+            let dlg = Modal::new("close".into()).show(ctx, |ui| {
+                ui.heading("Có thay đổi chưa lưu");
+                ui.label(if exit {
+                    "Thoát và bỏ thay đổi ở tất cả tài liệu?".into()
+                } else {
+                    format!("Bỏ thay đổi trong {}?", self.docs[n].title)
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Quay lại").clicked() {
+                        self.close = None
+                    }
+                    if button(ui, "Bỏ thay đổi", ORANGE) {
+                        self.close = None;
+                        if exit {
+                            self.quitting = true;
+                            ctx.send_viewport_cmd(ViewportCommand::Close)
+                        } else {
+                            self.docs[n].dirty = false;
+                            self.request_close(n)
+                        }
+                    }
+                });
+            });
+            if dlg.should_close() {
+                self.close = None
+            }
+        } else if !self.notice.is_empty() {
+            let dlg = Modal::new("message".into()).show(ctx, |ui| {
+                ui.set_max_width(440.);
+                ui.label(&self.notice);
+                if ui.button("Đóng").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    self.notice.clear()
+                }
+            });
+            if dlg.should_close() {
+                self.notice.clear()
+            }
+        }
+    }
+    fn home(&mut self, ui: &mut Ui) {
+        let width = (ui.available_width() - 64.).clamp(360., 1000.);
+        let texture = self.art.get_or_insert_with(|| {
+            let img =
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/bay.png")).unwrap();
+            ui.ctx().load_texture(
+                "Hạ Long",
+                ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.rgba,
+                ),
+                TextureOptions::LINEAR,
+            )
+        });
+        let image = texture.id();
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(30.);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(width);
+                let (rect, _) = ui.allocate_exact_size(vec2(width, width * 0.225), Sense::hover());
+                ui.painter().add(
+                    egui::epaint::RectShape::filled(rect, 16, Color32::WHITE)
+                        .with_texture(image, Rect::from_min_max(pos2(0., 0.11), pos2(1., 0.94))),
+                );
+                ui.add_space(20.);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(width);
+                    ui.heading("Tạo tài liệu");
+                    ui.add_space(8.);
+                    ui.columns(3, |cols| {
+                        for (c, ext) in cols.iter_mut().zip(["docx", "xlsx", "pptx"]) {
+                            let (rect, r) = c.allocate_exact_size(
+                                vec2(c.available_width(), 88.),
+                                Sense::click(),
+                            );
+                            let hue = color(ext);
+                            let draw = c.painter();
+                            draw.rect_filled(
+                                rect,
+                                12,
+                                if r.hovered() {
+                                    c.visuals().widgets.hovered.weak_bg_fill
+                                } else {
+                                    c.visuals().panel_fill
+                                },
+                            );
+                            let badge =
+                                Rect::from_min_size(rect.min + vec2(17., 20.), vec2(40., 48.));
+                            draw.rect_filled(badge, 7, hue);
+                            draw.text(
+                                badge.center(),
+                                Align2::CENTER_CENTER,
+                                &label(ext)[0..1],
+                                font(23.),
+                                Color32::WHITE,
+                            );
+                            draw.text(
+                                rect.min + vec2(72., 18.),
+                                Align2::LEFT_TOP,
+                                label(ext),
+                                font(18.),
+                                c.visuals().text_color(),
+                            );
+                            draw.text(
+                                rect.min + vec2(72., 47.),
+                                Align2::LEFT_TOP,
+                                format!(".{ext}"),
+                                FontId::proportional(14.),
+                                c.visuals().weak_text_color(),
+                            );
+                            if r.clicked() {
+                                self.new(ext)
+                            }
+                        }
+                    });
+                    ui.add_space(18.);
+                    ui.horizontal(|ui| {
+                        if button(ui, "Mở từ máy…", BLUE) {
+                            self.browse()
+                        }
+                        for ext in ["txt", "md", "csv", "html"] {
+                            if ui.button(format!("+ {}", ext.to_uppercase())).clicked() {
+                                self.new(ext)
+                            }
+                        }
+                    });
+                    ui.add_space(20.);
+                    if self.recent.is_empty() {
+                        ui.weak("Kéo tệp vào cửa sổ để mở   ·   Ctrl / ⌘ + O");
+                    } else {
+                        ui.label(RichText::new("Vừa mở").font(font(17.)));
+                        for p in self.recent.clone() {
+                            if ui
+                                .add(Button::new(p.display().to_string()).frame(false))
+                                .clicked()
+                            {
+                                self.open(p)
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+    fn chrome(&mut self, ctx: &Context) {
+        let tab_color = if self.night {
+            Color32::from_rgb(18, 26, 41)
+        } else {
+            Color32::from_rgb(227, 235, 250)
+        };
+        TopBottomPanel::top("tabs")
+            .frame(
+                Frame::new()
+                    .fill(tab_color)
+                    .inner_margin(Margin::symmetric(12, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            Button::new(RichText::new("DT Office").font(font(19.)).color(
+                                if self.night {
+                                    Color32::LIGHT_BLUE
+                                } else {
+                                    BLUE
+                                },
+                            ))
+                            .frame(false),
+                        )
+                        .on_hover_text("Trang chủ")
+                        .clicked()
+                    {
+                        self.current = None
+                    }
+                    let mut close = None;
+                    ScrollArea::horizontal()
+                        .max_width((ui.available_width() - 150.).max(120.))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (n, d) in self.docs.iter().enumerate() {
+                                    let active = self.current == Some(n);
+                                    Frame::new()
+                                        .inner_margin(Margin::symmetric(8, 1))
+                                        .fill(if active {
+                                            ui.visuals().panel_fill
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .corner_radius(8)
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 10.;
+                                                let name = if d.dirty {
+                                                    format!("• {}", d.title)
+                                                } else {
+                                                    d.title.clone()
+                                                };
+                                                if ui
+                                                    .add(
+                                                        Button::new(RichText::new(name).size(14.))
+                                                            .frame(false),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.current = Some(n)
+                                                }
+                                                if ui
+                                                    .add(Button::new("×").frame(false))
+                                                    .on_hover_text("Đóng tab")
+                                                    .clicked()
+                                                {
+                                                    close = Some(n)
+                                                }
+                                            });
+                                        });
+                                }
+                                ui.menu_button("+  Mới", |ui| {
+                                    for ext in document::FORMATS {
+                                        if ui.button(format!("{}   .{}", label(ext), ext)).clicked()
+                                        {
+                                            self.new(ext);
+                                            ui.close_menu()
+                                        }
+                                    }
+                                });
+                            })
+                        });
+                    if let Some(i) = close {
+                        self.request_close(i)
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(if self.night { "Sáng" } else { "Tối" }).clicked() {
+                            self.night = !self.night;
+                            self.theme(ctx)
+                        }
+                        if ui.button("Mở…").clicked() {
+                            self.browse()
+                        }
+                    });
+                });
+            });
+        if let Some(i) = self.current {
+            TopBottomPanel::top("tools")
+                .frame(
+                    Frame::new()
+                        .fill(ctx.style().visuals.panel_fill)
+                        .inner_margin(Margin::symmetric(18, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let ext = self.docs[i].ext.clone();
+                        let hue = color(&ext);
+                        if button(
+                            ui,
+                            if self.docs[i].copy_only {
+                                "Lưu bản sao"
+                            } else {
+                                "Lưu"
+                            },
+                            hue,
+                        ) {
+                            self.save(false)
+                        }
+                        if ui.button("Lưu thành…").clicked() {
+                            self.save(true)
+                        }
+                        ui.separator();
+                        let doc = &mut self.docs[i];
+                        if let Content::Grid(ref mut grid) = doc.content {
+                            if let Err(e) = view::grid_tools(ui, grid, &mut doc.dirty, &ext) {
+                                self.notice = e
+                            }
+                        } else {
+                            ui.toggle_value(
+                                &mut self.side,
+                                if ext == "pptx" {
+                                    "Trang chiếu"
+                                } else {
+                                    "Mục lục"
+                                },
+                            );
+                            ui.separator();
+                            if ui.button("−").clicked() {
+                                self.zoom = (self.zoom - 0.1).max(0.6)
+                            }
+                            if ui.button(format!("{:.0}%", self.zoom * 100.)).clicked() {
+                                self.zoom = 1.
+                            }
+                            if ui.button("+").clicked() {
+                                self.zoom = (self.zoom + 0.1).min(2.5)
+                            }
+                            ui.toggle_value(&mut self.focus, "Tập trung");
+                        }
+                    });
+                });
+        }
+    }
+}
+impl eframe::App for Office {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && self.docs.iter().any(|d| d.dirty)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.close = Some(usize::MAX);
+            self.picker = None;
+        }
+        if self.picker.is_none() && self.close.is_none() && self.notice.is_empty() {
+            for d in ctx.input(|i| i.raw.dropped_files.clone()) {
+                if let Some(p) = d.path {
+                    self.open(p)
+                }
+            }
+            let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
+                self.save(true)
+            } else if key(Key::O) {
+                self.browse()
+            } else if key(Key::N) {
+                self.new("docx")
+            } else if key(Key::S) {
+                self.save(false)
+            } else if key(Key::W) {
+                if let Some(i) = self.current {
+                    self.request_close(i)
+                }
+            }
+        }
+        self.chrome(ctx);
+        if let Some(i) = self.current {
+            self.art = None;
+            let d = &mut self.docs[i];
+            TopBottomPanel::bottom("status").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "DT {}   ·   {}",
+                        label(&d.ext),
+                        if d.dirty {
+                            "Chưa lưu"
+                        } else if d.copy_only {
+                            "Bản gốc được bảo vệ"
+                        } else {
+                            "Sẵn sàng"
+                        }
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.weak("DT Office   /   Rust 2.0 α");
+                    });
+                });
+            });
+            if let Err(e) = view::document(ctx, d, self.zoom, self.side && !self.focus) {
+                self.notice = e
+            }
+        } else {
+            let bg = ctx.style().visuals.extreme_bg_color;
+            CentralPanel::default()
+                .frame(Frame::new().fill(bg))
+                .show(ctx, |ui| self.home(ui));
+        }
+        self.dialogs(ctx)
+    }
+}
+fn main() -> eframe::Result<()> {
+    let opts = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1220., 800.])
+            .with_min_inner_size([650., 480.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DT Office",
+        opts,
+        Box::new(|cc| Ok(Box::new(Office::init(cc)))),
+    )
+}

@@ -6,4 +6,4 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-xlsx-sidecar = { path = "../../apps/sheets/native/xlsx-engine" }
+xlsx-sidecar = { path = "../xlsx-engine" }
