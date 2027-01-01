@@ -2393,6 +2393,17 @@ impl Part {
             .saturating_add(self.original.len())
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyRange {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+#[derive(Clone, Copy)]
+pub enum BodyFormat {
+    Character(StyleEdit),
+    Align(crate::composer::Align),
+    Spacing(SpacingEdit),
+}
 pub struct WordDoc {
     bytes: Vec<u8>,
     pub parts: Vec<Part>,
@@ -2407,6 +2418,8 @@ pub struct WordDoc {
     pub paper_group: usize,
     pub reveal_search: bool,
     pub format_target: Option<(usize, usize, Range<usize>, bool)>,
+    pub range_anchor: Option<(usize, usize)>,
+    pub body_range: Option<BodyRange>,
     pub pending_join: Option<(usize, usize, usize, bool)>,
     pub pending_split: Option<(usize, usize, Range<usize>, bool, String, bool)>,
     pub pending_break_delete: Option<(usize, usize, usize, bool)>,
@@ -2530,6 +2543,8 @@ impl WordDoc {
             paper_group: 0,
             reveal_search: false,
             format_target: None,
+            range_anchor: None,
+            body_range: None,
             pending_join: None,
             pending_split: None,
             pending_break_delete: None,
@@ -2777,6 +2792,177 @@ impl WordDoc {
             }
         }
         Ok(selected)
+    }
+    pub fn clear_body_range(&mut self) {
+        self.range_anchor = None;
+        self.body_range = None;
+    }
+    // Only contiguous, editable direct body siblings. Gaps containing any
+    // XML (including section/table boundaries or an unrepresented object)
+    // are deliberately not selectable. Character positions are Unicode.
+    pub fn body_ranges(&self, range: BodyRange) -> Result<Vec<(usize, Range<usize>)>> {
+        let part = self.parts.first().ok_or("Không có thân bài")?;
+        let (first, lo) = range.start;
+        let (last, hi) = range.end;
+        if self.locked_reason.is_some()
+            || part.kind != Kind::Body
+            || first >= last
+            || last >= part.paragraphs.len()
+            || last - first >= 32
+            || part.original.len() > SPLIT_PART_LIMIT
+            || part.snapshot_size() > SNAPSHOT_LIMIT
+        {
+            return Err("Chỉ chọn tối đa 32 đoạn thân bài liên tiếp trong phần có thể sửa".into());
+        }
+        let mut ranges = Vec::new();
+        for i in first..=last {
+            let p = &part.paragraphs[i];
+            if !p.location.is_empty()
+                || p.embedded
+                || !p.continuous_editable()
+                || p.has_picture
+                || p.has_equation
+                || p.has_page_break
+                || p.page_break_before
+                || p.runs
+                    .iter()
+                    .any(|r| r.page_field.is_some() || r.soft_break)
+                || part.sections.iter().any(|sec| sec.end_paragraph == Some(i))
+                || !p.split_anchor.safe
+            {
+                return Err("Vùng chọn đi qua bảng, ngắt phần hoặc cấu trúc cần giữ nguyên".into());
+            }
+            if i > first {
+                let prev = &part.paragraphs[i - 1].split_anchor.range;
+                let gap = part
+                    .original
+                    .get(prev.end..p.split_anchor.range.start)
+                    .ok_or("Ranh giới XML không hợp lệ")?;
+                if !gap.chars().all(char::is_whitespace) {
+                    return Err("Vùng chọn không gồm các đoạn XML liền nhau".into());
+                }
+            }
+            let plain = p.plain();
+            let len = plain.chars().count();
+            let from = if i == first { lo } else { 0 };
+            let to = if i == last { hi } else { len };
+            if from > to || to > len || (i == first || i == last) && from == to {
+                return Err("Chọn ít nhất một ký tự ở cả hai đầu vùng".into());
+            }
+            use unicode_segmentation::UnicodeSegmentation;
+            let mut n = 0;
+            let mut start_ok = from == 0;
+            let mut end_ok = to == 0;
+            for g in plain.graphemes(true) {
+                n += g.chars().count();
+                start_ok |= from == n;
+                end_ok |= to == n;
+            }
+            if !start_ok || !end_ok {
+                return Err("Vùng chọn cắt giữa cụm ký tự Unicode".into());
+            }
+            ranges.push((i, from..to));
+        }
+        Ok(ranges)
+    }
+    pub fn body_range_text(&self, range: BodyRange) -> Result<String> {
+        Ok(self
+            .body_ranges(range)?
+            .into_iter()
+            .map(|(i, r)| {
+                self.parts[0].paragraphs[i]
+                    .plain()
+                    .chars()
+                    .skip(r.start)
+                    .take(r.len())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+    pub fn format_body_range(&mut self, range: BodyRange, edit: BodyFormat) -> Result<bool> {
+        let ranges = self.body_ranges(range)?;
+        // Preflight every paragraph before constructing a temporary part.
+        for (i, r) in &ranges {
+            match edit {
+                BodyFormat::Character(e) if !r.is_empty() => {
+                    self.style_runs(0, *i, r.clone(), e.kind())?;
+                }
+                BodyFormat::Character(_) => {}
+                BodyFormat::Align(_) => self.can_align(0, *i)?,
+                BodyFormat::Spacing(e) => self.can_space(0, *i, e)?,
+            }
+        }
+        let old = &self.parts[0];
+        let source = old.patched(false)?.unwrap_or_else(|| old.original.clone());
+        if source.len() > SPLIT_PART_LIMIT {
+            return Err("Phần Word quá lớn".into());
+        }
+        let mut scratch = parse_part(old.name.clone(), old.kind, source)?;
+        if !same_part_content(old, &scratch) {
+            return Err("Bản kiểm chứng không khớp".into());
+        }
+        scratch.title = old.title.clone();
+        scratch.baseline_modified = true;
+        let old = std::mem::replace(&mut self.parts[0], scratch);
+        let undo = std::mem::take(&mut self.undo);
+        let redo = std::mem::take(&mut self.redo);
+        // Reuse the single-paragraph lossless validation path in isolation.
+        // No intermediate state is visible, even when a later edit fails.
+        let result = (|| -> Result<bool> {
+            let mut changed = false;
+            for (i, r) in ranges {
+                changed |= match edit {
+                    BodyFormat::Character(e) if !r.is_empty() => self.format_range(0, i, r, e)?,
+                    BodyFormat::Character(_) => false,
+                    BodyFormat::Align(e) => self.align_paragraph(0, i, e)?,
+                    BodyFormat::Spacing(e) => self.space_paragraph(0, i, e)?,
+                };
+                self.undo.clear();
+            }
+            if changed {
+                let next = &self.parts[0];
+                let checked = parse_part(
+                    next.name.clone(),
+                    next.kind,
+                    next.patched(false)?.ok_or("Thiếu XML sau định dạng")?,
+                )?;
+                if !same_part_content(next, &checked)
+                    || next.snapshot_size() > SNAPSHOT_LIMIT
+                    || old.tables != next.tables
+                    || old.sections != next.sections
+                    || old.paragraphs.len() != next.paragraphs.len()
+                    || old
+                        .paragraphs
+                        .iter()
+                        .zip(&next.paragraphs)
+                        .enumerate()
+                        .any(|(i, (a, b))| {
+                            a.plain() != b.plain()
+                                || ((i < range.start.0 || i > range.end.0)
+                                    && (!same_paragraph_structure(a, b) || !same_runs(a, b)))
+                        })
+                {
+                    return Err("Nội dung sau định dạng nhiều đoạn không khớp".into());
+                }
+            }
+            Ok(changed)
+        })();
+        self.undo = undo;
+        self.redo = redo;
+        if matches!(result, Ok(true)) {
+            Self::push_history(
+                &mut self.undo,
+                History::Part {
+                    index: 0,
+                    other: Box::new(old),
+                },
+            );
+            self.redo.clear();
+        } else {
+            self.parts[0] = old;
+        }
+        result
     }
     pub fn format_range(
         &mut self,
@@ -3775,6 +3961,7 @@ impl WordDoc {
         };
         self.apply_history(&mut edits, false);
         self.format_target = None;
+        self.clear_body_range();
         Self::push_history(&mut self.redo, edits);
         true
     }
@@ -3784,6 +3971,7 @@ impl WordDoc {
         };
         self.apply_history(&mut edits, true);
         self.format_target = None;
+        self.clear_body_range();
         Self::push_history(&mut self.undo, edits);
         true
     }
@@ -4086,6 +4274,209 @@ mod tests {
             .iter_mut()
             .find(|p| p.plain() == text)
             .unwrap()
+    }
+    #[test]
+    fn multiple_body_paragraphs_atomic_style_copy_undo_and_refusal() {
+        let bytes = include_bytes!("../tests/data/exam-synthetic.docx").to_vec();
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let range = BodyRange {
+            start: (1, 4),
+            end: (3, 8),
+        };
+        let selected = w.body_range_text(range).unwrap();
+        assert_eq!(
+            selected,
+            "liệu kiểm thử giả lập, không phải đề thi thật.\nBài 1. Một vật dịch chuyển đều trên mặt phẳng.\nMục tiêu"
+        );
+        assert!(
+            w.format_body_range(range, BodyFormat::Character(StyleEdit::Underline(true)))
+                .unwrap()
+        );
+        let after = save(&w).unwrap();
+        let check = WordDoc::open(after.clone()).unwrap();
+        for (i, p) in check.parts[0].paragraphs.iter().enumerate().take(4) {
+            let flags = p
+                .runs
+                .iter()
+                .flat_map(|r| std::iter::repeat_n(r.style.underline, r.text.chars().count()))
+                .collect::<Vec<_>>();
+            for (j, flag) in flags.into_iter().enumerate() {
+                assert_eq!(
+                    flag,
+                    (i == 1 && j >= 4) || i == 2 || (i == 3 && j < 8),
+                    "{i}:{j}"
+                );
+            }
+        }
+        assert_eq!(check.body_text(), w.body_text());
+        assert_eq!(check.parts[0].tables, w.parts[0].tables);
+        assert_eq!(check.parts[0].sections, w.parts[0].sections);
+        assert!(
+            w.format_body_range(
+                BodyRange {
+                    start: (3, 1),
+                    end: (5, 1)
+                },
+                BodyFormat::Character(StyleEdit::Bold(true))
+            )
+            .is_err()
+        );
+        assert!(
+            w.format_body_range(range, BodyFormat::Character(StyleEdit::Size(0)))
+                .is_err()
+        );
+        assert_eq!(save(&w).unwrap(), after);
+        assert!(w.undo());
+        assert!(!w.can_undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(save(&w).unwrap(), after);
+        assert!(
+            w.format_body_range(range, BodyFormat::Align(crate::composer::Align::Center))
+                .unwrap()
+        );
+        assert!(
+            w.parts[0].paragraphs[1..=3]
+                .iter()
+                .all(|p| p.alignment == Some(crate::composer::Align::Center))
+        );
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), after);
+        assert!(
+            w.format_body_range(range, BodyFormat::Spacing(SpacingEdit::Line(360)))
+                .unwrap()
+        );
+        assert!(
+            w.parts[0].paragraphs[1..=3].iter().all(|p| p
+                .spacing
+                .as_ref()
+                .and_then(|s| s.auto_line())
+                == Some(360))
+        );
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), after);
+    }
+    #[test]
+    fn multiple_body_paragraphs_preserve_prior_unsaved_edits_and_redo() {
+        let bytes = include_bytes!("../tests/data/exam-synthetic.docx").to_vec();
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let title = w.parts[0].paragraphs[0].plain();
+        assert!(w.edit_run(0, 0, 0, format!("{title} (sửa)")).unwrap());
+        let prior = save(&w).unwrap();
+        let range = BodyRange {
+            start: (1, 4),
+            end: (3, 8),
+        };
+        assert!(
+            w.format_body_range(range, BodyFormat::Character(StyleEdit::Color([192, 0, 0])))
+                .unwrap()
+        );
+        let formatted = save(&w).unwrap();
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), prior);
+        assert!(w.can_redo());
+        assert!(
+            w.format_body_range(range, BodyFormat::Character(StyleEdit::Font(usize::MAX)))
+                .is_err()
+        );
+        assert_eq!(save(&w).unwrap(), prior);
+        assert!(w.can_redo());
+        assert!(w.redo());
+        assert_eq!(save(&w).unwrap(), formatted);
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn multiple_body_paragraphs_gui_click_selection_save() {
+        use eframe::egui;
+        use egui::text::{CCursor, CCursorRange};
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect, TextEdit};
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("exam.docx");
+        let output = temp.path().join("exam-multi.docx");
+        let bytes = include_bytes!("../tests/data/exam-synthetic.docx");
+        std::fs::write(&source, bytes).unwrap();
+        let mut doc = crate::document::Document::open(319, &source).unwrap();
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, doc, 1., true).unwrap(),
+            )
+        };
+        let focus = |doc: &mut crate::document::Document, idx: usize, caret: usize| {
+            let _ = render(doc, vec![]);
+            let widget = Id::new(("word-paragraph", 319u64, 0usize, idx, false));
+            let mut state = TextEdit::load_state(&ctx, widget).unwrap();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::one(CCursor::new(caret))));
+            state.store(&ctx, widget);
+            ctx.memory_mut(|m| m.request_focus(widget));
+            let _ = render(doc, vec![]);
+        };
+        let click = |doc: &mut crate::document::Document, key: Id| {
+            let _ = render(doc, vec![]);
+            let _ = render(doc, vec![]);
+            let pos = ctx.data(|d| d.get_temp::<Rect>(key)).unwrap().center();
+            let _ = render(doc, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = render(
+                    doc,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            let _ = render(doc, vec![]);
+        };
+        focus(&mut doc, 1, 4);
+        click(&mut doc, Id::new(("word-multi-anchor", 319u64)));
+        focus(&mut doc, 3, 8);
+        click(&mut doc, Id::new(("word-multi-end", 319u64)));
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.body_range,
+            Some(BodyRange {
+                start: (1, 4),
+                end: (3, 8)
+            }),
+            "{}",
+            w.tool_notice
+        );
+        let copy = render(&mut doc, vec![Event::Copy]);
+        assert!(copy.platform_output.commands.iter().any(|cmd|matches!(cmd,egui::OutputCommand::CopyText(s) if s.starts_with("liệu kiểm thử")&&s.ends_with("Mục tiêu"))));
+        let _ = render(&mut doc, vec![Event::Text("KHÔNG ĐƯỢC CHÈN".into())]);
+        assert!(!doc.dirty);
+        click(&mut doc, Id::new(("word-multi-style", 319u64, "U")));
+        assert!(doc.dirty);
+        doc.save(&output).unwrap();
+        let after = std::fs::read(&output).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        assert_eq!(save(w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(save(w).unwrap(), after);
+        if let Ok(dir) = std::env::var("DT_WORD_MULTI_SMOKE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join("exam-multi.docx"), after).unwrap();
+        }
     }
     #[test]
     fn partial_format_splits_only_selected_characters_and_retains_whitespace() {

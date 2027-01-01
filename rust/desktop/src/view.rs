@@ -418,6 +418,51 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
     {
         word.format_target = None;
     }
+    if word.part_index != 0 || word.table_view.is_some() || word.show_runs || word.show_sections {
+        word.clear_body_range();
+    }
+    if word.body_range.is_some() {
+        let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if escape {
+            word.clear_body_range();
+        } else {
+            let copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+            if copy {
+                ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Copy)));
+                match word.body_range_text(word.body_range.unwrap()) {
+                    Ok(text) => {
+                        ctx.copy_text(text);
+                        word.tool_notice = "Đã sao chép văn bản thuần của vùng chọn".into();
+                    }
+                    Err(e) => word.tool_notice = e,
+                }
+            }
+            let mut blocked = false;
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    let destructive = matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Ime(_)
+                    ) || matches!(
+                        e,
+                        egui::Event::Key {
+                            key: Key::Backspace | Key::Delete | Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    );
+                    blocked |= destructive;
+                    !destructive
+                })
+            });
+            if blocked {
+                word.tool_notice = "Bỏ chọn nhiều đoạn trước khi sửa/xóa/dán".into();
+            }
+        }
+    }
     TopBottomPanel::top("word_safe_tools").show(ctx,|ui|{
         ui.horizontal_wrapped(|ui|{
             if ui.add_enabled(word.can_undo(),Button::new("↶ Hoàn tác")).clicked(){*dirty|=word.undo();}
@@ -426,16 +471,17 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             if redo{*dirty|=word.redo();}else if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z)){*dirty|=word.undo();}
             ui.separator();
             let query=ui.add(TextEdit::singleline(&mut word.query).hint_text("Tìm trong tài liệu").desired_width(150.));
-            if query.changed(){word.search_hit=None;}
-            if query.has_focus(){word.format_target=None;}
-            if ui.button("Tìm tiếp").clicked(){word.format_target=None;word.tool_notice=if word.find_next(){"Đã tìm thấy".into()}else{"Không tìm thấy".into()};}
-            if ui.add(TextEdit::singleline(&mut word.replacement).hint_text("Thay bằng").desired_width(130.)).has_focus(){word.format_target=None;}
+            if query.changed(){word.search_hit=None;word.clear_body_range();}
+            if query.has_focus(){word.format_target=None;word.clear_body_range();}
+            if ui.button("Tìm tiếp").clicked(){word.format_target=None;word.clear_body_range();word.tool_notice=if word.find_next(){"Đã tìm thấy".into()}else{"Không tìm thấy".into()};}
+            if ui.add(TextEdit::singleline(&mut word.replacement).hint_text("Thay bằng").desired_width(130.)).has_focus(){word.format_target=None;word.clear_body_range();}
             if ui.add_enabled(word.locked_reason.is_none()&&!word.query.is_empty(),Button::new("Thay tất cả (an toàn)")).on_hover_text("Chỉ thay trong từng mảnh chữ có thể sửa, không qua cấu trúc/định dạng. Có thể hoàn tác.").clicked(){
-                word.format_target=None;
+                word.format_target=None;word.clear_body_range();
                 match word.replace_safe(){Ok(n)=>{*dirty|=n>0;word.tool_notice=format!("Đã thay {n} vị trí trong các mảnh chữ chỉnh sửa được");},Err(e)=>word.tool_notice=e}
             }
         });
-        word_format_tools(ui,word,id,dirty);
+        word_multi_tools(ui,word,id,dirty);
+        if word.body_range.is_none() {word_format_tools(ui,word,id,dirty);}
         if !word.tool_notice.is_empty(){ui.weak(&word.tool_notice);}
     });
     if std::mem::take(&mut word.reset_focus) {
@@ -451,7 +497,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         if let Some(reason) = &word.locked_reason {ui.colored_label(Color32::from_rgb(190, 110, 30), reason);}
         ui.horizontal_wrapped(|ui|{
             for (i,part) in word.parts.iter().enumerate(){
-                if ui.selectable_label(word.part_index==i,&part.title).clicked(){word.part_index=i;word.page=0;word.table_view=None;word.table_page=0;word.show_paper=false;word.format_target=None;}
+                if ui.selectable_label(word.part_index==i,&part.title).clicked(){word.range_anchor=None;word.body_range=None;word.part_index=i;word.page=0;word.table_view=None;word.table_page=0;word.show_paper=false;word.format_target=None;}
             }
         });
         let part_index=word.part_index;
@@ -471,12 +517,12 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                 ComboBox::from_id_salt(("word-tables",id,part_index)).selected_text(word.table_view.map(|i|format!("Bảng {}",i+1)).unwrap_or_else(||format!("Bảng ({table_count})"))).show_ui(ui,|ui|{
                     for (i,t) in word.parts[part_index].tables.iter().enumerate().take(1000){
                         let label=if let Some((parent,r,c))=t.parent{format!("Bảng {} · lồng trong bảng {} hàng {} ô {}",i+1,parent+1,r+1,c+1)}else{format!("Bảng {} · {} hàng",i+1,t.rows.len())};
-                        if ui.selectable_label(word.table_view==Some(i),label).clicked(){word.table_view=Some(i);word.show_paper=false;word.table_page=0;word.format_target=None;}
+                        if ui.selectable_label(word.table_view==Some(i),label).clicked(){word.range_anchor=None;word.body_range=None;word.table_view=Some(i);word.show_paper=false;word.table_page=0;word.format_target=None;}
                     }
                 });
             }
-            if !word.parts[part_index].sections.is_empty(){if ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy").changed(){word.show_paper=false;word.format_target=None;}}
-            if ui.toggle_value(&mut word.show_runs,"Mảnh chữ gốc").on_hover_text("Sửa riêng từng thẻ chữ khi cần kiểm soát định dạng tại ranh giới.").changed(){word.show_paper=false;word.format_target=None;}
+            if !word.parts[part_index].sections.is_empty(){if ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy").changed(){word.clear_body_range();word.show_paper=false;word.format_target=None;}}
+            if ui.toggle_value(&mut word.show_runs,"Mảnh chữ gốc").on_hover_text("Sửa riêng từng thẻ chữ khi cần kiểm soát định dạng tại ranh giới.").changed(){word.clear_body_range();word.show_paper=false;word.format_target=None;}
 
         });
         if word.show_sections {
@@ -546,7 +592,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                             if hits{let label=ui.colored_label(BLUE,format!("Tìm thấy · Đoạn {}",idx+1));if std::mem::take(&mut word.reveal_search){label.scroll_to_me(Some(egui::Align::Center));}}else{ui.weak(format!("Đoạn {}",idx+1));}
                             if !location.is_empty(){ui.label(&location);}
                         });
-                        if locked||!editable{
+                        if locked||!editable||(word.body_range.is_some()&&!word.parts[part_index].paragraphs[idx].continuous_editable()){
                             ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
                             if has_page_break{ui.label("Ngắt trang thủ công · giữ nguyên");}
                             if has_picture{ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");}
@@ -571,6 +617,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
     // Structural edits are deferred until all editors (including table grid
     // cells) have been rendered, so no iteration uses shifted indices.
     if let Some((part, first, from, grid)) = word.pending_join.take() {
+        word.clear_body_range();
         let old_widget = Id::new(("word-paragraph", id, part, from, grid));
         match word.join_paragraphs(part, first) {
             Ok(caret) => {
@@ -599,6 +646,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         ctx.request_repaint();
     }
     if let Some((part, idx, position, grid)) = word.pending_break_delete.take() {
+        word.clear_body_range();
         match word.remove_soft_break(part, idx, position) {
             Ok(caret) => {
                 *dirty = true;
@@ -620,6 +668,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         ctx.request_repaint();
     }
     if let Some((part, idx, range, grid, insert, soft)) = word.pending_split.take() {
+        word.clear_body_range();
         let caret = insert
             .replace("\r\n", "\n")
             .replace('\r', "\n")
@@ -1020,6 +1069,164 @@ fn word_table_view(
             }
         });
 }
+fn word_multi_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, _id: u64, dirty: &mut bool) {
+    use crate::composer::Align;
+    use crate::word::{BodyFormat, BodyRange, SpacingEdit, StyleEdit};
+    let caret = word
+        .format_target
+        .as_ref()
+        .filter(|(p, _, r, grid)| *p == 0 && !*grid && r.is_empty())
+        .map(|(_, i, r, _)| (*i, r.start));
+    if word.part_index != 0 || word.table_view.is_some() || word.show_runs || word.show_sections {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(range) = word.body_range {
+            ui.strong(format!(
+                "Đã chọn đoạn {}–{}",
+                range.start.0 + 1,
+                range.end.0 + 1
+            ));
+            if ui.button("Bỏ chọn").clicked() {
+                word.clear_body_range();
+                return;
+            }
+            if ui.button("Sao chép chữ").clicked() {
+                match word.body_range_text(range) {
+                    Ok(text) => {
+                        ui.ctx().copy_text(text);
+                        word.tool_notice = "Đã sao chép văn bản thuần của vùng chọn".into();
+                    }
+                    Err(e) => word.tool_notice = e,
+                }
+            }
+            let apply = |word: &mut crate::word::WordDoc, dirty: &mut bool, edit| match word
+                .format_body_range(range, edit)
+            {
+                Ok(changed) => {
+                    *dirty |= changed;
+                    word.tool_notice.clear();
+                }
+                Err(e) => word.tool_notice = e,
+            };
+            for (label, edit) in [
+                ("B", StyleEdit::Bold(true)),
+                ("B tắt", StyleEdit::Bold(false)),
+                ("I", StyleEdit::Italic(true)),
+                ("I tắt", StyleEdit::Italic(false)),
+                ("U", StyleEdit::Underline(true)),
+                ("U tắt", StyleEdit::Underline(false)),
+            ] {
+                let b = ui.button(label);
+                #[cfg(test)]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(Id::new(("word-multi-style", _id, label)), b.rect));
+                if b.clicked() {
+                    apply(word, dirty, BodyFormat::Character(edit));
+                }
+            }
+            ui.menu_button("Phông chữ", |ui| {
+                for (i, name) in crate::composer::FONTS.iter().enumerate() {
+                    if ui.button(*name).clicked() {
+                        apply(word, dirty, BodyFormat::Character(StyleEdit::Font(i)));
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("Cỡ chữ", |ui| {
+                for size in [8, 10, 11, 12, 14, 16, 18, 20, 24, 36, 48, 72] {
+                    if ui.button(size.to_string()).clicked() {
+                        apply(
+                            word,
+                            dirty,
+                            BodyFormat::Character(StyleEdit::Size(size * 2)),
+                        );
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("Màu chữ", |ui| {
+                for (name, c) in [
+                    ("Đen", [0, 0, 0]),
+                    ("Đỏ", [192, 0, 0]),
+                    ("Xanh", [0, 83, 190]),
+                ] {
+                    if ui.button(name).clicked() {
+                        apply(word, dirty, BodyFormat::Character(StyleEdit::Color(c)));
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("Căn đoạn", |ui| {
+                for (name, a) in [
+                    ("Trái", Align::Left),
+                    ("Giữa", Align::Center),
+                    ("Phải", Align::Right),
+                    ("Đều", Align::Justify),
+                ] {
+                    if ui.button(name).clicked() {
+                        apply(word, dirty, BodyFormat::Align(a));
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("Giãn dòng", |ui| {
+                for (n, label) in [(240, "1"), (276, "1,15"), (360, "1,5"), (480, "2")] {
+                    if ui.button(label).clicked() {
+                        apply(word, dirty, BodyFormat::Spacing(SpacingEdit::Line(n)));
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.weak("Chỉ định dạng và sao chép chữ; chưa cắt/xóa/dán vùng nhiều đoạn.");
+        } else {
+            let a = ui.add_enabled(caret.is_some(), Button::new("Đánh dấu đầu vùng"));
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(Id::new(("word-multi-anchor", _id)), a.rect));
+            if a.clicked() {
+                word.range_anchor = caret;
+                word.tool_notice = "Đặt con trỏ ở đoạn khác rồi chọn tới con trỏ".into();
+            }
+            if let Some(anchor) = word.range_anchor {
+                ui.label(format!(
+                    "Đầu vùng: đoạn {}, ký tự {}",
+                    anchor.0 + 1,
+                    anchor.1
+                ));
+                let end = ui.add_enabled(caret.is_some(), Button::new("Chọn tới con trỏ"));
+                #[cfg(test)]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(Id::new(("word-multi-end", _id)), end.rect));
+                if end.clicked() {
+                    let cursor = caret.unwrap();
+                    let range = BodyRange {
+                        start: anchor.min(cursor),
+                        end: anchor.max(cursor),
+                    };
+                    match word.body_ranges(range) {
+                        Ok(_) => {
+                            word.body_range = Some(range);
+                            word.range_anchor = None;
+                            word.format_target = None;
+                            word.tool_notice.clear();
+                            ui.ctx().memory_mut(|m| {
+                                if let Some(f) = m.focused() {
+                                    m.surrender_focus(f);
+                                }
+                            });
+                        }
+                        Err(e) => word.tool_notice = e,
+                    }
+                }
+                if ui.button("Hủy đầu vùng").clicked() {
+                    word.clear_body_range();
+                    word.tool_notice.clear();
+                }
+            }
+        }
+    });
+}
 fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirty: &mut bool) {
     use crate::word::{StyleEdit, StyleKind};
     let target = word.format_target.clone();
@@ -1197,6 +1404,82 @@ fn word_paragraph_editor(
     // line break (Shift+Enter) is not a paragraph and must not be converted.
     let soft_break=ui.memory(|m|m.has_focus(widget))&&ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if *modifiers==Modifiers::SHIFT)));
     let original = p.plain();
+    if let Some(range) = word.body_range {
+        let mut job = egui::text::LayoutJob::default();
+        job.halign = align;
+        job.justify = p.alignment == Some(crate::composer::Align::Justify);
+        job.wrap.max_width = ui.available_width().max(40.);
+        let highlight = if part == 0 && !grid && (range.start.0..=range.end.0).contains(&idx) {
+            Some(
+                (if idx == range.start.0 {
+                    range.start.1
+                } else {
+                    0
+                })..(if idx == range.end.0 {
+                    range.end.1
+                } else {
+                    original.chars().count()
+                }),
+            )
+        } else {
+            None
+        };
+        let mut offset = 0;
+        for run in &p.runs {
+            let st = run.style;
+            let size = st.half_points.map_or(16., |n| n as f32 * 2. / 3.) * zoom;
+            let color = st
+                .color
+                .map_or(Color32::BLACK, |[r, g, b]| Color32::from_rgb(r, g, b));
+            let mut format = TextFormat {
+                font_id: if st.bold
+                    && ui.fonts(|f| f.families().contains(&FontFamily::Name("strong".into())))
+                {
+                    font(size)
+                } else {
+                    FontId::proportional(size)
+                },
+                color,
+                italics: st.italic,
+                underline: if st.underline {
+                    Stroke::new(1.0_f32, color)
+                } else {
+                    Stroke::NONE
+                },
+                ..Default::default()
+            };
+            let count = run.text.chars().count();
+            let mut lo = 0;
+            let mut hi = 0;
+            if let Some(r) = &highlight {
+                lo = r.start.saturating_sub(offset).min(count);
+                hi = r.end.saturating_sub(offset).min(count);
+            }
+            if lo < hi {
+                let chars = run.text.chars().collect::<Vec<_>>();
+                job.append(&chars[..lo].iter().collect::<String>(), 0., format.clone());
+                format.background = Color32::from_rgb(172, 205, 255);
+                job.append(
+                    &chars[lo..hi].iter().collect::<String>(),
+                    0.,
+                    format.clone(),
+                );
+                format.background = Color32::TRANSPARENT;
+                job.append(&chars[hi..].iter().collect::<String>(), 0., format);
+            } else {
+                job.append(&run.text, 0., format);
+            }
+            offset += count;
+        }
+        if before > 0. {
+            ui.add_space(before);
+        }
+        ui.label(job);
+        if after > 0. {
+            ui.add_space(after);
+        }
+        return;
+    }
     // Only consume a single unmodified boundary key from the focused editor.
     // Defer mutation until all table/group widgets have been rendered.
     if let Some(r) = selection.as_ref() {
@@ -1358,6 +1641,7 @@ fn word_paragraph_editor(
         }
     }
     if response.response.changed() {
+        word.clear_body_range();
         word.format_target = None;
         // Compare the exact previous selection against the new buffer.
         // Existing soft breaks are not a new Enter or paste.
@@ -1418,7 +1702,7 @@ fn word_cell_paragraph(
     dirty: &mut bool,
 ) {
     let p = &word.parts[part].paragraphs[idx];
-    if word.locked_reason.is_some() || !p.editable() {
+    if word.locked_reason.is_some() || !p.editable() || word.body_range.is_some() {
         let plain = p.plain();
         if !plain.is_empty() {
             ui.label(RichText::new(plain).size(14. * zoom));

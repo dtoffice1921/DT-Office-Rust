@@ -500,6 +500,9 @@ impl Office {
         if self.docs[i].ext != "docx" {
             return;
         }
+        if let crate::document::Content::Word(word) = &mut self.docs[i].content {
+            word.clear_body_range();
+        }
         self.whole_selected = Some(self.docs[i].id);
         self.clip_notice =
             "Đã chọn toàn bộ DOCX (kể cả bảng, hình, đầu/chân trang). Cmd/Ctrl+C để sao chép."
@@ -1265,7 +1268,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α30");
+                        ui.weak("DT Office   /   Rust 2.0 α31");
                     });
                 });
             });
