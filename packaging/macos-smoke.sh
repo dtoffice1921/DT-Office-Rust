@@ -177,3 +177,8 @@ DT_LINKED_HF_SMOKE_DIR="$work/linked-hf" cargo +stable test --locked --manifest-
 python3 packaging/linked-hf-docx-check.py "$work/linked-hf"
 run_case linked_hf_saved "$work/linked-hf/linked.docx" --word-section-view
 run_case linked_hf_composer --linked-hf-preview
+mkdir -p "$work/wrapped"
+DT_WRAPPED_SMOKE_DIR="$work/wrapped" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::wrapped_docx_gui_edits_second_page_and_saves_one_paragraph -- --nocapture
+python3 packaging/wrapped-docx-check.py "$work/wrapped"
+run_case wrapped_docx_saved "$work/wrapped/wrapped.docx"
+run_case wrapped_docx_composer --wrapped-docx-preview

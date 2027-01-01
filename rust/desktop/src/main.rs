@@ -190,6 +190,29 @@ impl Office {
                         d.dirty = true;
                     }
                 }
+            } else if path == "--wrapped-docx-preview" {
+                o.new("docx");
+                o.zoom = 0.45;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        use composer::Target;
+                        c.set_layout(composer::Paper::A5, true, 1440);
+                        c.select_header();
+                        c.edit_text(c.active, "Bài học Vật lí · phân trang tự động".into());
+                        c.toggle_page_number();
+                        c.set_page_start(3);
+                        c.active = Target::Paragraph(0);
+                        c.edit_text(
+                            c.active,
+                            (1..=60)
+                                .map(|n| {
+                                    format!("{n:03} Vật lí thực nghiệm · chuyển động và lực. ")
+                                })
+                                .collect(),
+                        );
+                        d.dirty = true;
+                    }
+                }
             } else if path == "--linked-hf-preview" {
                 o.new("docx");
                 o.zoom = 0.32;
@@ -920,7 +943,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α15");
+                        ui.weak("DT Office   /   Rust 2.0 α16");
                     });
                 });
             });

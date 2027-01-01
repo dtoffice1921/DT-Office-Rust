@@ -277,6 +277,66 @@ impl Para {
         }
         self.set_runs(out);
     }
+    fn byte_range(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let len = self.text.chars().count();
+        if range.start > range.end || range.end > len {
+            return None;
+        }
+        let byte = |i| {
+            self.text
+                .char_indices()
+                .nth(i)
+                .map_or(self.text.len(), |(n, _)| n)
+        };
+        Some(byte(range.start)..byte(range.end))
+    }
+    pub fn fragment(&self, range: Range<usize>) -> Option<Self> {
+        let bytes = self.byte_range(range.clone())?;
+        let mut f = Self {
+            text: self.text[bytes].to_owned(),
+            format: self.format,
+            spans: vec![],
+        };
+        self.style_at(range.start).put(&mut f.format);
+        let mut spans = vec![];
+        self.subset(range, &mut spans);
+        f.set_runs(spans);
+        Some(f)
+    }
+    // Operate strictly on the original character range. Even repeated text at
+    // page seams must not cause a diff to alter formatting outside the page.
+    fn replace_fragment(
+        &mut self,
+        range: Range<usize>,
+        expected: &str,
+        text: String,
+        selection: Option<Range<usize>>,
+        caret: Option<usize>,
+    ) -> bool {
+        let Some(bytes) = self.byte_range(range.clone()) else {
+            return false;
+        };
+        if self.text[bytes.clone()] != *expected || expected == text {
+            return false;
+        }
+        let Some(mut part) = self.fragment(range.clone()) else {
+            return false;
+        };
+        part.replace_text(text, selection, caret);
+        let len = self.text.chars().count();
+        let mut runs = vec![];
+        self.subset(0..range.start, &mut runs);
+        for r in part.runs() {
+            push_span(&mut runs, r.len, r.style);
+        }
+        self.subset(range.end..len, &mut runs);
+        self.text.replace_range(bytes, &part.text);
+        if runs.is_empty() {
+            CharStyle::from(part.format).put(&mut self.format);
+        }
+        self.set_runs(runs);
+        true
+    }
     pub fn styled_text(&self) -> Vec<(&str, CharStyle)> {
         if self.spans.is_empty() {
             return vec![(&self.text, self.format.into())];
@@ -851,11 +911,19 @@ impl State {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviewPage {
     pub blocks: Vec<usize>,
+    // Only for paragraphs split between visual pages; never serialized.
+    pub fragments: HashMap<usize, Range<usize>>,
     pub manual_start: Option<usize>,
     pub section_start: Option<usize>,
     pub section: u32,
     pub section_page: usize,
     pub number: u32,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct PreviewLine {
+    pub end: usize,
+    pub height: f32,
+    pub newline: bool,
 }
 impl State {
     #[cfg(test)]
@@ -865,6 +933,14 @@ impl State {
     pub fn preview_pages_by(
         &self,
         heights: &[f32],
+        body_height: impl Fn(u32) -> f32,
+    ) -> Vec<PreviewPage> {
+        self.preview_pages_with_lines(heights, &[], body_height)
+    }
+    pub fn preview_pages_with_lines(
+        &self,
+        heights: &[f32],
+        lines: &[Vec<PreviewLine>],
         body_height: impl Fn(u32) -> f32,
     ) -> Vec<PreviewPage> {
         let mut out = vec![];
@@ -896,6 +972,86 @@ impl State {
                 continue;
             }
             let h = heights.get(i).copied().unwrap_or(36.).max(1.);
+            let limit = body_height(page.section).max(1.);
+            if let (Block::Paragraph(p), Some(rows)) = (block, lines.get(i)) {
+                // Verify full coverage; malformed/overlarge measured layouts
+                // fall back to the intact, unsplit editor rather than lose text.
+                let len = p.text.chars().count();
+                const PAD: f32 = 12.;
+                let total = rows.iter().map(|r| r.height).sum::<f32>() + PAD;
+                if rows.len() > 1
+                    && rows.len() <= 20_000
+                    && rows.last().is_some_and(|r| r.end == len)
+                    && rows.windows(2).all(|w| w[0].end <= w[1].end)
+                    && rows.iter().all(|r| r.height.is_finite() && r.height > 0.)
+                    && used + total > limit
+                {
+                    let mut first = 0;
+                    while first < rows.len() {
+                        let start = if first == 0 { 0 } else { rows[first - 1].end };
+                        // A terminal empty row is already displayed by the
+                        // trailing newline on the preceding fragment.
+                        if start == len && first > 0 {
+                            break;
+                        }
+                        let mut end = first;
+                        let mut height = 0.;
+                        while end < rows.len() {
+                            let next = height + rows[end].height;
+                            // Egui renders an extra blank row when a fragment
+                            // ends in a real newline. Reserve that space.
+                            let extra = if rows[end].newline && end + 1 < rows.len() {
+                                rows[end + 1].height
+                            } else {
+                                0.
+                            };
+                            if used + next + extra + PAD > limit {
+                                break;
+                            }
+                            height = next;
+                            end += 1;
+                        }
+                        if end == first {
+                            if !page.blocks.is_empty() {
+                                let section = page.section;
+                                out.push(page);
+                                page = PreviewPage {
+                                    section,
+                                    ..Default::default()
+                                };
+                                used = 0.;
+                                continue;
+                            }
+                            // A single oversized visual line still stays intact.
+                            height = rows[first].height;
+                            end = first + 1;
+                        }
+                        let range = start..rows[end - 1].end;
+                        page.blocks.push(i);
+                        if first != 0 || end != rows.len() {
+                            page.fragments.insert(i, range);
+                        }
+                        used += height
+                            + PAD
+                            + if rows[end - 1].newline && end < rows.len() {
+                                rows[end].height
+                            } else {
+                                0.
+                            };
+                        first = end;
+                        if first < rows.len() && rows[first - 1].end < len {
+                            let section = page.section;
+                            out.push(page);
+                            page = PreviewPage {
+                                section,
+                                ..Default::default()
+                            };
+                            used = 0.;
+                        }
+                    }
+                    continue;
+                }
+            }
             if !page.blocks.is_empty() && used + h > body_height(page.section).max(1.) {
                 let section = page.section;
                 out.push(page);
@@ -955,6 +1111,7 @@ pub struct Composer {
     pub table_message: String,
     pub preview_heights: Vec<f32>,
     pub preview_geometry: Option<(f32, f32)>,
+    pub fragment_focus: Option<(usize, usize)>,
     pub picture_textures: HashMap<usize, (std::sync::Arc<Vec<u8>>, eframe::egui::TextureHandle)>,
     pub ribbon: usize,
     pub rows: usize,
@@ -972,6 +1129,7 @@ impl Default for Composer {
             table_message: String::new(),
             preview_heights: vec![],
             preview_geometry: None,
+            fragment_focus: None,
             picture_textures: HashMap::new(),
             ribbon: 0,
             rows: 2,
@@ -1029,6 +1187,7 @@ impl Composer {
         };
         Self::push(&mut self.redo, std::mem::replace(&mut self.state, prev));
         self.preview_geometry = None;
+        self.fragment_focus = None;
         self.selection = None;
         self.normalize();
         true
@@ -1039,6 +1198,7 @@ impl Composer {
         };
         Self::push(&mut self.undo, std::mem::replace(&mut self.state, next));
         self.preview_geometry = None;
+        self.fragment_focus = None;
         self.selection = None;
         self.normalize();
         true
@@ -1111,6 +1271,34 @@ impl Composer {
                 p.replace_text(text, selection, new_caret);
             }
         })
+    }
+    pub fn edit_fragment(
+        &mut self,
+        block: usize,
+        range: Range<usize>,
+        expected: &str,
+        text: String,
+        selection: Option<Range<usize>>,
+        caret: Option<usize>,
+    ) -> bool {
+        let target = Target::Paragraph(block);
+        let start = range.start;
+        let new_caret = caret
+            .unwrap_or_else(|| text.chars().count())
+            .min(text.chars().count());
+        let mut edited = false;
+        let changed = self.change(|s| {
+            if let Some(p) = s.para_mut(target) {
+                edited = p.replace_fragment(range, expected, text, selection, Some(new_caret));
+            }
+        });
+        if changed && edited {
+            self.active = target;
+            self.selection = Some(start + new_caret..start + new_caret);
+            self.fragment_focus = Some((block, start + new_caret));
+            self.preview_geometry = None;
+        }
+        changed && edited
     }
     pub fn active_section(&self) -> u32 {
         self.state.section_for(self.active)
@@ -2445,6 +2633,344 @@ mod tests {
         c.active = Target::Paragraph(last);
         assert!(c.delete_block());
         assert!(matches!(c.state.blocks.last(), Some(Block::Paragraph(_))));
+    }
+    #[test]
+    fn visual_line_pages_cover_exact_ranges_and_keep_real_breaks() {
+        let mut c = Composer::default();
+        c.edit_text(c.active, "abcdefghij".into());
+        c.set_page_start(7);
+        c.insert_page_break();
+        c.edit_text(c.active, "next".into());
+        c.insert_section_break();
+        c.edit_text(c.active, "last".into());
+        let lines = vec![
+            (1..=5)
+                .map(|i| PreviewLine {
+                    end: i * 2,
+                    height: 10.,
+                    newline: false,
+                })
+                .collect(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ];
+        let pages = c
+            .state
+            .preview_pages_with_lines(&[50., 0., 12., 0., 12.], &lines, |_| 35.);
+        assert_eq!(
+            pages.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![7, 8, 9, 10, 11]
+        );
+        let ranges: Vec<_> = pages
+            .iter()
+            .filter_map(|p| p.fragments.get(&0).cloned())
+            .collect();
+        assert_eq!(ranges, vec![0..4, 4..8, 8..10]);
+        assert_eq!(pages[3].manual_start, Some(1));
+        assert_eq!(pages[4].section_start, Some(3));
+        assert_eq!(c.state.blocks.len(), 5);
+        // Invalid coverage never clips content.
+        let wrong = vec![vec![
+            PreviewLine {
+                end: 1,
+                height: 40.,
+                newline: false,
+            },
+            PreviewLine {
+                end: 2,
+                height: 40.,
+                newline: false,
+            },
+        ]];
+        let plan = c
+            .state
+            .preview_pages_with_lines(&[50., 0., 12., 0., 12.], &wrong, |_| 35.);
+        assert_eq!(plan[0].blocks, vec![0]);
+        assert!(plan[0].fragments.is_empty());
+        let mut hard = Composer::default();
+        hard.edit_text(hard.active, "a\nb\nc\n".into());
+        let rows = vec![vec![
+            PreviewLine {
+                end: 2,
+                height: 10.,
+                newline: true,
+            },
+            PreviewLine {
+                end: 4,
+                height: 10.,
+                newline: true,
+            },
+            PreviewLine {
+                end: 6,
+                height: 10.,
+                newline: true,
+            },
+            PreviewLine {
+                end: 6,
+                height: 10.,
+                newline: false,
+            },
+        ]];
+        let hard_pages = hard.state.preview_pages_with_lines(&[40.], &rows, |_| 35.);
+        let p = hard.state.para(hard.active).unwrap();
+        let joined = hard_pages
+            .iter()
+            .map(|page| p.fragment(page.fragments[&0].clone()).unwrap().text)
+            .collect::<String>();
+        assert_eq!(joined, p.text);
+        assert_eq!(hard_pages.len(), 3);
+    }
+    #[test]
+    fn fragment_edit_checks_original_and_keeps_neighboring_styles_and_unicode() {
+        let mut c = Composer::default();
+        let original = "Đầu a\u{0301} giữa giữa cuối";
+        c.edit_text(c.active, original.into());
+        let p = c.state.para_mut(c.active).unwrap();
+        p.apply_partial(
+            0..3,
+            Format::default(),
+            Format {
+                bold: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let len = original.chars().count();
+        p.apply_partial(
+            len - 4..len,
+            Format::default(),
+            Format {
+                italic: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let original = c.state.clone();
+        let range = 4..len - 5;
+        let expected = c
+            .state
+            .para(c.active)
+            .unwrap()
+            .fragment(range.clone())
+            .unwrap()
+            .text;
+        assert!(!c.edit_fragment(0, range.clone(), "stale", "wrong".into(), None, None));
+        assert_eq!(c.state, original);
+        assert!(c.edit_fragment(
+            0,
+            range.clone(),
+            &expected,
+            "Việt Nam 🇻🇳".into(),
+            None,
+            None
+        ));
+        let p = c.state.para(c.active).unwrap();
+        assert_eq!(p.text, "Đầu Việt Nam 🇻🇳 cuối");
+        assert!(p.style_at(0).bold);
+        assert!(p.style_at(p.text.chars().count() - 1).italic);
+        assert_eq!(
+            c.fragment_focus,
+            Some((0, 4 + "Việt Nam 🇻🇳".chars().count()))
+        );
+        assert!(c.undo());
+        assert_eq!(c.state, original);
+        assert!(c.redo());
+        assert_eq!(c.state.para(c.active).unwrap().text, "Đầu Việt Nam 🇻🇳 cuối");
+    }
+    #[test]
+    fn wrapped_docx_gui_edits_second_page_and_saves_one_paragraph() {
+        use eframe::egui::{self, Event, Id, Key, Modifiers, PointerButton, RawInput, Rect};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrapped.docx");
+        let mut doc = crate::document::Document::new(31, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.set_layout(Paper::A5, true, 1440);
+        c.select_header();
+        c.edit_text(c.active, "Bài kiểm thử".into());
+        c.toggle_page_number();
+        c.set_page_start(3);
+        c.active = Target::Paragraph(0);
+        let original = (1..=90)
+            .map(|n| format!("{n:03} Vật lí thực nghiệm a\u{0301} · chuyển động và lực. "))
+            .collect::<String>();
+        c.edit_text(c.active, original.clone());
+        c.selection = Some(0..3);
+        c.apply_ribbon(
+            Format::default(),
+            Format {
+                bold: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let len = original.chars().count();
+        c.selection = Some(len - 5..len);
+        c.apply_ribbon(
+            Format::default(),
+            Format {
+                italic: true,
+                ..Default::default()
+            },
+            false,
+        );
+        c.selection = None;
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("strong".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 1300.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 0.45, true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        render(&mut doc, RawInput::default());
+        render(&mut doc, RawInput::default());
+        let plan = ctx
+            .data(|d| d.get_temp::<Vec<PreviewPage>>(Id::new(("composer-plan", 31u64))))
+            .unwrap();
+        assert!(plan.len() >= 3, "{} pages", plan.len());
+        let ranges: Vec<_> = plan.iter().map(|p| p.fragments[&0].clone()).collect();
+        assert_eq!(ranges[0].start, 0);
+        assert_eq!(ranges.last().unwrap().end, len);
+        assert!(ranges.windows(2).all(|w| w[0].end == w[1].start));
+        use unicode_segmentation::UnicodeSegmentation;
+        let boundaries: std::collections::HashSet<_> = original
+            .graphemes(true)
+            .scan(0usize, |n, g| {
+                *n += g.chars().count();
+                Some(*n)
+            })
+            .collect();
+        assert!(ranges.iter().all(|r| boundaries.contains(&r.end)));
+
+        assert_eq!(plan[1].number, 4);
+        let old_state = match &doc.content {
+            crate::document::Content::Composer(c) => c.state.clone(),
+            _ => panic!(),
+        };
+        let range = ranges[1].clone();
+        let rect = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("fragment-rect", 31u64, 0usize, range.start))))
+            .unwrap();
+        let pos = rect.center();
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::PointerMoved(pos)],
+                ..Default::default()
+            },
+        );
+        for pressed in [true, false] {
+            render(
+                &mut doc,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let new = "Nội dung trang hai đã sửa · ";
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Text(new.into()),
+                ],
+                ..Default::default()
+            },
+        );
+        let expected = format!(
+            "{}{new}{}",
+            original.chars().take(range.start).collect::<String>(),
+            original.chars().skip(range.end).collect::<String>()
+        );
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.para(Target::Paragraph(0)).unwrap().text, expected);
+        assert_eq!(c.state.blocks.len(), 1);
+        assert!(c.state.para(c.active).unwrap().style_at(0).bold);
+        assert!(
+            c.state
+                .para(c.active)
+                .unwrap()
+                .style_at(expected.chars().count() - 1)
+                .italic
+        );
+        let first_edit = c.state.clone();
+        // Continue typing without another click after the page ranges reflow.
+        render(&mut doc, RawInput::default());
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::Text("!".into())],
+                ..Default::default()
+            },
+        );
+        let caret = range.start + new.chars().count();
+        let expected = format!(
+            "{}!{}",
+            expected.chars().take(caret).collect::<String>(),
+            expected.chars().skip(caret).collect::<String>()
+        );
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.para(Target::Paragraph(0)).unwrap().text, expected);
+        let edited = c.state.clone();
+        doc.save(&path).unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.undo());
+        assert_eq!(c.state, first_edit);
+        assert!(c.undo());
+        assert_eq!(c.state, old_state);
+        assert!(c.redo());
+        assert!(c.redo());
+        assert_eq!(c.state, edited);
+        let xml = ooxml::read(
+            &mut ZipArchive::new(File::open(&path).unwrap()).unwrap(),
+            "word/document.xml",
+        )
+        .unwrap();
+        assert_eq!(xml.matches("<w:p>").count(), 1);
+        assert!(!xml.contains("w:type=\"page\""));
+        let crate::document::Content::Word(w) =
+            crate::document::Document::open(32, &path).unwrap().content
+        else {
+            panic!()
+        };
+        assert_eq!(w.parts[0].paragraphs.len(), 1);
+        if let Some(dest) = std::env::var_os("DT_WRAPPED_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            std::fs::copy(&path, dest.join("wrapped.docx")).unwrap();
+            std::fs::write(dest.join("expected.txt"), expected).unwrap();
+        }
     }
     #[test]
     fn linked_headers_gui_preserves_text_styles_and_page_fields() {

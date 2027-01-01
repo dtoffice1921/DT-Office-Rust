@@ -928,14 +928,22 @@ fn composer_view(
             doc.preview_geometry=Some((content_w,zoom));
             doc.preview_heights=doc.state.blocks.iter().enumerate().map(|(i,b)|estimate_block(b,geometry(doc.state.section(doc.state.section_at(i))).3,zoom)).collect();
         }
-        let plan=doc.state.preview_pages_by(&doc.preview_heights,|sid|geometry(doc.state.section(sid)).4);
+        let lines:Vec<_>=doc.state.blocks.iter().enumerate().map(|(i,b)|match b{
+            Block::Paragraph(p)=>composer_lines(ui,p,geometry(doc.state.section(doc.state.section_at(i))).3,zoom),
+            _=>vec![],
+        }).collect();
+        let plan=doc.state.preview_pages_with_lines(&doc.preview_heights,&lines,|sid|geometry(doc.state.section(sid)).4);
+        #[cfg(test)]
+        ctx.data_mut(|d|d.insert_temp(Id::new(("composer-plan",id)),plan.clone()));
+        let mut pending_fragment=None;
         let mut measured=doc.preview_heights.clone();
         doc.picture_textures.retain(|i,(bytes,_)|matches!(doc.state.blocks.get(*i),Some(Block::Picture(p)) if std::sync::Arc::ptr_eq(bytes,&p.rgba)));
         let mut remove_break=None;
         ui.horizontal_wrapped(|ui|{
             let (tw,th)=doc.active_props().width_height();
             ui.weak(format!("{} trang xem trước · phần đang chỉnh {:.1} × {:.1} cm · lề {:.2} cm",plan.len(),tw as f32*2.54/1440.,th as f32*2.54/1440.,doc.active_props().margin as f32*2.54/1440.));
-            ui.weak("Ngắt tự động giữa các khối chỉ là ước lượng; Word phân trang lại.");
+            ui.weak("Phân trang theo dòng văn bản; bảng/ảnh vẫn theo khối. Word có thể phân trang lại.");
+            if plan.iter().any(|p|!p.fragments.is_empty()){ui.weak("Đoạn dài: chọn và sửa chữ trong từng trang; chưa chọn xuyên trang.");}
         });
         let sid=doc.active_section();
         if plan.iter().filter(|p|p.section==sid).count()==1 && doc.active_props().different_first && crate::composer::State::hf_kind(doc.active).is_some_and(|k|!k.first()){
@@ -983,8 +991,15 @@ fn composer_view(
                                     for &i in &page.blocks{
                                         if i>=doc.state.blocks.len(){continue;}
                                         let y=ui.cursor().min.y;
-                                        edit_composer_block(ui,doc,id,i,zoom,content_w,dirty);
-                                        measured[i]=(ui.cursor().min.y-y).max(1.);
+                                        if let Some(range)=page.fragments.get(&i){
+                                            edit_composer_fragment(ui,doc,id,i,range.clone(),zoom,content_w,&mut pending_fragment);
+                                        }else{
+                                            if matches!(doc.state.blocks[i],Block::Paragraph(_)){
+                                                restore_fragment_cursor(ui,doc,i,0..doc.state.para(Target::Paragraph(i)).map_or(0,|p|p.text.chars().count()),Id::new(("compose_text",id,Target::Paragraph(i))));
+                                            }
+                                            edit_composer_block(ui,doc,id,i,zoom,content_w,dirty);
+                                            measured[i]=(ui.cursor().min.y-y).max(1.);
+                                        }
                                     }
                                     let used=ui.cursor().min.y-body_top;
                                     if used>body_h+1.{ui.weak("Khối vượt vùng nội dung; không cắt mất khi xem.");}
@@ -1013,6 +1028,11 @@ fn composer_view(
                 if ui.small_button("+ Đoạn mới").clicked(){*dirty|=doc.insert_para();}
             });
         });
+        if let Some(edit)=pending_fragment{
+            if doc.edit_fragment(edit.block,edit.range,&edit.expected,edit.text,edit.selection,edit.caret){
+                *dirty=true;ctx.memory_mut(|m|{if let Some(f)=m.focused(){m.surrender_focus(f);}});ctx.request_repaint();
+            }else{ui.colored_label(Color32::DARK_RED,"Không thể sửa đoạn: dữ liệu đã thay đổi hoặc vượt giới hạn.");}
+        }
         if let Some(i)=remove_break{
             // Deferred until the layout pass ends so indices remain stable.
             if matches!(doc.state.blocks.get(i),Some(Block::PageBreak)){
@@ -1020,7 +1040,7 @@ fn composer_view(
             }
         }
         if measured.len()==doc.state.blocks.len(){
-            if doc.state.preview_pages_by(&measured,|sid|geometry(doc.state.section(sid)).4)!=plan{ctx.request_repaint();}
+            if doc.state.preview_pages_with_lines(&measured,&lines,|sid|geometry(doc.state.section(sid)).4)!=plan{ctx.request_repaint();}
             doc.preview_heights=measured;
         }else{doc.preview_heights.clear();ctx.request_repaint();}
     });
@@ -1386,6 +1406,219 @@ fn edit_equation_block(
         });
 }
 
+fn composer_galley(
+    ui: &Ui,
+    para: &crate::composer::Para,
+    width: f32,
+    zoom: f32,
+) -> std::sync::Arc<egui::Galley> {
+    use crate::composer::COLORS;
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    for (segment, style) in para.styled_text() {
+        let code = u32::from_str_radix(COLORS[style.color].1, 16).unwrap_or(0);
+        let color = Color32::from_rgb((code >> 16) as u8, (code >> 8) as u8, code as u8);
+        let size = style.size as f32 * 1.35 * zoom;
+        job.append(
+            segment,
+            0.,
+            TextFormat {
+                font_id: if style.bold {
+                    font(size)
+                } else {
+                    FontId::proportional(size)
+                },
+                color,
+                italics: style.italic,
+                underline: if style.underline {
+                    Stroke::new(1.0_f32, color)
+                } else {
+                    Stroke::NONE
+                },
+                line_height: Some(size * para.format.spacing as f32 / 240.),
+                ..Default::default()
+            },
+        );
+    }
+    ui.fonts(|fonts| fonts.layout_job(job))
+}
+fn composer_lines(
+    ui: &Ui,
+    p: &crate::composer::Para,
+    width: f32,
+    zoom: f32,
+) -> Vec<crate::composer::PreviewLine> {
+    use crate::composer::PreviewLine;
+    use unicode_segmentation::UnicodeSegmentation;
+    if p.text.is_empty() {
+        return vec![];
+    }
+    let galley = composer_galley(ui, p, width.max(42.) - 6., zoom);
+    if galley.rows.len() > 20_000 {
+        return vec![];
+    }
+    // Avoid page seams inside combining marks/emoji grapheme clusters.
+    let mut graphemes = p.text.graphemes(true);
+    let mut boundary = 0;
+    let mut lines = vec![];
+    let mut end = 0;
+    let mut height = 0.;
+    for row in &galley.rows {
+        end += row.char_count_including_newline();
+        height += row.rect.height().max(1.);
+        while boundary < end {
+            let Some(cluster) = graphemes.next() else {
+                return vec![];
+            };
+            boundary += cluster.chars().count();
+        }
+        if boundary == end {
+            lines.push(PreviewLine {
+                end,
+                height,
+                newline: row.ends_with_newline,
+            });
+            height = 0.;
+        }
+    }
+    if end != p.text.chars().count() {
+        return vec![];
+    }
+    lines
+}
+struct FragmentEdit {
+    block: usize,
+    range: std::ops::Range<usize>,
+    expected: String,
+    text: String,
+    selection: Option<std::ops::Range<usize>>,
+    caret: Option<usize>,
+}
+fn restore_fragment_cursor(
+    ui: &Ui,
+    doc: &mut crate::composer::Composer,
+    i: usize,
+    range: std::ops::Range<usize>,
+    widget: Id,
+) {
+    let Some((block, caret)) = doc.fragment_focus else {
+        return;
+    };
+    let len = doc
+        .state
+        .para(crate::composer::Target::Paragraph(i))
+        .map_or(0, |p| p.text.chars().count());
+    if block != i || caret < range.start || (caret >= range.end && range.end != len) {
+        return;
+    }
+    let local = caret.min(range.end) - range.start;
+    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), widget).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(local),
+        )));
+    state.store(ui.ctx(), widget);
+    ui.memory_mut(|m| m.request_focus(widget));
+    doc.fragment_focus = None;
+}
+fn edit_composer_fragment(
+    ui: &mut Ui,
+    doc: &mut crate::composer::Composer,
+    id: u64,
+    block: usize,
+    range: std::ops::Range<usize>,
+    zoom: f32,
+    width: f32,
+    pending: &mut Option<FragmentEdit>,
+) {
+    use crate::composer::{Align as PAlign, Target};
+    let target = Target::Paragraph(block);
+    let Some(p) = doc
+        .state
+        .para(target)
+        .and_then(|p| p.fragment(range.clone()))
+    else {
+        return;
+    };
+    let widget = Id::new(("compose_fragment", id, block, range.start));
+    restore_fragment_cursor(ui, doc, block, range.clone(), widget);
+    let local = if doc.active == target && ui.memory(|m| m.has_focus(widget)) {
+        doc.selection
+            .clone()
+            .filter(|s| s.start >= range.start && s.end <= range.end)
+            .map(|s| s.start - range.start..s.end - range.start)
+    } else {
+        None
+    };
+    let mut text = p.text.clone();
+    let mut layouter = |ui: &Ui, text: &str, w: f32| {
+        let preview;
+        let para = if text == p.text {
+            &p
+        } else {
+            preview = p.preview(text, local.clone());
+            &preview
+        };
+        composer_galley(ui, para, w, zoom)
+    };
+    let editing = doc.active == target && ui.memory(|m| m.has_focus(widget));
+    let align = match p.format.align {
+        PAlign::Center => Align::Center,
+        PAlign::Right => Align::Max,
+        _ => Align::Min,
+    };
+    let response = Frame::new()
+        .fill(if editing {
+            Color32::from_rgb(245, 249, 255)
+        } else {
+            Color32::WHITE
+        })
+        .stroke(Stroke::new(if editing { 1.0_f32 } else { 0.0_f32 }, BLUE))
+        .inner_margin(3)
+        .show(ui, |ui| {
+            ui.set_width(width.max(42.) - 6.);
+            TextEdit::multiline(&mut text)
+                .id(widget)
+                .layouter(&mut layouter)
+                .font(FontId::proportional(p.format.size as f32 * 1.35 * zoom))
+                .frame(false)
+                .desired_width(width.max(42.) - 6.)
+                .desired_rows(1)
+                .horizontal_align(align)
+                .show(ui)
+        })
+        .inner;
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            Id::new(("fragment-rect", id, block, range.start)),
+            response.response.rect,
+        )
+    });
+    let focused = response.response.clicked() || response.response.has_focus();
+    if focused || response.response.changed() {
+        doc.active = target;
+        let cursor = response.cursor_range;
+        if response.response.changed() && pending.is_none() {
+            // Defer any edit until all pages are drawn with this immutable plan.
+            *pending = Some(FragmentEdit {
+                block,
+                range: range.clone(),
+                expected: p.text.clone(),
+                text,
+                selection: local,
+                caret: cursor.map(|r| r.primary.ccursor.index),
+            });
+        } else if focused {
+            doc.selection = cursor.map(|r| {
+                let a = range.start + r.primary.ccursor.index.min(range.len());
+                let b = range.start + r.secondary.ccursor.index.min(range.len());
+                a.min(b)..a.max(b)
+            });
+        }
+    }
+}
 fn edit_composer_para(
     ui: &mut Ui,
     doc: &mut crate::composer::Composer,
@@ -1431,8 +1664,6 @@ fn edit_composer_para_instance(
         _ => Align::Min,
     };
     let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = wrap_width;
         let preview;
         let para = if text == p.text {
             &p
@@ -1440,32 +1671,7 @@ fn edit_composer_para_instance(
             preview = p.preview(text, selection.clone());
             &preview
         };
-        for (segment, style) in para.styled_text() {
-            let code = u32::from_str_radix(COLORS[style.color].1, 16).unwrap_or(0);
-            let color = Color32::from_rgb((code >> 16) as u8, (code >> 8) as u8, code as u8);
-            let size = style.size as f32 * 1.35 * zoom;
-            job.append(
-                segment,
-                0.,
-                TextFormat {
-                    font_id: if style.bold {
-                        font(size)
-                    } else {
-                        FontId::proportional(size)
-                    },
-                    color,
-                    italics: style.italic,
-                    underline: if style.underline {
-                        Stroke::new(1.0_f32, color)
-                    } else {
-                        Stroke::NONE
-                    },
-                    line_height: Some(size * f.spacing as f32 / 240.),
-                    ..Default::default()
-                },
-            );
-        }
-        ui.fonts(|fonts| fonts.layout_job(job))
+        composer_galley(ui, para, wrap_width, zoom)
     };
     let editing = doc.active == target;
     let response = Frame::new()
