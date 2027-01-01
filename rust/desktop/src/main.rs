@@ -136,6 +136,28 @@ impl Office {
                 o.startup_dialog = Some(false);
             } else if path == "--new-docx" {
                 o.new("docx");
+            } else if path == "--paged-docx-preview" {
+                o.new("docx");
+                o.zoom = 0.45;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        c.change(|s| {
+                            s.paper = composer::Paper::A5;
+                            s.landscape = true;
+                        });
+                        c.select_header();
+                        c.edit_text(composer::Target::Header, "Đầu trang dùng chung".into());
+                        c.select_footer();
+                        c.edit_text(composer::Target::Footer, "Chân trang dùng chung".into());
+                        c.toggle_page_number();
+                        c.active = composer::Target::Paragraph(0);
+                        c.edit_text(c.active, "Trang thứ nhất – nội dung".into());
+                        c.insert_page_break();
+                        c.edit_text(c.active, "Trang thứ hai – nội dung".into());
+                        c.ribbon = 1;
+                        d.dirty = true;
+                    }
+                }
             } else if path == "--equation-docx-preview" {
                 o.new("docx");
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
@@ -758,7 +780,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α9");
+                        ui.weak("DT Office   /   Rust 2.0 α10");
                     });
                 });
             });

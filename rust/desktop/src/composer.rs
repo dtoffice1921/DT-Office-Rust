@@ -317,6 +317,7 @@ pub enum Block {
     Table(Table),
     Equation(String),
     Picture(crate::picture::Picture),
+    PageBreak,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -324,6 +325,7 @@ pub enum Target {
     Cell(usize, usize),
     Equation(usize),
     Picture(usize),
+    PageBreak(usize),
     Header,
     Footer,
 }
@@ -376,7 +378,7 @@ impl State {
                 Block::Table(t) => t.cells.get(j),
                 _ => None,
             },
-            Target::Equation(_) | Target::Picture(_) => None,
+            Target::Equation(_) | Target::Picture(_) | Target::PageBreak(_) => None,
             Target::Header => self.header.as_ref(),
             Target::Footer => self.footer.as_ref(),
         }
@@ -391,7 +393,7 @@ impl State {
                 Block::Table(t) => t.cells.get_mut(j),
                 _ => None,
             },
-            Target::Equation(_) | Target::Picture(_) => None,
+            Target::Equation(_) | Target::Picture(_) | Target::PageBreak(_) => None,
             Target::Header => self.header.as_mut(),
             Target::Footer => self.footer.as_mut(),
         }
@@ -407,6 +409,7 @@ impl State {
                 Block::Table(t) => out.extend((0..t.cells.len()).map(|j| Target::Cell(i, j))),
                 Block::Equation(_) => out.push(Target::Equation(i)),
                 Block::Picture(_) => out.push(Target::Picture(i)),
+                Block::PageBreak => out.push(Target::PageBreak(i)),
             }
         }
         if self.footer.is_some() {
@@ -418,6 +421,7 @@ impl State {
         match target {
             Target::Equation(i) => matches!(self.blocks.get(i), Some(Block::Equation(_))),
             Target::Picture(i) => matches!(self.blocks.get(i), Some(Block::Picture(_))),
+            Target::PageBreak(i) => matches!(self.blocks.get(i), Some(Block::PageBreak)),
             _ => self.para(target).is_some(),
         }
     }
@@ -453,9 +457,44 @@ impl State {
                 .map(|p| p.text.len() + 96 + p.spans.len() * std::mem::size_of::<Span>())
                 .sum::<usize>()
     }
-    fn width_height(&self) -> (u32, u32) {
+    pub fn width_height(&self) -> (u32, u32) {
         let (w, h) = self.paper.size();
         if self.landscape { (h, w) } else { (w, h) }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewPage {
+    pub blocks: Vec<usize>,
+    pub manual_start: Option<usize>,
+}
+impl State {
+    /// Preview-only pagination between whole editable blocks. Manual breaks
+    /// are authoritative; estimated breaks are never written into the file.
+    pub fn preview_pages(&self, heights: &[f32], body_height: f32) -> Vec<PreviewPage> {
+        let mut out = Vec::new();
+        let mut page = PreviewPage::default();
+        let mut used = 0.;
+        for (i, block) in self.blocks.iter().enumerate() {
+            if matches!(block, Block::PageBreak) {
+                out.push(page);
+                page = PreviewPage {
+                    manual_start: Some(i),
+                    ..Default::default()
+                };
+                used = 0.;
+                continue;
+            }
+            let height = heights.get(i).copied().unwrap_or(36.).max(1.);
+            if !page.blocks.is_empty() && used + height > body_height.max(1.) {
+                out.push(page);
+                page = PreviewPage::default();
+                used = 0.;
+            }
+            page.blocks.push(i);
+            used += height;
+        }
+        out.push(page);
+        out
     }
 }
 pub struct Composer {
@@ -463,6 +502,8 @@ pub struct Composer {
     pub active: Target,
     pub selection: Option<Range<usize>>,
     pub request_picture: bool,
+    pub preview_heights: Vec<f32>,
+    pub preview_geometry: Option<(f32, f32)>,
     pub picture_textures: HashMap<usize, (std::sync::Arc<Vec<u8>>, eframe::egui::TextureHandle)>,
     pub ribbon: usize,
     pub rows: usize,
@@ -477,6 +518,8 @@ impl Default for Composer {
             active: Target::Paragraph(0),
             selection: None,
             request_picture: false,
+            preview_heights: vec![],
+            preview_geometry: None,
             picture_textures: HashMap::new(),
             ribbon: 0,
             rows: 2,
@@ -620,7 +663,8 @@ impl Composer {
             Target::Paragraph(i)
             | Target::Cell(i, _)
             | Target::Equation(i)
-            | Target::Picture(i) => i + 1,
+            | Target::Picture(i)
+            | Target::PageBreak(i) => i + 1,
             _ => self.state.blocks.len(),
         }
         .min(self.state.blocks.len())
@@ -714,12 +758,40 @@ impl Composer {
             }
         })
     }
+    pub fn insert_page_break(&mut self) -> bool {
+        let i = self.insert_index();
+        let append = i == self.state.blocks.len();
+        if self.state.blocks.len() + 1 + usize::from(append) > MAX_BLOCKS {
+            return false;
+        }
+        let f = self.format();
+        let changed = self.change(|s| {
+            s.blocks.insert(i, Block::PageBreak);
+            if append {
+                s.blocks.push(Block::Paragraph(Para {
+                    text: String::new(),
+                    format: f,
+                    spans: vec![],
+                }));
+            }
+        });
+        if changed {
+            self.active = if append {
+                Target::Paragraph(i + 1)
+            } else {
+                Target::PageBreak(i)
+            };
+            self.selection = None;
+        }
+        changed
+    }
     pub fn delete_block(&mut self) -> bool {
         let i = match self.active {
             Target::Paragraph(i)
             | Target::Cell(i, _)
             | Target::Equation(i)
-            | Target::Picture(i) => i,
+            | Target::Picture(i)
+            | Target::PageBreak(i) => i,
             _ => return false,
         };
         let changed = self.change(|s| {
@@ -766,6 +838,7 @@ impl Composer {
                 Block::Paragraph(p) => p.text.clone(),
                 Block::Equation(source) => crate::equation::linear(source),
                 Block::Picture(pic) => format!("[Ảnh: {}]", pic.name),
+                Block::PageBreak => String::new(),
                 Block::Table(t) => t
                     .cells
                     .chunks(t.cols)
@@ -812,6 +885,7 @@ impl Composer {
                     media.insert(format!("word/media/{filename}"), pic.bytes.clone());
                 }
                 Block::Table(t) => body.push_str(&table(t, width)?),
+                Block::PageBreak => body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#),
             }
         }
         let mut section = String::from("<w:sectPr>");
@@ -984,6 +1058,164 @@ fn table(t: &Table, width: u32) -> Result<String> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek};
+    #[test]
+    fn preview_plan_keeps_every_block_and_authoritative_manual_breaks() {
+        let mut s = State::default();
+        s.blocks = vec![
+            Block::Paragraph(Para::default()),
+            Block::Paragraph(Para::default()),
+            Block::PageBreak,
+            Block::PageBreak,
+            Block::Paragraph(Para::default()),
+        ];
+        let pages = s.preview_pages(&[60., 60., 0., 0., 200.], 100.);
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[0].blocks, vec![0]);
+        assert_eq!(pages[1].blocks, vec![1]);
+        assert!(pages[2].blocks.is_empty());
+        assert_eq!(pages[2].manual_start, Some(2));
+        assert_eq!(pages[3].manual_start, Some(3));
+        assert_eq!(pages[3].blocks, vec![4]);
+    }
+    #[test]
+    fn page_break_gui_two_pages_shared_header_footer_and_save() {
+        use eframe::egui::{self, Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages.docx");
+        let edited = dir.path().join("pages-edit.docx");
+        let mut doc = crate::document::Document::new(13, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.change(|s| {
+            s.paper = Paper::A5;
+            s.landscape = true;
+            s.margin = 1440;
+        });
+        c.select_header();
+        c.edit_text(Target::Header, "Đầu trang chung".into());
+        c.select_footer();
+        c.edit_text(Target::Footer, "Chân trang chung".into());
+        c.toggle_page_number();
+        c.active = Target::Paragraph(0);
+        c.edit_text(c.active, "Trang một".into());
+        c.ribbon = 1;
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024., 768.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 0.55, true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        render(&mut doc, RawInput::default());
+        render(&mut doc, RawInput::default());
+        let button = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("break-insert", 13u64))))
+            .unwrap()
+            .center();
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::PointerMoved(button)],
+                ..Default::default()
+            },
+        );
+        for pressed in [true, false] {
+            render(
+                &mut doc,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos: button,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(matches!(c.state.blocks[1], Block::PageBreak));
+        assert_eq!(c.active, Target::Paragraph(2));
+        let field = Id::new(("compose_text", 13u64, Target::Paragraph(2)));
+        ctx.memory_mut(|m| m.request_focus(field));
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::Text("Trang hai".into())],
+                ..Default::default()
+            },
+        );
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            c.state.para(Target::Paragraph(2)).unwrap().text,
+            "Trang hai"
+        );
+        assert_eq!(c.state.preview_pages(&c.preview_heights, 250.).len(), 2);
+        let rect0 = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("page-rect", 13u64, 0usize))))
+            .unwrap();
+        let rect1 = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("page-rect", 13u64, 1usize))))
+            .unwrap();
+        let (tw, th) = c.state.width_height();
+        let scale = 0.55 / 15.;
+        assert!(
+            (rect0.width() - tw as f32 * scale).abs() < 12.,
+            "page width: {rect0:?}"
+        );
+        assert!(
+            (rect0.height() - th as f32 * scale).abs() < 15.,
+            "page height: {rect0:?}"
+        );
+        assert!(rect1.top() > rect0.bottom());
+        assert!(doc.dirty);
+        doc.save(&path).unwrap();
+        if let Some(dest) = std::env::var_os("DT_PAGES_SMOKE_OUTPUT") {
+            std::fs::copy(&path, dest).unwrap();
+        }
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.undo()); // page two text
+        assert!(c.undo()); // page break and added paragraph, one transaction
+        assert_eq!(c.state.blocks.len(), 1);
+        assert!(c.redo());
+        assert!(matches!(c.state.blocks[1], Block::PageBreak));
+        assert!(c.redo());
+        assert_eq!(
+            c.state.para(Target::Paragraph(2)).unwrap().text,
+            "Trang hai"
+        );
+        c.active = Target::PageBreak(1);
+        assert!(c.delete_block());
+        assert!(!c.state.blocks.iter().any(|b| matches!(b, Block::PageBreak)));
+        assert!(c.undo());
+        let mut opened = crate::document::Document::open(14, &path).unwrap();
+        let crate::document::Content::Word(w) = &mut opened.content else {
+            panic!()
+        };
+        assert!(w.parts[0].paragraphs[1].has_page_break && !w.parts[0].paragraphs[1].editable());
+        w.edit_run(0, 2, 0, "Trang hai mới".into()).unwrap();
+        opened.dirty = true;
+        opened.save(&edited).unwrap();
+        let xml = |file: &std::path::Path| {
+            let mut z = ZipArchive::new(std::fs::File::open(file).unwrap()).unwrap();
+            ooxml::read(&mut z, "word/document.xml").unwrap()
+        };
+        assert_eq!(
+            xml(&edited),
+            xml(&path).replacen("Trang hai", "Trang hai mới", 1)
+        );
+    }
     #[test]
     fn picture_gui_request_embed_save_and_preserve() {
         use eframe::egui::{self, Event, Id, Modifiers, PointerButton, RawInput, Rect};

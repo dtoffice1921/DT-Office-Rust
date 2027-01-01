@@ -4,10 +4,10 @@ Mục tiêu: người dùng DT Office 1.1.9 có thể chuyển sang Rust mà v�
 
 | Nhóm | Tiêu chí cần kiểm qua thao tác thực tế | Trạng thái hiện tại |
 |---|---|---|
-| Docs – bố cục | WYSIWYG nhiều trang, phân trang theo giấy/lề, đúng phông, căn dòng, ngắt trang/phần, zoom, in | Chưa đạt; mô hình nhập tách mảnh chữ, lưới bảng logic, thông tin section chỉ xem |
+| Docs – bố cục | WYSIWYG nhiều trang, phân trang theo giấy/lề, đúng phông, căn dòng, ngắt trang/phần, zoom, in | Một phần; giấy/lề/hướng theo tỷ lệ, trang xem trước, ngắt trang thủ công thật và đầu/chân trang lặp ở tài liệu mới; tự phân trang theo khối chỉ ước lượng. Tệp nhập tách mảnh chữ, chưa WYSIWYG Word |
 | Docs – sửa chữ | Chọn vùng, chèn/xóa, B/I/U, phông/cỡ/màu, đoạn, style, danh sách, clipboard, tìm/thay, Undo/Redo xuyên Save | Một phần; định dạng ký tự theo vùng chọn trong một đoạn/ô khi tạo mới, thay trong run an toàn khi nhập. Chưa chọn xuyên nhiều đoạn, rich clipboard hay định dạng tài liệu nhập |
 | Docs – bảng | Chèn/xóa hàng/cột, resize, merge/split, bảng lồng, bố cục gộp dọc/ngang, sửa ô | Một phần; tạo bảng đơn, nhập lưới ô + chỉ sửa chữ an toàn; chưa sửa cấu trúc |
-| Docs – đầu/chân trang | Section riêng, đầu/chân khác trang đầu/chẵn/lẻ, liên kết phần, số trang, trường | Một phần; tạo đầu/chân và PAGE, nhập giữ nguyên và xem liên kết section; chưa bố trí thực |
+| Docs – đầu/chân trang | Section riêng, đầu/chân khác trang đầu/chẵn/lẻ, liên kết phần, số trang, trường | Một phần; tạo đầu/chân và PAGE, lặp trong trang xem trước; nhập giữ nguyên và xem liên kết section. Chưa header/footer theo từng section, trang đầu/chẵn/lẻ hoặc phân trang Word chính xác |
 | Docs – đối tượng | Chèn/sửa ảnh, shape, hyperlink, Equation/OMML, công thức Word và nội dung phức tạp | Một phần; công thức OMML dạng khối và ảnh PNG/JPEG inline trong đoạn riêng của tài liệu mới, giữ ảnh gốc và tỷ lệ. Tệp nhập giữ nguyên. Chưa chỉnh Equation/ảnh nhập, chèn giữa dòng, shape, hyperlink |
 | Docs – xuất | DOCX mở lại Word, PDF đúng bố cục, in | Chưa đạt; DOCX mới đơn giản, PDF cơ bản |
 | Sheets | Vùng/định dạng, nhiều hàm, recalc, bảng/sheet/hàng/cột, merge, chart, pivot, sort/filter, copy/paste, undo, in/xuất | Một phần; cần kiểm toàn bộ |

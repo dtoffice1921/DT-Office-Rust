@@ -150,3 +150,7 @@ python3 packaging/picture-docx-check.py "$work/picture"
 run_case picture_saved "$work/picture/picture.docx"
 run_case picture_composer --image-preview "$work/picture/synthetic.png"
 run_case native_image --image-dialog
+DT_PAGES_SMOKE_OUTPUT="$work/pages.docx" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::page_break_gui_two_pages_shared_header_footer_and_save -- --nocapture
+python3 packaging/pages-docx-check.py "$work/pages.docx"
+run_case pages_saved "$work/pages.docx"
+run_case pages_composer --paged-docx-preview

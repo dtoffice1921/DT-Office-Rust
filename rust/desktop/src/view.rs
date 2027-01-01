@@ -482,7 +482,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             for idx in start..end{
                 let p=&word.parts[part_index].paragraphs[idx];
                 let location=p.location.clone();let plain=p.plain();let editable=p.editable();let hits=word.search_hit==Some((part_index,idx));
-                let runs=p.runs.len();let has_equation=p.has_equation;let has_picture=p.has_picture;let tokens=p.equation_tokens.join(" · ");
+                let runs=p.runs.len();let has_equation=p.has_equation;let has_picture=p.has_picture;let has_page_break=p.has_page_break;let tokens=p.equation_tokens.join(" · ");
                 ui.push_id((id,part_index,idx),|ui|{
                     ui.group(|ui|{
                         ui.set_width(ui.available_width());ui.horizontal_wrapped(|ui|{
@@ -491,6 +491,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                         });
                         if locked||!editable{
                             ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
+                            if has_page_break{ui.label("Ngắt trang thủ công · giữ nguyên");}
                             if has_picture{ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");}
                             if has_equation {ui.label("Công thức Equation · giữ nguyên");if !tokens.is_empty(){ui.weak(format!("Ký hiệu gốc (không phải bố cục): {tokens}"));}}
                         }else{
@@ -721,11 +722,12 @@ fn composer_view(
             let redo=ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z));
             if redo{*dirty|=doc.redo();}else if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z)){*dirty|=doc.undo();}
             ui.separator();
-            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Equation(n)=>format!("Công thức {}",n+1),Target::Picture(n)=>format!("Ảnh {}",n+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang".into()};
+            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Equation(n)=>format!("Công thức {}",n+1),Target::Picture(n)=>format!("Ảnh {}",n+1),Target::PageBreak(n)=>format!("Ngắt trang {}",n+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang".into()};
             ui.weak(format!("Đang định dạng: {active}"));
         });
         ui.separator();
         match doc.ribbon {
+            0 if matches!(doc.active,Target::PageBreak(_))=>{ui.weak("Chọn Xóa khối trong Chèn để bỏ ngắt trang.");}
             0 if matches!(doc.active,Target::Picture(_))=>{ui.weak("Chỉnh kích thước ảnh trong khối ảnh; định dạng chữ không áp dụng cho ảnh.");}
             0 if matches!(doc.active,Target::Equation(_))=>{ui.weak("Chỉnh nội dung Equation trong ô công thức; định dạng chữ thường không áp dụng cho Equation.");}
             0 => {
@@ -762,6 +764,10 @@ fn composer_view(
                     #[cfg(test)]
                     ctx.data_mut(|d|d.insert_temp(Id::new(("pic-insert",id)),pic_button.rect));
                     if pic_button.clicked(){doc.request_picture=true;}
+                    let break_button=ui.button("Ngắt trang").on_hover_text("Ngắt trang sau khối đang chọn");
+                    #[cfg(test)]
+                    ctx.data_mut(|d|d.insert_temp(Id::new(("break-insert",id)),break_button.rect));
+                    if break_button.clicked(){*dirty|=doc.insert_page_break();}
                     ui.separator();ui.label("Bảng:");
                     ui.add(DragValue::new(&mut doc.rows).range(1..=20).suffix(" hàng"));
                     ui.add(DragValue::new(&mut doc.cols).range(1..=12).suffix(" cột"));
@@ -771,9 +777,9 @@ fn composer_view(
                     if ui.button("Chân trang").clicked(){*dirty|=doc.select_footer();}
                     if ui.add(Button::new("Số trang").selected(doc.state.page_number)).clicked(){*dirty|=doc.toggle_page_number();}
                     ui.separator();
-                    if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)|Target::Equation(_)|Target::Picture(_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn, bảng, ảnh hoặc công thức đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
+                    if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)|Target::Equation(_)|Target::Picture(_)|Target::PageBreak(_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn, bảng, ảnh, công thức hoặc ngắt trang đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
                 });
-                ui.weak("Chèn thật vào DOCX: bảng, ảnh PNG/JPEG, Equation, đầu/chân trang và PAGE.");
+                ui.weak("Chèn thật vào DOCX: bảng, ảnh, Equation, ngắt trang, đầu/chân trang và PAGE.");
             }
             _ => {
                 let mut paper=doc.state.paper;let mut landscape=doc.state.landscape;let mut margin=doc.state.margin;
@@ -783,147 +789,194 @@ fn composer_view(
                     ComboBox::from_id_salt(("margin",id)).selected_text(match margin{720=>"Lề hẹp",2160=>"Lề rộng",_=>"Lề thường"}).show_ui(ui,|ui|{for (m,n) in [(720,"Hẹp 1,27 cm"),(1440,"Thường 2,54 cm"),(2160,"Rộng 3,81 cm")]{ui.selectable_value(&mut margin,m,n);}});
                 });
                 if (paper,landscape,margin)!=(doc.state.paper,doc.state.landscape,doc.state.margin){*dirty|=doc.change(|s|{s.paper=paper;s.landscape=landscape;s.margin=margin;});}
-                ui.weak("Khổ giấy, hướng giấy và lề được ghi vào phần section; bản xem trên màn hình chỉ là mô phỏng.");
+                ui.weak("Khổ giấy, hướng và lề đúng tỉ lệ. Tự phân trang theo khối chỉ là xem trước.");
             }
         }
     });
+    if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+        *dirty |= doc.insert_page_break();
+    }
     let bg = if ctx.style().visuals.dark_mode {
         Color32::from_rgb(15, 22, 34)
     } else {
         Color32::from_rgb(229, 236, 247)
     };
-    CentralPanel::default()
-        .frame(Frame::new().fill(bg).inner_margin(10))
-        .show(ctx, |ui| {
-            let max_w = if doc.state.landscape { 1000. } else { 790. };
-            let width = (ui.available_width() - 20.).min(max_w * zoom).max(320.);
-            ScrollArea::both().id_salt(("composer", id)).show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(8.);
-                    Frame::new()
-                        .fill(Color32::WHITE)
-                        .inner_margin(14)
-                        .show(ui, |ui| {
-                            ui.set_width(width - 28.);
-                            ui.visuals_mut().override_text_color =
-                                Some(Color32::from_rgb(32, 43, 54));
-                            ui.vertical(|ui| {
-                                if doc.state.header.is_some() {
-                                    ui.label(
-                                        RichText::new("ĐẦU TRANG")
-                                            .small()
-                                            .color(Color32::DARK_GRAY),
-                                    );
-                                    edit_composer_para(
-                                        ui,
-                                        doc,
-                                        Target::Header,
-                                        id,
-                                        zoom,
-                                        ui.available_width(),
-                                        dirty,
-                                    );
-                                    ui.separator();
-                                }
-                                doc.picture_textures.retain(|i,(bytes,_)|matches!(doc.state.blocks.get(*i),Some(Block::Picture(p)) if std::sync::Arc::ptr_eq(bytes,&p.rgba)));
-                                let blocks = doc.state.blocks.len();
-                                for i in 0..blocks {
-                                    if matches!(&doc.state.blocks[i],Block::Picture(_)){
-                                        edit_picture_block(ui,doc,id,i,zoom,dirty);continue;
+    CentralPanel::default().frame(Frame::new().fill(bg).inner_margin(10)).show(ctx,|ui|{
+        let (tw,th)=doc.state.width_height();
+        let scale=zoom.max(0.1)/15.; // logical px: 96 px/in, 1440 twip/in
+        let page_w=tw as f32*scale;
+        let page_h=th as f32*scale;
+        let margin=doc.state.margin as f32*scale;
+        let content_w=(page_w-2.*margin).max(30.);
+        let body_h=(page_h-2.*margin).max(30.);
+        if doc.preview_geometry!=Some((content_w,zoom)) || doc.preview_heights.len()!=doc.state.blocks.len(){
+            doc.preview_geometry=Some((content_w,zoom));
+            doc.preview_heights=doc.state.blocks.iter().map(|b|estimate_block(b,content_w,zoom)).collect();
+        }
+        let plan=doc.state.preview_pages(&doc.preview_heights,body_h);
+        let mut measured=doc.preview_heights.clone();
+        doc.picture_textures.retain(|i,(bytes,_)|matches!(doc.state.blocks.get(*i),Some(Block::Picture(p)) if std::sync::Arc::ptr_eq(bytes,&p.rgba)));
+        let mut remove_break=None;
+        ui.horizontal_wrapped(|ui|{
+            ui.weak(format!("{} trang xem trước · {:.1} × {:.1} cm · lề {:.2} cm",plan.len(),tw as f32*2.54/1440.,th as f32*2.54/1440.,doc.state.margin as f32*2.54/1440.));
+            ui.weak("Ngắt tự động giữa các khối chỉ là ước lượng; Word phân trang lại.");
+        });
+        ScrollArea::both().id_salt(("composer",id)).show(ui,|ui|{
+            ui.vertical_centered(|ui|{
+                ui.add_space(6.);
+                for (page_no,page) in plan.iter().enumerate(){
+                    ui.push_id(("page",page_no),|ui|{
+                        ui.horizontal_wrapped(|ui|{
+                            ui.weak(format!("Trang {}",page_no+1));
+                            if let Some(i)=page.manual_start{
+                                if ui.selectable_label(doc.active==Target::PageBreak(i),"Ngắt trang thủ công").clicked(){doc.active=Target::PageBreak(i);doc.selection=None;}
+                                if ui.button("Bỏ ngắt trang").on_hover_text("Nối trang với trang trước; có thể hoàn tác").clicked(){remove_break=Some(i);}
+                            }
+                        });
+                        let page_response=Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0_f32,Color32::from_gray(210))).show(ui,|ui|{
+                            ui.set_min_width(page_w);ui.set_max_width(page_w);
+                            ui.visuals_mut().override_text_color=Some(Color32::from_rgb(32,43,54));
+                            ui.horizontal_top(|ui|{
+                                ui.spacing_mut().item_spacing.x=0.;
+                                ui.add_space(margin);
+                                ui.vertical(|ui|{
+                                    ui.set_min_width(content_w);ui.set_max_width(content_w);
+                                    let top=ui.cursor().min.y;
+                                    // Shared header/footer content is intentionally repeated on every preview page.
+                                    if doc.state.header.is_some(){
+                                        ui.add_space((360.0*scale).min(margin*0.45));
+                                        ui.label(RichText::new("ĐẦU TRANG").size((10.*zoom).max(6.)).color(Color32::DARK_GRAY));
+                                        edit_composer_para_instance(ui,doc,Target::Header,id,zoom,content_w,dirty,Some(page_no));
                                     }
-                                    if matches!(&doc.state.blocks[i], Block::Equation(_)) {
-                                        edit_equation_block(ui, doc, id, i, zoom, dirty);
-                                        continue;
+                                    let used=ui.cursor().min.y-top;ui.add_space((margin-used).max(0.));
+                                    let body_top=ui.cursor().min.y;
+                                    for &i in &page.blocks{
+                                        if i>=doc.state.blocks.len(){continue;}
+                                        let y=ui.cursor().min.y;
+                                        edit_composer_block(ui,doc,id,i,zoom,content_w,dirty);
+                                        measured[i]=(ui.cursor().min.y-y).max(1.);
                                     }
-                                    let table = match &doc.state.blocks[i] {
-                                        Block::Paragraph(_) | Block::Equation(_) | Block::Picture(_) => None,
-                                        Block::Table(t) => Some((t.rows, t.cols)),
-                                    };
-                                    if let Some((rows, cols)) = table {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Bảng {} · {} × {}",
-                                                i + 1,
-                                                rows,
-                                                cols
-                                            ))
-                                            .small()
-                                            .color(Color32::DARK_GRAY),
-                                        );
-                                        let cell_width =
-                                            (ui.available_width() / cols as f32 - 12.).max(65.);
-                                        egui::Grid::new(("table", id, i))
-                                            .spacing(vec2(1., 1.))
-                                            .show(ui, |ui| {
-                                                for r in 0..rows {
-                                                    for c in 0..cols {
-                                                        Frame::new()
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                Color32::GRAY,
-                                                            ))
-                                                            .inner_margin(3)
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(cell_width);
-                                                                edit_composer_para(
-                                                                    ui,
-                                                                    doc,
-                                                                    Target::Cell(i, r * cols + c),
-                                                                    id,
-                                                                    zoom,
-                                                                    cell_width,
-                                                                    dirty,
-                                                                );
-                                                            });
-                                                    }
-                                                    ui.end_row();
-                                                }
-                                            });
-                                        ui.add_space(6.);
-                                    } else {
-                                        edit_composer_para(
-                                            ui,
-                                            doc,
-                                            Target::Paragraph(i),
-                                            id,
-                                            zoom,
-                                            ui.available_width(),
-                                            dirty,
-                                        );
+                                    let used=ui.cursor().min.y-body_top;
+                                    if used>body_h+1.{ui.weak("Khối vượt vùng nội dung; không cắt mất khi xem.");}
+                                    ui.add_space((body_h-used).max(0.));
+                                    if doc.state.footer.is_some(){
+                                        ui.label(RichText::new("CHÂN TRANG").size((10.*zoom).max(6.)).color(Color32::DARK_GRAY));
+                                        edit_composer_para_instance(ui,doc,Target::Footer,id,zoom,content_w,dirty,Some(page_no));
                                     }
-                                }
-                                if ui.small_button("+ Đoạn mới").clicked() {
-                                    *dirty |= doc.insert_para();
-                                }
-                                ui.add_space(12.);
-                                if doc.state.footer.is_some() {
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new("CHÂN TRANG")
-                                            .small()
-                                            .color(Color32::DARK_GRAY),
-                                    );
-                                    edit_composer_para(
-                                        ui,
-                                        doc,
-                                        Target::Footer,
-                                        id,
-                                        zoom,
-                                        ui.available_width(),
-                                        dirty,
-                                    );
-                                }
-                                if doc.state.page_number {
-                                    ui.vertical_centered(|ui| {
-                                        ui.label("Số trang tự động (PAGE)");
-                                    });
-                                }
-                                ui.add_space(120.);
+                                    if doc.state.page_number{ui.vertical_centered(|ui|{ui.label(RichText::new(format!("{}",page_no+1)).size((12.*zoom).max(7.)));});}
+                                    let used=ui.cursor().min.y-top;ui.add_space((page_h-used).max(0.));
+                                });
+                                ui.add_space(margin);
                             });
                         });
-                });
+                        #[cfg(test)]
+                        ctx.data_mut(|d|d.insert_temp(Id::new(("page-rect",id,page_no)),page_response.response.rect));
+                        #[cfg(not(test))]
+                        let _=page_response;
+                    });
+                    ui.add_space(14.);
+                }
+                if ui.small_button("+ Đoạn mới").clicked(){*dirty|=doc.insert_para();}
             });
         });
+        if let Some(i)=remove_break{
+            // Deferred until the layout pass ends so indices remain stable.
+            if matches!(doc.state.blocks.get(i),Some(Block::PageBreak)){
+                doc.active=Target::PageBreak(i);*dirty|=doc.delete_block();
+            }
+        }
+        if measured.len()==doc.state.blocks.len(){
+            if doc.state.preview_pages(&measured,body_h)!=plan{ctx.request_repaint();}
+            doc.preview_heights=measured;
+        }else{doc.preview_heights.clear();ctx.request_repaint();}
+    });
+}
+fn estimate_block(b: &crate::composer::Block, width: f32, zoom: f32) -> f32 {
+    use crate::composer::Block;
+    let paragraph = |p: &crate::composer::Para, w: f32| {
+        let size = p.format.size as f32 * 1.35 * zoom;
+        let chars = (w / (size * 0.52).max(1.)).max(1.) as usize;
+        let lines = p
+            .text
+            .split('\n')
+            .map(|s| s.chars().count().div_ceil(chars).max(1))
+            .sum::<usize>();
+        lines as f32 * size * p.format.spacing as f32 / 240. + 12.
+    };
+    match b {
+        Block::Paragraph(p) => paragraph(p, width),
+        Block::Table(t) => {
+            t.cells
+                .chunks(t.cols)
+                .map(|row| {
+                    row.iter()
+                        .map(|p| paragraph(p, width / t.cols as f32))
+                        .fold(0., f32::max)
+                        + 8.
+                })
+                .sum::<f32>()
+                + 25.
+        }
+        Block::Equation(_) => 90. + 20. * zoom,
+        Block::Picture(p) => {
+            let w = (p.width_twips as f32 * zoom / 15.).min(width);
+            (w * p.pixels.1 as f32 / p.pixels.0 as f32).min(400.) + 46.
+        }
+        Block::PageBreak => 0.,
+    }
+}
+fn edit_composer_block(
+    ui: &mut Ui,
+    doc: &mut crate::composer::Composer,
+    id: u64,
+    i: usize,
+    zoom: f32,
+    width: f32,
+    dirty: &mut bool,
+) {
+    use crate::composer::{Block, Target};
+    match &doc.state.blocks[i] {
+        Block::Picture(_) => edit_picture_block(ui, doc, id, i, zoom, dirty),
+        Block::Equation(_) => edit_equation_block(ui, doc, id, i, zoom, dirty),
+        Block::PageBreak => {}
+        Block::Paragraph(_) => {
+            edit_composer_para(ui, doc, Target::Paragraph(i), id, zoom, width, dirty)
+        }
+        Block::Table(t) => {
+            let (rows, cols) = (t.rows, t.cols);
+            ui.label(
+                RichText::new(format!("Bảng {} · {} × {}", i + 1, rows, cols))
+                    .small()
+                    .color(Color32::DARK_GRAY),
+            );
+            let cell_width = (width / cols as f32 - 8.).max(42.);
+            egui::Grid::new(("table", id, i))
+                .spacing(vec2(1., 1.))
+                .show(ui, |ui| {
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            Frame::new()
+                                .stroke(Stroke::new(1.0_f32, Color32::GRAY))
+                                .inner_margin(3)
+                                .show(ui, |ui| {
+                                    ui.set_width(cell_width);
+                                    edit_composer_para(
+                                        ui,
+                                        doc,
+                                        Target::Cell(i, r * cols + c),
+                                        id,
+                                        zoom,
+                                        cell_width,
+                                        dirty,
+                                    );
+                                });
+                        }
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(6.);
+        }
+    }
 }
 fn edit_picture_block(
     ui: &mut Ui,
@@ -1120,6 +1173,18 @@ fn edit_composer_para(
     width: f32,
     dirty: &mut bool,
 ) {
+    edit_composer_para_instance(ui, doc, target, id, zoom, width, dirty, None)
+}
+fn edit_composer_para_instance(
+    ui: &mut Ui,
+    doc: &mut crate::composer::Composer,
+    target: crate::composer::Target,
+    id: u64,
+    zoom: f32,
+    width: f32,
+    dirty: &mut bool,
+    instance: Option<usize>,
+) {
     use crate::composer::{Align as PAlign, COLORS};
     let Some(p) = doc.state.para(target).cloned() else {
         return;
@@ -1192,7 +1257,11 @@ fn edit_composer_para(
         .show(ui, |ui| {
             ui.set_width(width.max(42.) - 6.);
             TextEdit::multiline(&mut text)
-                .id(Id::new(("compose_text", id, target)))
+                .id(if let Some(n) = instance {
+                    Id::new(("compose_repeat", id, target, n))
+                } else {
+                    Id::new(("compose_text", id, target))
+                })
                 .layouter(&mut layouter)
                 .font(font_id.clone())
                 .text_color(color)
