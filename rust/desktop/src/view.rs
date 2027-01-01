@@ -437,7 +437,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
     }
     CentralPanel::default().show(ctx, |ui| {
         ui.heading("Docs · Chỉnh sửa bảo toàn tệp gốc");
-        ui.weak("Sửa chữ, Enter hoặc dán nhiều dòng trong đoạn đơn giản; giữ định dạng, bảng, ảnh, công thức và ngắt phần. Hiển thị kiểu chữ trực tiếp gần đúng; chưa phải bố cục Word.");
+        ui.weak("Sửa chữ, Enter/dán nhiều dòng; Backspace đầu đoạn, Delete cuối đoạn ghép hai đoạn đơn giản cùng thuộc tính. Giữ bảng, ảnh, công thức và ngắt phần. Hiển thị kiểu chữ trực tiếp gần đúng; chưa phải bố cục Word.");
         if let Some(reason) = &word.locked_reason {ui.colored_label(Color32::from_rgb(190, 110, 30), reason);}
         ui.horizontal_wrapped(|ui|{
             for (i,part) in word.parts.iter().enumerate(){
@@ -546,6 +546,34 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
     });
     // Structural edits are deferred until all editors (including table grid
     // cells) have been rendered, so no iteration uses shifted indices.
+    if let Some((part, first, from, grid)) = word.pending_join.take() {
+        let old_widget = Id::new(("word-paragraph", id, part, from, grid));
+        match word.join_paragraphs(part, first) {
+            Ok(caret) => {
+                *dirty = true;
+                word.tool_notice.clear();
+                if !grid {
+                    word.page = first / PER_PAGE;
+                }
+                let target = Id::new(("word-paragraph", id, part, first, grid));
+                let mut state = TextEdit::load_state(ctx, target).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(caret),
+                    )));
+                state.store(ctx, target);
+                ctx.memory_mut(|m| {
+                    m.surrender_focus(old_widget);
+                    m.request_focus(target);
+                });
+                word.reveal_split_focus = Some((part, first, grid));
+                word.format_target = Some((part, first, caret..caret, grid));
+            }
+            Err(e) => word.tool_notice = e,
+        }
+        ctx.request_repaint();
+    }
     if let Some((part, idx, range, grid, insert)) = word.pending_split.take() {
         let caret = insert
             .replace("\r\n", "\n")
@@ -916,6 +944,46 @@ fn word_paragraph_editor(
     // line break (Shift+Enter) is not a paragraph and must not be converted.
     let soft_break=ui.memory(|m|m.has_focus(widget))&&ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if modifiers.shift)));
     let original = p.plain();
+    // Only consume a single unmodified boundary key from the focused editor.
+    // Defer mutation until all table/group widgets have been rendered.
+    if let Some(r) = selection.as_ref().filter(|r| r.is_empty()) {
+        let key = ui.input(|i| {
+            let mut keys = i.events.iter().filter_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if *modifiers == egui::Modifiers::NONE => Some(*key),
+                _ => None,
+            });
+            let k = keys.next()?;
+            if keys.next().is_some()
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Ime(_)
+                            | egui::Event::PointerButton { .. }
+                    )
+                })
+            {
+                return None;
+            }
+            Some(k)
+        });
+        let first = match key {
+            Some(Key::Backspace) if r.start == 0 => idx.checked_sub(1),
+            Some(Key::Delete) if r.start == original.chars().count() => Some(idx),
+            _ => None,
+        };
+        if let (Some(first), Some(key)) = (first, key) {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                word.pending_join = Some((part, first, idx, grid));
+            }
+        }
+    }
     let mut text = original.clone();
     let mut layouter = |ui: &Ui, value: &str, width: f32| {
         let line_height = |font: &FontId| {

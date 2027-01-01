@@ -212,3 +212,4 @@ DT_SPLIT_SMOKE_DIR="$work/imported-split" cargo +stable test --locked --manifest
 python3 packaging/imported-split-check.py "$work/imported-split"
 run_case imported_split_after "$work/imported-split/split.docx"
 run_case imported_paste_after "$work/imported-split/pasted.docx"
+run_case imported_join_after "$work/imported-split/joined.docx"

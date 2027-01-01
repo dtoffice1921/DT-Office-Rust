@@ -671,7 +671,7 @@ fn ppr_rank(name: &str) -> Option<usize> {
     .iter()
     .position(|&n| n == name)
 }
-// Physical anchors are used only for creating separate paragraphs.
+// Physical anchors support safe structural paragraph edits.
 // Original paragraph IDs are never duplicated; the first retains its exact tag.
 #[derive(Debug)]
 struct ParagraphSplitAnchor {
@@ -680,6 +680,7 @@ struct ParagraphSplitAnchor {
     close: usize,
     ppr_end: Option<usize>,
     new_opening: String,
+    has_identity: bool,
     safe: bool,
 }
 fn clone_ppr_leaf(name: &str, attr: &[u8]) -> bool {
@@ -1679,6 +1680,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         let mut new_opening =
                             format!("<{}", std::str::from_utf8(e.name().as_ref()).map_err(err)?);
                         let mut attrs = HashSet::new();
+                        let mut has_identity = false;
                         for attr in e.attributes() {
                             let attr = attr.map_err(err)?;
                             let key = attr.key.as_ref();
@@ -1687,6 +1689,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             let word_attr = matches!(&ans,ResolveResult::Bound(n) if Some(n.as_ref())==word_ns.map(str::as_bytes));
                             let w14 = matches!(&ans,ResolveResult::Bound(n) if n.as_ref()==b"http://schemas.microsoft.com/office/word/2010/wordml");
                             if w14 && matches!(local.as_ref(), b"paraId" | b"textId") {
+                                has_identity = true;
                                 // These are per-paragraph identifiers. Keep the source
                                 // tag verbatim on the first paragraph and omit on new.
                                 if attr.value.len() != 8
@@ -1744,6 +1747,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                 close: end,
                                 ppr_end: None,
                                 new_opening,
+                                has_identity,
                                 safe: split_safe,
                             },
                             protected: !safe_ancestors || field_depth > 0 || empty,
@@ -2141,6 +2145,7 @@ pub struct WordDoc {
     pub show_sections: bool,
     pub show_runs: bool,
     pub format_target: Option<(usize, usize, Range<usize>, bool)>,
+    pub pending_join: Option<(usize, usize, usize, bool)>,
     pub pending_split: Option<(usize, usize, Range<usize>, bool, String)>,
     pub reveal_split_focus: Option<(usize, usize, bool)>,
     pub reset_focus: bool,
@@ -2259,6 +2264,7 @@ impl WordDoc {
             show_sections: false,
             show_runs: false,
             format_target: None,
+            pending_join: None,
             pending_split: None,
             reveal_split_focus: None,
             reset_focus: false,
@@ -2348,6 +2354,7 @@ impl WordDoc {
                 if self.parts[*index].paragraphs.len() != other.paragraphs.len() {
                     self.reset_focus = true;
                     self.search_hit = None;
+                    self.pending_join = None;
                     self.pending_split = None;
                     self.reveal_split_focus = None;
                 }
@@ -3015,6 +3022,191 @@ impl WordDoc {
         self.format_target = None;
         self.search_hit = None;
         Ok(extra)
+    }
+    // Delete one real paragraph separator without rewriting either set of runs.
+    // Reject incompatible paragraph properties, identity-bearing second tags,
+    // different scopes and non-whitespace XML between the siblings.
+    pub fn join_paragraphs(&mut self, part: usize, first: usize) -> Result<usize> {
+        if self.locked_reason.is_some() {
+            return Err("Tài liệu được bảo vệ".into());
+        }
+        let old = self.parts.get(part).ok_or("Không còn phần Word")?;
+        if old.original.len() > SPLIT_PART_LIMIT || old.snapshot_size() > SNAPSHOT_LIMIT {
+            return Err("Phần Word quá lớn để ghép đoạn".into());
+        }
+        let source = old.patched(false)?.unwrap_or_else(|| old.original.clone());
+        if source.len() > SPLIT_PART_LIMIT {
+            return Err("Phần Word quá lớn".into());
+        }
+        let base = parse_part(old.name.clone(), old.kind, source)?;
+        if !same_part_content(old, &base) {
+            return Err("Nội dung trước ghép đoạn không khớp".into());
+        }
+        let second = first.checked_add(1).ok_or("Không có đoạn kế tiếp")?;
+        let a = base.paragraphs.get(first).ok_or("Không còn đoạn")?;
+        let b = base.paragraphs.get(second).ok_or("Không có đoạn kế tiếp")?;
+        let x = &a.split_anchor;
+        let y = &b.split_anchor;
+        if !same_paragraph_structure(a, b)
+            || x.new_opening != y.new_opening
+            || y.has_identity
+            || a.align_anchor.ns != b.align_anchor.ns
+            || base
+                .sections
+                .iter()
+                .any(|s| matches!(s.end_paragraph, Some(i) if i == first || i == second))
+        {
+            return Err(
+                "Hai đoạn khác thuộc tính, định danh, ô bảng hoặc section; giữ nguyên".into(),
+            );
+        }
+        let xml = &base.original;
+        let validate = |p: &Paragraph| -> Result<usize> {
+            let q = &p.split_anchor;
+            let start = q.ppr_end.unwrap_or(q.opening_end);
+            if !p.continuous_editable()
+                || !q.safe
+                || p.align_anchor.blocked
+                || p.align_anchor.spacing_blocked
+                || !(q.range.start < q.opening_end
+                    && q.opening_end <= start
+                    && start <= q.close
+                    && q.close < q.range.end)
+            {
+                return Err("Đoạn phức tạp; chưa thể ghép an toàn".into());
+            }
+            if let Some(pr) = &p.align_anchor.ppr {
+                if pr.opening.start < q.opening_end
+                    || pr.opening.end > start
+                    || !xml[q.opening_end..pr.opening.start].trim().is_empty()
+                {
+                    return Err("Cấu trúc pPr không hỗ trợ".into());
+                }
+            }
+            let mut pos = start;
+            for r in &p.runs {
+                let s = r
+                    .style_anchor
+                    .as_ref()
+                    .filter(|s| s.split_safe && s.ns == p.align_anchor.ns)
+                    .ok_or("Run phức tạp; giữ nguyên")?;
+                if s.run_range.start < pos
+                    || s.run_range.end > q.close
+                    || !xml[pos..s.run_range.start].trim().is_empty()
+                    || (r.space.as_deref() != Some("preserve")
+                        && (r.text.starts_with(' ') || r.text.ends_with(' ')))
+                {
+                    return Err("Cấu trúc run hoặc khoảng trắng không hỗ trợ".into());
+                }
+                pos = s.run_range.end;
+            }
+            if !xml[pos..q.close].trim().is_empty() {
+                return Err("Đoạn còn cấu trúc chưa hỗ trợ".into());
+            }
+            Ok(start)
+        };
+        let start_a = validate(a)?;
+        let start_b = validate(b)?;
+        if x.range.end > y.range.start
+            || !xml[x.range.end..y.range.start].trim().is_empty()
+            || xml[x.opening_end..start_a] != xml[y.opening_end..start_b]
+        {
+            return Err("Đoạn không liền nhau hoặc khác thuộc tính đoạn; giữ nguyên".into());
+        }
+        let left = a.plain();
+        let right = b.plain();
+        let caret = left.chars().count();
+        let joined = left.clone() + &right;
+        if joined.len() > PARAGRAPH_LIMIT || a.runs.len() + b.runs.len() > 127 {
+            return Err("Đoạn ghép quá lớn".into());
+        }
+        use unicode_segmentation::UnicodeSegmentation;
+        if caret != 0
+            && caret != joined.chars().count()
+            && !joined.grapheme_indices(true).any(|(i, _)| i == left.len())
+        {
+            return Err("Không ghép qua ranh giới cụm ký tự Unicode".into());
+        }
+        let mut source = xml.clone();
+        // Keep first opening, pPr and all run bytes. Retain the original
+        // inter-paragraph whitespace outside the new closing tag.
+        source.replace_range(
+            x.close..y.range.end,
+            &(xml[start_b..y.close].to_owned()
+                + &xml[x.close..x.range.end]
+                + &xml[x.range.end..y.range.start]),
+        );
+        let mut next = parse_part(old.name.clone(), old.kind, source)?;
+        let mut tables = base.tables.clone();
+        let mut count_a = 0;
+        let mut count_b = 0;
+        for t in &mut tables {
+            for row in &mut t.rows {
+                for cell in &mut row.cells {
+                    let has_a = cell.paragraphs.contains(&first);
+                    let has_b = cell.paragraphs.contains(&second);
+                    if has_a != has_b {
+                        return Err("Không ghép qua ranh giới ô bảng".into());
+                    }
+                    count_a += usize::from(has_a);
+                    count_b += usize::from(has_b);
+                    cell.paragraphs.retain(|i| *i != second);
+                    for i in &mut cell.paragraphs {
+                        if *i > second {
+                            *i -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut sections = base.sections.clone();
+        for sec in &mut sections {
+            if let Some(i) = &mut sec.end_paragraph {
+                if *i > second {
+                    *i -= 1;
+                }
+            }
+        }
+        if count_a != usize::from(!a.location.is_empty())
+            || count_a != count_b
+            || next.tables != tables
+            || next.sections != sections
+            || next.paragraphs.len() + 1 != base.paragraphs.len()
+        {
+            return Err("Cấu trúc bảng/section sau ghép không khớp".into());
+        }
+        for (i, after) in next.paragraphs.iter().enumerate() {
+            if i == first {
+                if !same_paragraph_structure(a, after)
+                    || !after.editable()
+                    || after.runs.len() != a.runs.len() + b.runs.len()
+                    || !after
+                        .runs
+                        .iter()
+                        .zip(a.runs.iter().chain(&b.runs))
+                        .all(|(r, old)| r.text == old.text && r.style == old.style)
+                    || after.plain() != joined
+                {
+                    return Err("Nội dung/định dạng đoạn ghép không khớp".into());
+                }
+            } else {
+                let before = &base.paragraphs[if i > first { i + 1 } else { i }];
+                if !same_paragraph_structure(before, after) || !same_runs(before, after) {
+                    return Err("Đoạn khác bị thay đổi".into());
+                }
+            }
+        }
+        if next.snapshot_size() > SNAPSHOT_LIMIT {
+            return Err("Phần Word sau ghép quá lớn để hoàn tác".into());
+        }
+        next.title = old.title.clone();
+        next.baseline_modified = true;
+        let other = Box::new(std::mem::replace(&mut self.parts[part], next));
+        Self::push_history(&mut self.undo, History::Part { index: part, other });
+        self.redo.clear();
+        self.format_target = None;
+        self.search_hit = None;
+        Ok(caret)
     }
     pub fn can_align(&self, part: usize, paragraph: usize) -> Result<()> {
         if self.locked_reason.is_some() {
@@ -4173,6 +4365,188 @@ mod tests {
         assert_eq!(save(&w).unwrap(), bytes);
     }
     #[test]
+    fn imported_media_snapshot_survives_move_replacement_and_deletion() {
+        use crate::composer::Target;
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.docx");
+        let moved = dir.path().join("moved.docx");
+        let copy = dir.path().join("copy.docx");
+        let copy2 = dir.path().join("copy2.docx");
+        let pic = dir.path().join("synthetic.png");
+        // Incompressible synthetic pixels exercise a media-heavy file
+        // without using any real/private document.
+        let mut rng = 123456789u32;
+        DynamicImage::ImageRgba8(RgbaImage::from_fn(640, 640, |_, _| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            Rgba(rng.to_le_bytes())
+        }))
+        .save_with_format(&pic, ImageFormat::Png)
+        .unwrap();
+        let mut doc = crate::document::Document::new(120, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.edit_text(Target::Paragraph(0), "Văn bản gốc".into());
+        c.select_header();
+        c.edit_text(c.active, "Đầu trang".into());
+        c.active = Target::Paragraph(0);
+        doc.insert_picture(&pic).unwrap();
+        doc.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 1024 * 1024);
+        let mut opened = crate::document::Document::open(121, &path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"Unrelated replacement").unwrap();
+        let crate::document::Content::Word(w) = &mut opened.content else {
+            panic!()
+        };
+        assert!(w.edit_run(0, 0, 0, "Nội dung mới".into()).unwrap());
+        opened.save(&copy).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"Unrelated replacement");
+        assert_eq!(std::fs::read(&moved).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        std::fs::remove_file(&pic).unwrap();
+        let crate::document::Content::Word(w) = &mut opened.content else {
+            panic!()
+        };
+        assert!(w.edit_run(0, 0, 0, "Lần lưu tiếp".into()).unwrap());
+        opened.save(&copy2).unwrap();
+        for (file, expected) in [(&copy, "Nội dung mới"), (&copy2, "Lần lưu tiếp")] {
+            let saved = std::fs::read(file).unwrap();
+            let mut original = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+            let mut output = ZipArchive::new(Cursor::new(&saved)).unwrap();
+            assert_eq!(original.len(), output.len());
+            for i in 0..original.len() {
+                let mut a = original.by_index(i).unwrap();
+                let mut b = output.by_index(i).unwrap();
+                let name = a.name().unwrap().into_owned();
+                assert_eq!(name, b.name().unwrap());
+                let mut x = vec![];
+                let mut y = vec![];
+                a.read_to_end(&mut x).unwrap();
+                b.read_to_end(&mut y).unwrap();
+                if name == MAIN {
+                    assert_eq!(
+                        String::from_utf8(y).unwrap(),
+                        String::from_utf8(x)
+                            .unwrap()
+                            .replace("Văn bản gốc", expected)
+                    );
+                } else {
+                    assert_eq!(x, y, "{name}");
+                }
+            }
+            let crate::document::Content::Word(w) =
+                crate::document::Document::open(122, file).unwrap().content
+            else {
+                panic!()
+            };
+            assert_eq!(w.parts[0].paragraphs[0].plain(), expected);
+        }
+    }
+    #[test]
+    fn join_split_at_run_boundary_exact_xml_and_history() {
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let caret = "Tiêu đề".chars().count();
+        w.split_paragraph(0, 0, caret..caret, "\n").unwrap();
+        let split = save(&w).unwrap();
+        assert_eq!(w.join_paragraphs(0, 0).unwrap(), caret);
+        let joined = save(&w).unwrap();
+        assert_eq!(member(&joined, MAIN), DOC);
+        assert_eq!(member(&joined, "word/headerCustom.xml"), HEADER);
+        assert!(w.undo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&split, MAIN));
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(w.redo() && w.redo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), DOC);
+    }
+    #[test]
+    fn join_preserves_first_identity_and_interparagraph_whitespace() {
+        let doc = r#"<document xmlns="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:q="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:z="http://schemas.microsoft.com/office/word/2010/wordml"><body><p z:paraId="12345678" q:rsidR="00000001"><pPr><spacing q:line="360" q:lineRule="auto"/></pPr><r><t>A</t></r></p>
+  <p q:rsidR="00000001"><pPr><spacing q:line="360" q:lineRule="auto"/></pPr><r><rPr><b/></rPr><t>B</t></r></p><sectPr/></body></document>"#;
+        let bytes = fixture(doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let expected = doc
+            .replace(
+                r#"</p>
+  <p q:rsidR="00000001"><pPr><spacing q:line="360" q:lineRule="auto"/></pPr>"#,
+                "",
+            )
+            .replace("</p><sectPr/>", "</p>\n  <sectPr/>");
+        assert_eq!(w.join_paragraphs(0, 0).unwrap(), 1);
+        assert_eq!(member(&save(&w).unwrap(), MAIN), expected);
+        assert!(w.parts[0].paragraphs[0].runs[1].style.bold);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn join_cell_header_and_empty_paragraphs_preserves_structure() {
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let cell = w.parts[0]
+            .paragraphs
+            .iter()
+            .position(|p| p.plain() == "Ô gộp")
+            .unwrap();
+        let tables = w.parts[0].tables.clone();
+        w.split_paragraph(0, cell, 1..1, "\n").unwrap();
+        assert_eq!(w.join_paragraphs(0, cell).unwrap(), 1);
+        assert_eq!(w.parts[0].paragraphs[cell].plain(), "Ô gộp");
+        assert_eq!(w.parts[0].tables, tables);
+        let h = w
+            .parts
+            .iter()
+            .position(|p| {
+                p.paragraphs
+                    .first()
+                    .is_some_and(|p| p.plain() == "Đầu trang")
+            })
+            .unwrap();
+        w.split_paragraph(h, 0, 0..0, "\n").unwrap();
+        assert_eq!(w.join_paragraphs(h, 0).unwrap(), 0);
+        assert_eq!(w.parts[h].paragraphs[0].plain(), "Đầu trang");
+        assert_eq!(member(&save(&w).unwrap(), "word/footer2.xml"), FOOTER);
+        for _ in 0..4 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn join_rejects_different_props_identity_protection_and_non_siblings() {
+        let head = r#"<q:document xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:z="http://schemas.microsoft.com/office/word/2010/wordml"><q:body>"#;
+        let tail = "<q:sectPr/></q:body></q:document>";
+        for second in [
+            r#"<q:p><q:pPr><q:jc q:val="right"/></q:pPr><q:r><q:t>B</q:t></q:r></q:p>"#,
+            r#"<q:p z:paraId="12345678"><q:r><q:t>B</q:t></q:r></q:p>"#,
+            r#"<q:p><q:bookmarkStart q:id="0" q:name="keep"/><q:r><q:t>B</q:t></q:r><q:bookmarkEnd q:id="0"/></q:p>"#,
+            r#"<q:p><q:pPr><q:sectPr/></q:pPr><q:r><q:t>B</q:t></q:r></q:p>"#,
+            r#"<!--keep--><q:p><q:r><q:t>B</q:t></q:r></q:p>"#,
+            r#"<q:p><q:r><q:t>́B</q:t></q:r></q:p>"#,
+        ] {
+            let doc = format!("{head}<q:p><q:r><q:t>A</q:t></q:r></q:p>{second}{tail}");
+            let bytes = fixture(&doc, None);
+            let mut w = WordDoc::open(bytes.clone()).unwrap();
+            assert!(w.join_paragraphs(0, 0).is_err(), "{doc}");
+            assert!(!w.can_undo());
+            assert_eq!(save(&w).unwrap(), bytes);
+        }
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let cell = w.parts[0]
+            .paragraphs
+            .iter()
+            .position(|p| p.plain() == "Ô gộp")
+            .unwrap();
+        assert!(w.join_paragraphs(0, cell - 1).is_err());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
     fn imported_enter_and_multiline_paste_gui_save_reopen() {
         use crate::composer::{Format, Target};
         use eframe::egui::{
@@ -4360,11 +4734,123 @@ mod tests {
             panic!()
         };
         assert_eq!(re.parts[0].paragraphs[2].plain(), "MớiGHIJKL");
+        // Undo/redo reset structural focus. Exercise both boundary keys with
+        // real GUI events, then verify the saved document and caret.
+        render(&mut doc, RawInput::default());
+        let focus = |doc: &mut crate::document::Document, idx: usize, caret: usize| {
+            let widget = Id::new(("word-paragraph", 82u64, 0usize, idx, false));
+            let mut state = TextEdit::load_state(&ctx, widget).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::one(CCursor::new(caret))));
+            state.store(&ctx, widget);
+            ctx.memory_mut(|m| m.request_focus(widget));
+            render(doc, RawInput::default());
+        };
+        let press = |doc: &mut crate::document::Document, key| {
+            render(
+                doc,
+                RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+            );
+            render(doc, RawInput::default());
+        };
+        focus(&mut doc, 2, 0);
+        press(&mut doc, Key::Backspace);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[1].plain(),
+            "Tiếng ViệtMớiGHIJKL",
+            "{}",
+            w.tool_notice
+        );
+        assert!(ctx.memory(|m| m.has_focus(widget2)));
+        assert_eq!(
+            TextEdit::load_state(&ctx, widget2)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+                .primary
+                .index,
+            "Tiếng Việt".chars().count()
+        );
+        focus(&mut doc, 0, 6);
+        press(&mut doc, Key::Delete);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            "ABCDEFTiếng ViệtMớiGHIJKL",
+            "{}",
+            w.tool_notice
+        );
+        assert_eq!(w.parts[0].paragraphs[1].plain(), "Bảng nguyên");
+        assert!(ctx.memory(|m| m.has_focus(widget)));
+        assert_eq!(
+            TextEdit::load_state(&ctx, widget)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+                .primary
+                .index,
+            6
+        );
+        let joined = dir.path().join("joined.docx");
+        doc.save(&joined).unwrap();
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::Text("!".into())],
+                ..Default::default()
+            },
+        );
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            "ABCDEF!Tiếng ViệtMớiGHIJKL"
+        );
+        assert!(w.undo() && w.undo() && w.undo());
+        assert_eq!(
+            member(&save(w).unwrap(), MAIN),
+            member(&std::fs::read(&pasted).unwrap(), MAIN)
+        );
+        assert!(w.redo() && w.redo());
+        assert_eq!(
+            member(&save(w).unwrap(), MAIN),
+            member(&std::fs::read(&joined).unwrap(), MAIN)
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let crate::document::Content::Word(re) = crate::document::Document::open(84, &joined)
+            .unwrap()
+            .content
+        else {
+            panic!()
+        };
+        assert_eq!(
+            re.parts[0].paragraphs[0].plain(),
+            "ABCDEFTiếng ViệtMớiGHIJKL"
+        );
         if let Some(dest) = std::env::var_os("DT_SPLIT_SMOKE_DIR") {
             let dest = std::path::PathBuf::from(dest);
             std::fs::copy(&source, dest.join("source.docx")).unwrap();
             std::fs::copy(&split, dest.join("split.docx")).unwrap();
             std::fs::copy(&pasted, dest.join("pasted.docx")).unwrap();
+            std::fs::copy(&joined, dest.join("joined.docx")).unwrap();
         }
     }
     #[test]
@@ -4470,6 +4956,64 @@ mod tests {
             32usize,
             true
         )))));
+        let backspace = |doc: &mut crate::document::Document| {
+            render(
+                doc,
+                vec![Event::Key {
+                    key: Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            render(doc, vec![]);
+        };
+        backspace(&mut doc);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[31].plain(),
+            "ABCD",
+            "{}",
+            w.tool_notice
+        );
+        assert_eq!(w.parts[0].tables[0].rows[0].cells[0].paragraphs, vec![31]);
+        assert_eq!(w.parts[0].tables[0].rows[0].cells[1].paragraphs, vec![32]);
+        // Normal deletion inside a paragraph must not join adjacent cells.
+        focus(&mut doc, 31usize, true, 2);
+        backspace(&mut doc);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(w.parts[0].paragraphs[31].plain(), "ACD");
+        assert!(w.undo());
+        // Cross-cell separator is not a paragraph break; reject it.
+        render(&mut doc, vec![]);
+        focus(&mut doc, 32usize, true, 0);
+        backspace(&mut doc);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(w.parts[0].paragraphs[31].plain(), "ABCD");
+        assert_eq!(w.parts[0].paragraphs[32].plain(), "Nguyên");
+        assert!(!w.tool_notice.is_empty());
+        w.table_view = None;
+        w.page = 1;
+        focus(&mut doc, 30usize, false, 0);
+        backspace(&mut doc);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(w.page, 0);
+        assert_eq!(
+            w.parts[0].paragraphs[29].plain(),
+            "Đoạn 30Mới",
+            "{}",
+            w.tool_notice
+        );
+        assert_eq!(w.parts[0].paragraphs[30].plain(), "ABCD");
     }
     #[test]
     fn imported_partial_format_gui_cross_runs_save_and_reopen() {
