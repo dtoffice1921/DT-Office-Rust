@@ -130,6 +130,9 @@ mkdir -p "$work/exam"
 DT_EXAM_SMOKE_DIR="$work/exam" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace complex_exam_fixture_edit_header_body_and_undo_preserves_exact_package -- --nocapture
 python3 packaging/exam-docx-check.py "$work/exam"
 run_case exam_table "$work/exam/exam-edited.docx" --word-table-view
+DT_WORD_PAPER_SMOKE_DIR="$work/exam" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace paper_view_toolbar_edit_body_and_table_save_and_reopen -- --nocapture
+python3 packaging/exam-paper-check.py "$work/exam"
+run_case exam_paper "$work/exam/paper-edited.docx" --word-paper-exam-view
 run_case exam_duplicate "$work/exam/exam-edited.docx" --word-duplicate-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \

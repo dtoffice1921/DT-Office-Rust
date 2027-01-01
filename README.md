@@ -1,6 +1,6 @@
 # DT Office Rust
 
-DT Office 2.0 alpha 28 (phát triển nội bộ) là ứng dụng desktop viết bằng Rust. Giao diện tiếng Việt chạy bằng egui và OpenGL qua eframe. Ứng dụng mở tệp trên máy, không khởi động Electron, Node.js hay WebView.
+DT Office 2.0 alpha 29 (phát triển nội bộ) là ứng dụng desktop viết bằng Rust. Giao diện tiếng Việt chạy bằng egui và OpenGL qua eframe. Ứng dụng mở tệp trên máy, không khởi động Electron, Node.js hay WebView.
 
 ![Trang chủ DT Office](docs/home.png)
 
@@ -26,11 +26,13 @@ Nhấn **Ctrl+O** để mở, **Ctrl+N** để tạo văn bản, **Ctrl+S** đ�
 | PDF | Mở chỉ đọc, đổi trang, thu phóng; dựng ảnh một trang trên luồng riêng bằng Hayro | Chưa chọn/tìm văn bản trong trình đọc, chú thích, sửa hoặc giải mã PDF có mật khẩu. |
 | TXT, Markdown, HTML | Chỉnh sửa mã nguồn UTF-8 | Chưa có trình xem HTML hoặc Markdown. |
 
+Chế độ **Trang giấy (ước lượng)** của DOCX nhập hiển thị khổ/lề và ngắt trang theo section, lưới hàng bảng, đầu/chân trang và PAGE đơn giản; sửa thân bài/ô bảng ngay trên trang. Đối tượng được đánh dấu giữ nguyên, chưa là render Word hoặc in chính xác.
+
 DOCX nhập vào luôn lưu thành **bản sao mới**, kể cả sau khi lưu lần đầu: không ghi đè tệp có sẵn. Nếu chưa chỉnh sửa, bản sao giống nguyên tệp từng byte. Khi sửa chữ, chỉ các thẻ chữ liên quan thay đổi; khi định dạng chỉ patch thuộc tính run và tách đúng vùng chọn nếu an toàn. Kiểm tra XML và từng phần ZIP trước khi lưu. XLSX, PPTX và CSV nhập vào mặc định lưu thành bản sao. Hãy so sánh bản xuất trước khi dùng cho tài liệu quan trọng. Tệp Office và PDF tối đa 64 MiB, tệp văn bản tối đa 8 MiB. Quá trình mở, tính toán và lưu hiện chạy trên luồng giao diện. Các tệp lớn có thể gây gián đoạn.
 
 Nút **Xuất PDF…** tạo một tệp PDF nội dung cơ bản từ Docs, Sheets hoặc Slides (và tệp chữ UTF-8). PDF được nhúng phông Open Sans, hỗ trợ tiếng Việt và có thể chọn/sao chép chữ trong trình đọc PDF hỗ trợ văn bản. Xuất bảng tính gồm các trang tính hiển thị và giá trị đã tính, chia hàng/cột theo trang. Không ghi đè tệp đã tồn tại hoặc thay đổi trạng thái lưu của nguồn. DOCX nhập có ảnh/hình vẽ/hộp văn bản/Equation bị chặn xuất PDF thiếu nội dung. Bản xuất **chưa** tái tạo bố cục trang, ảnh, biểu đồ, hiệu ứng, kiểu ô hoặc công thức gốc như Office. Giới hạn: 50.000 ô trong vùng xuất, 2 MiB chữ và 1.000 trang. Hãy mở bản PDF để đối chiếu trước khi sử dụng.
 
-Ứng dụng đang phát triển. In ấn, AI, định dạng qua nhiều đoạn hoặc phần Word phức tạp trong tệp nhập, chèn ảnh/công thức giữa dòng chữ, đối tượng nâng cao, dựng bố cục trang chính xác và khôi phục tự động chưa có trong bản này. Xem [kiến trúc và cách kiểm thử](rust/README.md), [chuẩn nghiệm thu trước phát hành](docs/RELEASE_GATE.md), [handoff Alpha 28](docs/DOCX_ALPHA28_HANDOFF.md), [bàn giao tổng](HANDOFF.md) và [hướng dẫn Claude/Codex](CLAUDE.md).
+Ứng dụng đang phát triển. In ấn, AI, định dạng qua nhiều đoạn hoặc phần Word phức tạp trong tệp nhập, chèn ảnh/công thức giữa dòng chữ, đối tượng nâng cao, dựng bố cục trang chính xác và khôi phục tự động chưa có trong bản này. Xem [kiến trúc và cách kiểm thử](rust/README.md), [chuẩn nghiệm thu trước phát hành](docs/RELEASE_GATE.md), [handoff Alpha 29](docs/DOCX_ALPHA29_HANDOFF.md), [bàn giao tổng](HANDOFF.md) và [hướng dẫn Claude/Codex](CLAUDE.md).
 
 ## Nguồn gốc
 

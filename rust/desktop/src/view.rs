@@ -410,10 +410,10 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         .as_ref()
         .is_some_and(|(part, idx, _, grid)| {
             *part != word.part_index
-                || *grid != word.table_view.is_some()
+                || (!word.show_paper && *grid != word.table_view.is_some())
                 || word.show_runs
                 || word.show_sections
-                || (!*grid && *idx / PER_PAGE != word.page)
+                || (!word.show_paper && !*grid && *idx / PER_PAGE != word.page)
         })
     {
         word.format_target = None;
@@ -451,7 +451,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         if let Some(reason) = &word.locked_reason {ui.colored_label(Color32::from_rgb(190, 110, 30), reason);}
         ui.horizontal_wrapped(|ui|{
             for (i,part) in word.parts.iter().enumerate(){
-                if ui.selectable_label(word.part_index==i,&part.title).clicked(){word.part_index=i;word.page=0;word.table_view=None;word.table_page=0;word.format_target=None;}
+                if ui.selectable_label(word.part_index==i,&part.title).clicked(){word.part_index=i;word.page=0;word.table_view=None;word.table_page=0;word.show_paper=false;word.format_target=None;}
             }
         });
         let part_index=word.part_index;
@@ -460,17 +460,23 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         }
         let table_count=word.parts[part_index].tables.len();
         ui.horizontal_wrapped(|ui|{
-            if ui.selectable_label(word.table_view.is_none(),"Đoạn văn").clicked(){word.table_view=None;word.format_target=None;}
+            if ui.selectable_label(word.table_view.is_none()&&!word.show_paper,"Đoạn văn").clicked(){word.table_view=None;word.show_paper=false;word.format_target=None;}
+            if part_index==0 {
+                let paper=ui.selectable_label(word.show_paper,"Trang giấy (ước lượng)");
+                #[cfg(test)]
+                ctx.data_mut(|d|d.insert_temp(Id::new(("word-paper-button",id)),paper.rect));
+                if paper.clicked(){word.show_paper=true;word.show_sections=false;word.show_runs=false;word.table_view=None;word.paper_group=0;word.format_target=None;}
+            }
             if table_count>0 {
                 ComboBox::from_id_salt(("word-tables",id,part_index)).selected_text(word.table_view.map(|i|format!("Bảng {}",i+1)).unwrap_or_else(||format!("Bảng ({table_count})"))).show_ui(ui,|ui|{
                     for (i,t) in word.parts[part_index].tables.iter().enumerate().take(1000){
                         let label=if let Some((parent,r,c))=t.parent{format!("Bảng {} · lồng trong bảng {} hàng {} ô {}",i+1,parent+1,r+1,c+1)}else{format!("Bảng {} · {} hàng",i+1,t.rows.len())};
-                        if ui.selectable_label(word.table_view==Some(i),label).clicked(){word.table_view=Some(i);word.table_page=0;word.format_target=None;}
+                        if ui.selectable_label(word.table_view==Some(i),label).clicked(){word.table_view=Some(i);word.show_paper=false;word.table_page=0;word.format_target=None;}
                     }
                 });
             }
-            if !word.parts[part_index].sections.is_empty(){if ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy").changed(){word.format_target=None;}}
-            if ui.toggle_value(&mut word.show_runs,"Mảnh chữ gốc").on_hover_text("Sửa riêng từng thẻ chữ khi cần kiểm soát định dạng tại ranh giới.").changed(){word.format_target=None;}
+            if !word.parts[part_index].sections.is_empty(){if ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy").changed(){word.show_paper=false;word.format_target=None;}}
+            if ui.toggle_value(&mut word.show_runs,"Mảnh chữ gốc").on_hover_text("Sửa riêng từng thẻ chữ khi cần kiểm soát định dạng tại ranh giới.").changed(){word.show_paper=false;word.format_target=None;}
 
         });
         if word.show_sections {
@@ -507,6 +513,10 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             });
             if let Some(target)=jump{word.part_index=target;word.page=0;word.table_view=None;word.show_sections=false;word.format_target=None;return;}
         }
+        if word.show_paper && part_index==0 {
+            word_paper_view(ui,word,id,zoom,dirty);
+            return;
+        }
         if let Some(t)=word.table_view.filter(|t|*t<table_count) {
             word_table_view(ui,word,id,part_index,t,zoom,dirty);
             return;
@@ -533,7 +543,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                 ui.push_id((id,part_index,idx),|ui|{
                     ui.group(|ui|{
                         ui.set_width(ui.available_width());ui.horizontal_wrapped(|ui|{
-                            if hits{ui.colored_label(BLUE,format!("Tìm thấy · Đoạn {}",idx+1));}else{ui.weak(format!("Đoạn {}",idx+1));}
+                            if hits{let label=ui.colored_label(BLUE,format!("Tìm thấy · Đoạn {}",idx+1));if std::mem::take(&mut word.reveal_search){label.scroll_to_me(Some(egui::Align::Center));}}else{ui.weak(format!("Đoạn {}",idx+1));}
                             if !location.is_empty(){ui.label(&location);}
                         });
                         if locked||!editable{
@@ -661,6 +671,208 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             }
         }
         ctx.request_repaint();
+    }
+}
+// Approximate page surface: uses physical section dimensions, flow order,
+// direct paragraph styles and a normalized table grid. No writeback of
+// estimated pages; the original XML remains the only save representation.
+fn word_paper_view(
+    ui: &mut Ui,
+    word: &mut crate::word::WordDoc,
+    id: u64,
+    zoom: f32,
+    dirty: &mut bool,
+) {
+    use crate::word_layout::{self, Item};
+    const GROUP: usize = 8;
+    let pages = match word_layout::pages(word) {
+        Ok(p) => p,
+        Err(e) => {
+            ui.colored_label(Color32::DARK_RED, e);
+            if ui.button("Về Đoạn văn").clicked() {
+                word.show_paper = false;
+            }
+            return;
+        }
+    };
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::new(("word-paper-count", id)), pages.len()));
+    let reveal = word
+        .reveal_split_focus
+        .filter(|(part, _, _)| *part == 0)
+        .map(|(_, idx, _)| idx)
+        .or_else(|| {
+            word.reveal_search
+                .then_some(word.search_hit)
+                .flatten()
+                .filter(|(part, _)| *part == 0)
+                .map(|(_, idx)| idx)
+        });
+    let target_page = reveal.and_then(|idx| pages.iter().position(|p| p.contains(word, idx)));
+    if let Some(p) = target_page {
+        word.paper_group = p / GROUP;
+    } else if let Some(idx) = reveal.filter(|_| word.reveal_search) {
+        word.show_paper = false;
+        word.page = idx / 30;
+        ui.ctx().request_repaint();
+        return;
+    }
+    let groups = pages.len().div_ceil(GROUP).max(1);
+    word.paper_group = word.paper_group.min(groups - 1);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(word.paper_group > 0, Button::new("‹ Nhóm trang"))
+            .clicked()
+        {
+            word.paper_group -= 1;
+            word.format_target = None;
+        }
+        ui.label(format!(
+            "{} trang ước lượng · nhóm {}/{}",
+            pages.len(),
+            word.paper_group + 1,
+            groups
+        ));
+        if ui
+            .add_enabled(word.paper_group + 1 < groups, Button::new("Nhóm trang ›"))
+            .clicked()
+        {
+            word.paper_group += 1;
+            word.format_target = None;
+        }
+    });
+    ui.weak("Xem gần bố cục: sửa đoạn và ô bảng bằng XML gốc. Phông/style kế thừa, bảng lồng/gộp dọc, vị trí ảnh/hộp, đầu/chân chẵn-lẻ, trường phức tạp và ngắt section liên tục chưa dựng chính xác; không dùng làm bản in.");
+    let scale = zoom.clamp(0.25, 2.5) / 15.;
+    let mut jump_hf = None;
+    let mut jump_table = None;
+    let start = word.paper_group * GROUP;
+    let end = (start + GROUP).min(pages.len());
+    ScrollArea::both().id_salt(("word-paper",id,word.paper_group)).show(ui,|ui|{
+        ui.vertical_centered(|ui|{
+            for (num,page) in pages.iter().enumerate().take(end).skip(start){
+                let g=page.geometry;
+                let (pw,ph)=(g.width as f32*scale,g.height as f32*scale);
+                let width=g.body_width() as f32*scale;
+                ui.horizontal_wrapped(|ui|{
+                    ui.strong(format!("Trang {} · Phần {} · số trang {}",num+1,page.section+1,page.number));
+                    ui.weak(format!("{:.1} × {:.1} cm",g.width as f32*2.54/1440.,g.height as f32*2.54/1440.));
+                    if page.first{ui.weak("Trang đầu phần");}
+                    if page.overfull{ui.colored_label(Color32::DARK_RED,"Khối lớn vượt trang ước lượng; hiển thị đầy đủ bên dưới.");}
+                    if let Some(h)=page.header{if ui.button("Sửa đầu trang").clicked(){jump_hf=Some(h);}}
+                    if let Some(f)=page.footer{if ui.button("Sửa chân trang").clicked(){jump_hf=Some(f);}}
+                });
+                let frame=Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1_f32,Color32::from_gray(190))).show(ui,|ui|{
+                    ui.set_min_width(pw);ui.set_max_width(pw);
+                    ui.visuals_mut().override_text_color=Some(Color32::from_rgb(28,38,49));
+                    ui.horizontal_top(|ui|{
+                        ui.spacing_mut().item_spacing.x=0.;
+                        ui.add_space(g.margins[3] as f32*scale);
+                        ui.vertical(|ui|{
+                            ui.set_min_width(width);ui.set_max_width(width);
+                            let top=ui.cursor().min.y;
+                            if let Some(h)=page.header{
+                                ui.add_space((g.margins[0] as f32*scale*0.22).min(30.));
+                                word_paper_hf(ui,word,h,page.number,zoom);
+                            }
+                            ui.add_space((g.margins[0] as f32*scale-(ui.cursor().min.y-top)).max(0.));
+                            let body_top=ui.cursor().min.y;
+                            for item in &page.items{
+                                match *item{
+                                    Item::Text(idx)=>{
+                                        let p=&word.parts[0].paragraphs[idx];
+                                        let editable=word.locked_reason.is_none()&&p.continuous_editable();
+                                        let hit=word.search_hit==Some((0,idx));
+                                        if hit{let label=ui.colored_label(BLUE,"Tìm thấy");if std::mem::take(&mut word.reveal_search){label.scroll_to_me(Some(egui::Align::Center));}}
+                                        if editable{word_paragraph_editor(ui,word,id,0,idx,zoom,false,dirty);}
+                                        else{
+                                            let p=&word.parts[0].paragraphs[idx];
+                                            let plain=p.plain();
+                                            if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
+                                            if p.has_page_break||p.page_break_before{ui.weak("Ngắt trang gốc");}
+                                            if p.has_picture{ui.label("Ảnh/hình/hộp văn bản · giữ nguyên");}
+                                            if p.has_equation{ui.label(format!("Equation · {}",p.equation_tokens.join(" "))); }
+                                            if p.runs.is_empty()&&!p.has_picture&&!p.has_equation&&!p.has_page_break{ui.add_space(10.*zoom);}
+                                        }
+                                    }
+                                    Item::Row{table,row}=>{
+                                        let t=&word.parts[0].tables[table];
+                                        let widths=word_layout::column_widths(t,g.body_width());
+                                        let r=t.rows[row].clone();
+                                        let mut nested=std::collections::HashMap::<usize,Vec<usize>>::new();
+                                        for (i,t) in word.parts[0].tables.iter().enumerate(){if let Some((parent,r,c))=t.parent{if parent==table&&r==row{nested.entry(c).or_default().push(i);}}}
+                                        if row==0{ui.horizontal_wrapped(|ui|{if ui.button(format!("Bảng {} · mở lưới",table+1)).clicked(){jump_table=Some(table);}});}
+                                        ui.horizontal_top(|ui|{
+                                            ui.spacing_mut().item_spacing.x=0.;
+                                            let mut col=r.before;
+                                            if r.before>0{ui.add_space(word_layout::cell_width(&widths,0,r.before) as f32*scale);}
+                                            for (ci,cell) in r.cells.iter().enumerate().take(64){
+                                                let cw=(word_layout::cell_width(&widths,col,cell.span) as f32*scale-2.).max(30.);
+                                                Frame::new().stroke(Stroke::new(0.7_f32,Color32::from_gray(140))).inner_margin(2).show(ui,|ui|{
+                                                    ui.vertical(|ui|{
+                                                        ui.set_min_width(cw);ui.set_max_width(cw);
+                                                        if cell.span>1||cell.vertical.is_some(){ui.weak(format!("Ô gộp {}{}",cell.span,if cell.vertical.is_some(){" · dọc"}else{""}));}
+                                                        for &idx in cell.paragraphs.iter().take(24){if word.search_hit==Some((0,idx)){let hit=ui.colored_label(BLUE,"Tìm thấy");if std::mem::take(&mut word.reveal_search){hit.scroll_to_me(Some(egui::Align::Center));}}word_cell_paragraph(ui,word,id,0,idx,zoom,dirty);}
+                                                        if cell.paragraphs.len()>24{ui.weak("Mở lưới để xem đủ đoạn.");}
+                                                        for &nested in nested.get(&ci).into_iter().flatten(){if ui.button(format!("Bảng lồng {}",nested+1)).clicked(){jump_table=Some(nested);}}
+                                                    });
+                                                });
+                                                col+=cell.span;
+                                            }
+                                            if r.cells.len()>64{ui.weak("Mở lưới để xem thêm ô.");}
+                                        });
+                                    }
+                                }
+                            }
+                            let used=ui.cursor().min.y-body_top;
+                            if used>g.body_height() as f32*scale+1.{ui.weak("Nội dung hiển thị vượt chiều cao ước lượng; không cắt bỏ.");}
+                            ui.add_space((g.body_height() as f32*scale-used).max(0.));
+                            let foot_top=ui.cursor().min.y;
+                            if let Some(f)=page.footer{word_paper_hf(ui,word,f,page.number,zoom);}
+                            ui.add_space((g.margins[2] as f32*scale-(ui.cursor().min.y-foot_top)).max(0.));
+                            ui.set_min_height(ph);
+                        });
+                    });
+                });
+                if target_page==Some(num)&&std::mem::take(&mut word.reveal_search){frame.response.scroll_to_me(Some(egui::Align::Center));}
+                ui.add_space(12.);
+            }
+        });
+    });
+    if let Some(part) = jump_hf {
+        word.part_index = part;
+        word.show_paper = false;
+        word.page = 0;
+        word.table_view = None;
+        word.format_target = None;
+    } else if let Some(table) = jump_table {
+        word.show_paper = false;
+        word.table_view = Some(table);
+        word.table_page = 0;
+        word.format_target = None;
+    }
+}
+fn word_paper_hf(ui: &mut Ui, word: &crate::word::WordDoc, part: usize, number: u32, zoom: f32) {
+    for p in word.parts[part]
+        .paragraphs
+        .iter()
+        .filter(|p| !p.embedded)
+        .take(20)
+    {
+        let text = p.preview_page_text(number);
+        if !text.is_empty() {
+            ui.label(
+                RichText::new(text)
+                    .size(12. * zoom)
+                    .color(Color32::DARK_GRAY),
+            );
+        }
+        if p.has_picture || p.has_equation {
+            ui.weak("Đối tượng đầu/chân trang · giữ nguyên");
+        }
+    }
+    if word.parts[part].paragraphs.len() > 20 {
+        ui.weak("Mở phần đầu/chân trang để xem đủ đoạn.");
     }
 }
 // Display the real logical grid and edit through the same lossless run model.

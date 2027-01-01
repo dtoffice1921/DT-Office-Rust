@@ -415,6 +415,7 @@ pub struct Run {
     original: String,
     pub text: String,
     pub soft_break: bool,
+    page_field: Option<usize>,
     pub style: DirectStyle,
     original_style: DirectStyle,
     overrides: StyleOverrides,
@@ -839,10 +840,27 @@ pub struct Paragraph {
     pub has_equation: bool,
     pub has_picture: bool,
     pub has_page_break: bool,
+    pub page_break_before: bool,
 }
 impl Paragraph {
     pub fn plain(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+    pub fn preview_page_text(&self, number: u32) -> String {
+        let mut text = String::new();
+        let mut last = None;
+        for r in &self.runs {
+            if let Some(field) = r.page_field {
+                if last != Some(field) {
+                    text.push_str(&number.to_string());
+                }
+                last = Some(field);
+            } else {
+                text.push_str(&r.text);
+                last = None;
+            }
+        }
+        text
     }
     pub fn editable(&self) -> bool {
         !self.protected && !self.runs.is_empty()
@@ -1052,6 +1070,7 @@ struct TextSpan {
     start: usize,
     space: Option<String>,
     style: DirectStyle,
+    page_field: Option<usize>,
 }
 #[derive(Default)]
 struct Table {
@@ -1109,6 +1128,8 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
     let mut style_anchor: Option<StyleAnchor> = None;
     let mut math_text: Option<(usize, usize, usize)> = None;
     let mut field_depth = 0usize;
+    let mut simple_page_fields = Vec::<(usize, usize)>::new();
+    let mut field_serial = 0usize;
     let mut ambiguous_field = false;
     let mut root_seen = false;
     let mut body_seen = false;
@@ -1157,6 +1178,14 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                     {
                         return Err("Ký tự thuộc tính XML Word không hợp lệ".into());
                     }
+                }
+                if key == "fldSimple"
+                    && !empty
+                    && local_attr(&e, b"instr")?
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("PAGE"))
+                {
+                    field_serial += 1;
+                    simple_page_fields.push((path.len(), field_serial));
                 }
                 let preview_soft_break = word
                     && local == "br"
@@ -1508,6 +1537,12 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         if key == "contextualSpacing" {
                             para.contextual_spacing = true;
                         }
+                        if key == "pageBreakBefore" {
+                            para.page_break_before = !matches!(
+                                local_attr(&e, b"val")?.as_deref(),
+                                Some("0" | "false" | "off")
+                            );
+                        }
                         if key == "spacing" {
                             let mut valid =
                                 empty && !anchor.spacing_seen && word_ns == Some(anchor.ns);
@@ -1646,6 +1681,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             original: "\n".into(),
                             text: "\n".into(),
                             soft_break: true,
+                            page_field: None,
                             style: run_style,
                             original_style: run_style,
                             overrides: [None; 6],
@@ -1961,6 +1997,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             has_equation: false,
                             has_picture: false,
                             has_page_break: false,
+                            page_break_before: false,
                         });
                         if !empty {
                             stack.push(i);
@@ -2019,6 +2056,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     start: end,
                                     space,
                                     style: run_style,
+                                    page_field: simple_page_fields.last().map(|(_, id)| *id),
                                 });
                             }
                         }
@@ -2031,6 +2069,13 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
             }
             Event::End(_) => {
                 let key = path.pop().ok_or("Cấu trúc XML Word không hợp lệ")?;
+                if key == "fldSimple"
+                    && simple_page_fields
+                        .last()
+                        .is_some_and(|(depth, _)| *depth == path.len())
+                {
+                    simple_page_fields.pop();
+                }
                 if math && key == "!t" && math_text.is_some_and(|(_, _, d)| d == path.len()) {
                     let (p, from, _) = math_text.take().unwrap();
                     let raw = &source[from..start];
@@ -2069,6 +2114,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     original: decoded.clone(),
                                     text: decoded,
                                     soft_break: false,
+                                    page_field: t.page_field,
                                     style: t.style,
                                     original_style: t.style,
                                     overrides: [None; 6],
@@ -2183,13 +2229,16 @@ fn same_paragraph_structure(a: &Paragraph, b: &Paragraph) -> bool {
         && a.has_equation == b.has_equation
         && a.has_picture == b.has_picture
         && a.has_page_break == b.has_page_break
+        && a.page_break_before == b.page_break_before
 }
 fn same_runs(a: &Paragraph, b: &Paragraph) -> bool {
     a.runs.len() == b.runs.len()
-        && a.runs
-            .iter()
-            .zip(&b.runs)
-            .all(|(a, b)| a.text == b.text && a.style == b.style && a.soft_break == b.soft_break)
+        && a.runs.iter().zip(&b.runs).all(|(a, b)| {
+            a.text == b.text
+                && a.style == b.style
+                && a.soft_break == b.soft_break
+                && a.page_field == b.page_field
+        })
 }
 fn same_part_content(a: &Part, b: &Part) -> bool {
     a.tables == b.tables
@@ -2354,6 +2403,9 @@ pub struct WordDoc {
     pub table_page: usize,
     pub show_sections: bool,
     pub show_runs: bool,
+    pub show_paper: bool,
+    pub paper_group: usize,
+    pub reveal_search: bool,
     pub format_target: Option<(usize, usize, Range<usize>, bool)>,
     pub pending_join: Option<(usize, usize, usize, bool)>,
     pub pending_split: Option<(usize, usize, Range<usize>, bool, String, bool)>,
@@ -2474,6 +2526,9 @@ impl WordDoc {
             table_page: 0,
             show_sections: false,
             show_runs: false,
+            show_paper: false,
+            paper_group: 0,
+            reveal_search: false,
             format_target: None,
             pending_join: None,
             pending_split: None,
@@ -3760,6 +3815,10 @@ impl WordDoc {
             return false;
         };
         self.search_hit = Some(hit);
+        self.reveal_search = true;
+        if hit.0 != 0 || self.parts[hit.0].paragraphs[hit.1].embedded {
+            self.show_paper = false;
+        }
         self.part_index = hit.0;
         self.page = hit.1 / 30;
         self.table_view = None;
@@ -3855,12 +3914,16 @@ impl WordDoc {
                         || after.spacing != before.spacing
                         || after.contextual_spacing != before.contextual_spacing
                         || after.has_page_break != before.has_page_break
+                        || after.page_break_before != before.page_break_before
                         || after.has_picture != before.has_picture
                         || after.has_equation != before.has_equation
                         || after.equation_tokens != before.equation_tokens
                         || after.runs.len() != before.runs.len()
                         || after.runs.iter().zip(&before.runs).any(|(a, b)| {
-                            a.text != b.text || a.style != b.style || a.soft_break != b.soft_break
+                            a.text != b.text
+                                || a.style != b.style
+                                || a.soft_break != b.soft_break
+                                || a.page_field != b.page_field
                         })
                     {
                         return Err("Nội dung Word sau ghi không khớp".into());

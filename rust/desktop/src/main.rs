@@ -9,6 +9,7 @@ mod picker;
 mod picture;
 mod view;
 mod word;
+mod word_layout;
 mod xlsx_preserve;
 use document::{Content, Document};
 use eframe::egui::{self, *};
@@ -396,6 +397,15 @@ impl Office {
                 }
             } else if path == "--word-duplicate-view" {
                 o.duplicate_word();
+            } else if path == "--word-paper-exam-view" {
+                o.zoom = 0.65;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        w.show_paper = true;
+                        w.query = "DÒNG THÂN BÀI SAU HỘP".into();
+                        w.find_next();
+                    }
+                }
             } else if path == "--word-section-view" {
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
                     if let Content::Word(w) = &mut d.content {
@@ -1011,7 +1021,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α28");
+                        ui.weak("DT Office   /   Rust 2.0 α29");
                     });
                 });
             });
