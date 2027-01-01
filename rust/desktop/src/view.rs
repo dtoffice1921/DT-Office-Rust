@@ -687,9 +687,7 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
     use crate::word::{StyleEdit, StyleKind};
     let target = word.format_target.clone();
     let check = |word: &crate::word::WordDoc, kind| -> Result<Vec<usize>, String> {
-        let (p, i, r, _) = target
-            .as_ref()
-            .ok_or("Bôi đen trọn mảnh chữ cần định dạng")?;
+        let (p, i, r, _) = target.as_ref().ok_or("Bôi đen vùng chữ cần định dạng")?;
         word.style_runs(*p, *i, r.clone(), kind)
     };
     let apply = |word: &mut crate::word::WordDoc, edit| -> Result<bool, String> {
@@ -748,7 +746,7 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
                 }
             }
         }
-        ui.weak("Chọn trọn mảnh chữ gốc; chưa định dạng một phần mảnh.");
+        ui.weak("Bôi đen vùng chữ; mảnh đơn giản có thể tách an toàn.");
     });
 }
 fn word_paragraph_editor(

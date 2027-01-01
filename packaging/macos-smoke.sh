@@ -192,3 +192,8 @@ DT_FORMAT_SMOKE_DIR="$work/imported-format" cargo +stable test --locked --manife
 python3 packaging/imported-format-check.py "$work/imported-format"
 run_case imported_format_before "$work/imported-format/source.docx"
 run_case imported_format_after "$work/imported-format/formatted.docx"
+mkdir -p "$work/imported-partial-format"
+DT_PARTIAL_FORMAT_SMOKE_DIR="$work/imported-partial-format" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::imported_partial_format_gui_cross_runs_save_and_reopen -- --nocapture
+python3 packaging/imported-partial-format-check.py "$work/imported-partial-format"
+run_case imported_partial_before "$work/imported-partial-format/source.docx"
+run_case imported_partial_after "$work/imported-partial-format/partial.docx"
