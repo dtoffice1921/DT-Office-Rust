@@ -1,6 +1,10 @@
 //! Guarded, byte-preserving Save As for imported XLSX. IronCalc is used for
 //! display/calculation, not as a serializer of the source OOXML package.
-use ironcalc::base::{Model, types::Cell};
+use ironcalc::base::expressions::parser::Node as FormulaNode;
+use ironcalc::base::{
+    Model,
+    types::{Cell, FormulaValue},
+};
 use quick_xml::{Reader, escape::escape, events::Event};
 use roxmltree::{Document, Node};
 use std::{
@@ -26,7 +30,40 @@ enum Value {
     Number(f64),
     Boolean(bool),
     Text(String),
+    Formula(String, Cache),
     Other(String),
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Cache {
+    Number(f64),
+    Boolean(bool),
+    Text(String),
+    Unsupported,
+}
+impl Cache {
+    fn from_model(v: &FormulaValue) -> Self {
+        match v {
+            FormulaValue::Number(v) if v.is_finite() => Self::Number(*v),
+            FormulaValue::Boolean(v) => Self::Boolean(*v),
+            FormulaValue::Text(v) => Self::Text(v.clone()),
+            _ => Self::Unsupported,
+        }
+    }
+    fn agrees(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Number(a), Self::Number(b)) => {
+                a == b || (a - b).abs() <= a.abs().max(b.abs()) * 1e-14
+            }
+            _ => self == other && *self != Self::Unsupported,
+        }
+    }
+}
+fn same_input(a: &Datum, b: &Datum) -> bool {
+    a.style == b.style
+        && match (&a.value, &b.value) {
+            (Value::Formula(a, _), Value::Formula(b, _)) => a == b,
+            (a, b) => a == b,
+        }
 }
 #[derive(Clone, Debug, PartialEq)]
 struct Datum {
@@ -64,6 +101,21 @@ fn snapshot(model: &Model) -> Result<Snapshot> {
                         .get(*si as usize)
                         .ok_or("Chỉ số chuỗi không hợp lệ")?
                         .clone(),
+                ),
+                Cell::CellFormula { f, v, .. } => Value::Formula(
+                    model
+                        .get_cell_formula(i as u32, row, col)?
+                        .ok_or("Thiếu công thức")?,
+                    if model
+                        .parsed_formulas
+                        .get(i)
+                        .and_then(|p| p.get(*f as usize))
+                        .is_some_and(|(node, _)| safe_formula_ast(node, false, 0))
+                    {
+                        Cache::from_model(v)
+                    } else {
+                        Cache::Unsupported
+                    },
                 ),
                 other => Value::Other(format!("{other:?}")),
             };
@@ -105,9 +157,6 @@ impl ImportedWorkbook {
                 "Chưa hỗ trợ thay đổi cấu trúc trang tính của XLSX nhập; giữ nguyên nguồn".into(),
             );
         }
-        if current == self.base {
-            return out.write_all(&self.bytes).map_err(err);
-        }
         let keys: BTreeSet<_> = self
             .base
             .cells
@@ -120,7 +169,7 @@ impl ImportedWorkbook {
         for key in keys {
             let a = self.base.cells.get(&key).unwrap_or(&blank);
             let b = current.cells.get(&key).unwrap_or(&blank);
-            if a == b {
+            if same_input(a, b) {
                 continue;
             }
             // Auto-formatting or structural formula changes may require
@@ -134,6 +183,11 @@ impl ImportedWorkbook {
                 );
             }
             changes.insert(key, b.value.clone());
+        }
+        if changes.is_empty() {
+            // A volatile or unsupported formula may evaluate differently on
+            // Undo; derived cache changes are not user edits.
+            return out.write_all(&self.bytes).map_err(err);
         }
         let mut source = ZipArchive::new(Cursor::new(&self.bytes)).map_err(err)?;
         let parts = worksheet_parts(&mut source, &self.base.sheets)?;
@@ -159,9 +213,104 @@ impl ImportedWorkbook {
             .any(|c| matches!(c.value, Value::Other(_)))
         {
             return Err(
-                "Sổ tính có công thức hoặc kiểu ô chưa hỗ trợ; hiện chỉ lưu bản sao nguyên gốc"
-                    .into(),
+                "Sổ tính có kiểu ô/công thức phức tạp; hiện chỉ lưu bản sao nguyên gốc".into(),
             );
+        }
+        // Validate each source formula against the model before touching
+        // cached results. A changed input can affect formulas on any sheet.
+        let has_formulas = self
+            .base
+            .cells
+            .values()
+            .chain(current.cells.values())
+            .any(|c| matches!(c.value, Value::Formula(..)));
+        let mut formula_count = 0;
+        if has_formulas {
+            let workbook = crate::ooxml::read(&mut source, "xl/workbook.xml")?;
+            let w = Document::parse(&workbook).map_err(err)?;
+            if w.descendants().any(|n| {
+                (tag(n, SS, "workbookPr")
+                    && n.attribute("date1904")
+                        .is_some_and(|v| v != "0" && v != "false"))
+                    || (tag(n, SS, "calcPr")
+                        && n.attribute("iterate")
+                            .is_some_and(|v| v != "0" && v != "false"))
+                    || tag(n, SS, "externalReference")
+            }) {
+                return Err("Hệ ngày 1904 hoặc tính lặp/liên kết ngoài chưa hỗ trợ".into());
+            }
+        }
+        for (sheet, path) in parts.iter().enumerate() {
+            let xml = crate::ooxml::read(&mut source, path)?;
+            let doc = Document::parse(&xml).map_err(err)?;
+            for f in doc.descendants().filter(|n| tag(*n, SS, "f")) {
+                formula_count += 1;
+                if formula_count > 20_000 {
+                    return Err("Quá nhiều công thức để kiểm tra an toàn".into());
+                }
+                let cell = f
+                    .parent()
+                    .filter(|n| tag(*n, SS, "c"))
+                    .ok_or("Công thức không nằm trong ô")?;
+                let (r, c) = cell
+                    .attribute("r")
+                    .and_then(a1)
+                    .ok_or("Địa chỉ công thức không hợp lệ")?;
+                let key = (sheet as u32, r, c);
+                let (expr, cache) = source_formula(cell)?;
+                let Some(Datum {
+                    value: Value::Formula(base_expr, base_cache),
+                    ..
+                }) = self.base.cells.get(&key)
+                else {
+                    return Err("Công thức nguồn và mô hình không khớp".into());
+                };
+                if &expr != base_expr
+                    || !safe_formula(&expr, &self.base.sheets)
+                    || *base_cache == Cache::Unsupported
+                    || cache.as_ref().is_some_and(|v| !v.agrees(base_cache))
+                {
+                    return Err(format!(
+                        "Công thức hoặc giá trị đệm gốc chưa thể kiểm chứng: {}!{}",
+                        self.base.sheets[sheet].0,
+                        cell.attribute("r").unwrap_or("?")
+                    ));
+                }
+                if let Some(Datum {
+                    value: Value::Formula(expr2, cache2),
+                    ..
+                }) = current.cells.get(&key)
+                {
+                    // Even an unchanged formula may have a new cached value.
+                    if expr2 != base_expr || cache.as_ref().is_none_or(|v| !v.agrees(cache2)) {
+                        changes.insert(key, Value::Formula(expr2.clone(), cache2.clone()));
+                    }
+                }
+            }
+        }
+        if formula_count
+            != self
+                .base
+                .cells
+                .values()
+                .filter(|v| matches!(v.value, Value::Formula(..)))
+                .count()
+        {
+            return Err("Số công thức nguồn không khớp".into());
+        }
+        let mut current_formulas = 0;
+        for datum in current.cells.values() {
+            if let Value::Formula(expr, cache) = &datum.value {
+                current_formulas += 1;
+                if current_formulas > 20_000 {
+                    return Err("Quá nhiều công thức để kiểm tra an toàn".into());
+                }
+                if !safe_formula(expr, &self.base.sheets) || *cache == Cache::Unsupported {
+                    return Err(
+                        "Công thức hoặc kết quả tính chưa được hỗ trợ; giữ nguyên nguồn".into(),
+                    );
+                }
+            }
         }
         for name in names
             .iter()
@@ -207,11 +356,6 @@ impl ImportedWorkbook {
         for (sheet, path) in parts.iter().enumerate() {
             let xml = crate::ooxml::read(&mut source, path)?;
             let doc = Document::parse(&xml).map_err(err)?;
-            if doc.descendants().any(|n| tag(n, SS, "f")) {
-                return Err(
-                    "Sổ tính có công thức; chưa thể cập nhật giá trị tính toán an toàn".into(),
-                );
-            }
             let edit = changes
                 .iter()
                 .filter(|((i, _, _), _)| *i == sheet as u32)
@@ -308,6 +452,61 @@ impl ImportedWorkbook {
             }
         }
         drop(saved);
+        // Independently re-import the actual saved bytes, not a resident
+        // model or current file path, and recalculate all ordinary formulas.
+        if has_formulas {
+            out.rewind().map_err(err)?;
+            let mut bytes = vec![];
+            out.read_to_end(&mut bytes).map_err(err)?;
+            let check = std::panic::catch_unwind(|| -> Result<Snapshot> {
+                let book = ironcalc::import::load_from_xlsx_bytes(&bytes, "DT Sheets", "en", "UTC")
+                    .map_err(err)?;
+                let mut model = Model::from_workbook(book, "en")?;
+                model.evaluate();
+                snapshot(&model)
+            })
+            .map_err(|_| "Không thể kiểm tính lại bản lưu")??;
+            if check.sheets != current.sheets {
+                return Err("Trang tính sau nhập lại không khớp".into());
+            }
+            for (key, value) in &changes {
+                if !matches!(value, Value::Formula(..))
+                    && check
+                        .cells
+                        .get(key)
+                        .map(|d| &d.value)
+                        .unwrap_or(&Value::Empty)
+                        != value
+                {
+                    return Err("Giá trị ô sau nhập lại không khớp".into());
+                }
+            }
+            for (key, datum) in &current.cells {
+                if let Value::Formula(expr, cache) = &datum.value {
+                    match check.cells.get(key).map(|d| &d.value) {
+                        Some(Value::Formula(other, value))
+                            if expr == other && cache.agrees(value) =>
+                        {
+                            ()
+                        }
+                        _ => return Err("Công thức/kết quả tính lại sau lưu không khớp".into()),
+                    }
+                }
+            }
+            if check
+                .cells
+                .values()
+                .filter(|v| matches!(v.value, Value::Formula(..)))
+                .count()
+                != current
+                    .cells
+                    .values()
+                    .filter(|v| matches!(v.value, Value::Formula(..)))
+                    .count()
+            {
+                return Err("Số công thức sau lưu không khớp".into());
+            }
+        }
         Ok(())
     }
 }
@@ -425,6 +624,296 @@ fn chart_ref_contains(s: &str, sheet: &str, row: i32, col: i32) -> Option<bool> 
     let inside = ref_contains(range, row, col)?;
     Some(name.eq_ignore_ascii_case(sheet) && inside)
 }
+// This gate also examines the engine AST: arrays, implicit intersections,
+// defined names, bare ranges and array-producing scalar operations are not
+// ordinary scalar formulas, even if their textual tokens look harmless.
+fn safe_formula_ast(node: &FormulaNode, aggregate_range: bool, depth: usize) -> bool {
+    if depth > 128 {
+        return false;
+    }
+    let scalar = |child: &FormulaNode| safe_formula_ast(child, false, depth + 1);
+    match node {
+        FormulaNode::BooleanKind(_)
+        | FormulaNode::NumberKind(_)
+        | FormulaNode::StringKind(_)
+        | FormulaNode::ReferenceKind { .. } => true,
+        FormulaNode::RangeKind { .. } => aggregate_range,
+        FormulaNode::OpConcatenateKind { left, right }
+        | FormulaNode::OpSumKind { left, right, .. }
+        | FormulaNode::OpProductKind { left, right, .. }
+        | FormulaNode::OpPowerKind { left, right }
+        | FormulaNode::CompareKind { left, right, .. } => scalar(left) && scalar(right),
+        FormulaNode::UnaryKind { right, .. } => scalar(right),
+        FormulaNode::FunctionKind { kind, args } => {
+            // Function's enum is in a private module (IronCalc 0.9.1).
+            let name = format!("{kind:?}");
+            if matches!(
+                name.as_str(),
+                "Sum" | "Average" | "Min" | "Max" | "Count" | "Counta"
+            ) {
+                args.iter().all(|a| safe_formula_ast(a, true, depth + 1))
+            } else if matches!(name.as_str(), "If" | "And" | "Or" | "Not" | "Abs" | "Round") {
+                args.iter().all(scalar)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+// Conservative token allowlist. The formula engine performs syntax checking;
+// this extra gate excludes names, dynamic arrays, external/structured refs,
+// volatile and unverified functions. Quoted sheet names must be local.
+fn safe_formula(expr: &str, sheets: &[(String, String)]) -> bool {
+    let Some(s) = expr.strip_prefix('=') else {
+        return false;
+    };
+    if s.is_empty() || s.len() > 8192 || s.contains("_x") {
+        return false;
+    }
+    let mut i = 0;
+    let b = s.as_bytes();
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' => i += 1,
+            b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'&' | b'=' | b'<' | b'>' | b'(' | b')'
+            | b':' | b',' => i += 1,
+            b'"' | b'\'' => {
+                let quote = b[i];
+                i += 1;
+                let start = i;
+                let end;
+                loop {
+                    if i >= b.len() {
+                        return false;
+                    }
+                    if b[i] == quote {
+                        if b.get(i + 1) == Some(&quote) {
+                            i += 2;
+                            continue;
+                        }
+                        end = i;
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if quote == b'\'' {
+                    if b.get(i) != Some(&b'!') {
+                        return false;
+                    }
+                    let name = s[start..end].replace("''", "'");
+                    if !sheets.iter().any(|(v, _)| v == &name) {
+                        return false;
+                    }
+                    i += 1;
+                    // A sheet qualifier must precede an ordinary cell reference.
+                    let start = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'$') {
+                        i += 1;
+                    }
+                    if a1(&s[start..i].to_ascii_uppercase()).is_none() {
+                        return false;
+                    }
+                }
+            }
+            b'0'..=b'9' | b'.' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                    i += 1;
+                }
+                if b.get(i).is_some_and(|v| matches!(v, b'e' | b'E')) {
+                    i += 1;
+                    if b.get(i).is_some_and(|v| matches!(v, b'+' | b'-')) {
+                        i += 1;
+                    }
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if s[start..i]
+                    .parse::<f64>()
+                    .ok()
+                    .is_none_or(|v| !v.is_finite())
+                {
+                    return false;
+                }
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'$' | b'_' => {
+                let start = i;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'$' | b'_' | b'.'))
+                {
+                    i += 1;
+                }
+                let token = &s[start..i];
+                let upper = token.to_ascii_uppercase();
+                if b.get(i) == Some(&b'!') {
+                    if !sheets.iter().any(|(v, _)| v == token) {
+                        return false;
+                    }
+                    i += 1;
+                    let start = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'$') {
+                        i += 1;
+                    }
+                    if a1(&s[start..i].to_ascii_uppercase()).is_none() {
+                        return false;
+                    }
+                } else if b.get(i) == Some(&b'(') {
+                    if !matches!(
+                        upper.as_str(),
+                        "SUM"
+                            | "AVERAGE"
+                            | "MIN"
+                            | "MAX"
+                            | "COUNT"
+                            | "COUNTA"
+                            | "IF"
+                            | "AND"
+                            | "OR"
+                            | "NOT"
+                            | "ABS"
+                            | "ROUND"
+                    ) {
+                        return false;
+                    }
+                } else if a1(&upper).is_none() && !matches!(upper.as_str(), "TRUE" | "FALSE") {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+fn cache_xml(cache: &Cache) -> Result<(&'static str, String)> {
+    match cache {
+        Cache::Number(v) if v.is_finite() => Ok(("n", v.to_string())),
+        Cache::Boolean(v) => Ok(("b", u8::from(*v).to_string())),
+        Cache::Text(v)
+            if v.chars().count() <= 32767
+                && v.chars().all(
+                    |c| matches!(c as u32,0x9|0xA|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF),
+                )
+                && !v.contains("_x") =>
+        {
+            Ok(("str", escape(v).into_owned()))
+        }
+        _ => Err("Giá trị đệm công thức không hỗ trợ hoặc vượt giới hạn".into()),
+    }
+}
+fn source_formula(cell: Node) -> Result<(String, Option<Cache>)> {
+    if cell
+        .attributes()
+        .any(|a| a.namespace().is_some() || !matches!(a.name(), "r" | "s" | "t"))
+        || cell.children().any(|n| {
+            !n.is_element() && (!n.is_text() || n.text().is_some_and(|t| !t.trim().is_empty()))
+        })
+    {
+        return Err("Ô công thức có thuộc tính/cấu trúc phức tạp".into());
+    }
+    let nodes = cell
+        .children()
+        .filter(|n| n.is_element())
+        .collect::<Vec<_>>();
+    let Some(f) = nodes.first().copied().filter(|n| tag(*n, SS, "f")) else {
+        return Err("Thiếu thẻ công thức".into());
+    };
+    if nodes.len() > 2
+        || nodes.get(1).is_some_and(|n| !tag(*n, SS, "v"))
+        || nodes
+            .iter()
+            .any(|n| n.attributes().len() != 0 || n.children().any(|c| !c.is_text()))
+    {
+        return Err("Công thức chia sẻ, mảng hoặc cấu trúc phức tạp chưa hỗ trợ".into());
+    }
+    let expr = format!("={}", f.text().ok_or("Thiếu nội dung công thức")?);
+    let t = cell.attribute("t").unwrap_or("n");
+    let cache = match (t, nodes.get(1).and_then(|v| v.text())) {
+        ("n" | "b", None) => None,
+        ("n", Some(v)) => {
+            let v = v.parse::<f64>().map_err(err)?;
+            if !v.is_finite() {
+                return Err("Giá trị đệm số không hợp lệ".into());
+            }
+            Some(Cache::Number(v))
+        }
+        ("b", Some("0")) => Some(Cache::Boolean(false)),
+        ("b", Some("1")) => Some(Cache::Boolean(true)),
+        ("str", v) => nodes
+            .get(1)
+            .map(|_| Cache::Text(v.unwrap_or("").to_owned())),
+        _ => return Err("Kiểu giá trị đệm công thức không hỗ trợ".into()),
+    };
+    Ok((expr, cache))
+}
+fn replace_formula_cell(source: &str, cell: Node, value: &Value) -> Result<String> {
+    let (before, _) = source_formula(cell)?;
+    let raw = &source[cell.range()];
+    let start = cell.range().start;
+    let mut reader = Reader::from_str(raw);
+    let Event::Start(e) = reader.read_event().map_err(err)? else {
+        return Err("Ô công thức không hợp lệ".into());
+    };
+    let name = String::from_utf8(e.name().as_ref().to_vec()).map_err(err)?;
+    let head_end = reader.buffer_position() as usize;
+    let prefix = name
+        .rsplit_once(':')
+        .map(|(p, _)| format!("{p}:"))
+        .unwrap_or_default();
+    let f = cell
+        .children()
+        .find(|n| tag(*n, SS, "f"))
+        .ok_or("Thiếu công thức")?;
+    let old_v = cell.children().find(|n| tag(*n, SS, "v"));
+    let mut patches = vec![];
+    let ty = if let Value::Formula(expr, cache) = value {
+        let (t, v) = cache_xml(cache)?;
+        if expr != &before {
+            let body = escape(expr.strip_prefix('=').ok_or("Thiếu dấu =")?);
+            patches.push((
+                f.range().start - start..f.range().end - start,
+                format!("<{prefix}f>{body}</{prefix}f>"),
+            ));
+        }
+        let range = old_v
+            .map(|n| n.range())
+            .unwrap_or(f.range().end..f.range().end);
+        patches.push((
+            range.start - start..range.end - start,
+            format!("<{prefix}v>{v}</{prefix}v>"),
+        ));
+        t
+    } else {
+        // Replacing a formula with an ordinary value is intentional; keep
+        // the cell attributes/style, not the former formula or its cache.
+        let (t,body)=match value {
+            Value::Empty=>("n",String::new()),
+            Value::Number(n) if n.is_finite()=>("n",format!("<{prefix}v>{n}</{prefix}v>")),
+            Value::Boolean(b)=>("b",format!("<{prefix}v>{}</{prefix}v>",u8::from(*b))),
+            Value::Text(v) if v.chars().count()<=32767&&v.chars().all(|c|matches!(c as u32,0x9|0xA|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF))&&!v.contains("_x")=>("inlineStr",format!("<{prefix}is><{prefix}t xml:space=\"preserve\">{}</{prefix}t></{prefix}is>",escape(v))),
+            _=>return Err("Giá trị thay công thức chưa hỗ trợ".into()),
+        };
+        patches.push((head_end..raw.rfind("</").ok_or("Thiếu thẻ đóng ô")?, body));
+        t
+    };
+    if let Some(attr) = cell.attribute_node("t") {
+        let r = attr.range_value();
+        if r.start < start || r.end > start + head_end {
+            return Err("Thuộc tính kiểu ô không rõ".into());
+        }
+        patches.push((r.start - start..r.end - start, ty.to_owned()));
+    } else if ty != "n" {
+        patches.push((head_end - 1..head_end - 1, format!(" t=\"{ty}\"")));
+    }
+    patches.sort_by_key(|(r, _)| r.start);
+    let mut result = raw.to_owned();
+    for (range, xml) in patches.into_iter().rev() {
+        result.replace_range(range, &xml);
+    }
+    Ok(result)
+}
 fn patch_sheet(
     source: &str,
     doc: &Document,
@@ -487,7 +976,12 @@ fn patch_sheet(
             .map(|v| &v.value)
             .unwrap_or(&Value::Empty);
         if let Some(cell) = by_addr.get(&(r, c)) {
-            if &source_value(*cell, shared)? != old {
+            if let Value::Formula(expr, cache) = old {
+                let (original, cached) = source_formula(*cell)?;
+                if original != *expr || cached.as_ref().is_some_and(|v| !v.agrees(cache)) {
+                    return Err("Công thức nguồn không khớp mô hình đã mở".into());
+                }
+            } else if &source_value(*cell, shared)? != old {
                 return Err("Giá trị ô nguồn khác mô hình đã mở; giữ nguyên".into());
             }
             if cell.attribute("t") == Some("s") {
@@ -551,7 +1045,12 @@ fn patch_sheet(
             .descendants()
             .find(|n| tag(*n, SS, "c") && n.attribute("r").and_then(a1) == Some((r, c)))
             .ok_or("Thiếu ô sau ghi")?;
-        if read_written(node)? != *value {
+        if let Value::Formula(expr, cache) = value {
+            let (actual, result) = source_formula(node)?;
+            if actual != *expr || result.as_ref() != Some(cache) {
+                return Err("Công thức/giá trị đệm sau ghi không khớp".into());
+            }
+        } else if read_written(node)? != *value {
             return Err("Giá trị ô sau ghi không khớp".into());
         }
     }
@@ -594,6 +1093,9 @@ fn replace_cell(source: &str, cell: Node, value: &Value) -> Result<String> {
         .any(|a| a.namespace().is_some() || !matches!(a.name(), "r" | "s" | "t"))
     {
         return Err("Ô có thuộc tính cần bảo toàn phức tạp".into());
+    }
+    if cell.children().any(|n| tag(n, SS, "f")) {
+        return replace_formula_cell(source, cell, value);
     }
     let children = cell
         .children()
@@ -652,6 +1154,11 @@ fn replace_cell(source: &str, cell: Node, value: &Value) -> Result<String> {
         Value::Number(n) if n.is_finite()=>("n",format!("<{prefix}v>{n}</{prefix}v>")),
         Value::Boolean(v)=>("b",format!("<{prefix}v>{}</{prefix}v>",u8::from(*v))),
         Value::Text(v) if v.chars().count()<=32767&&v.chars().all(|c|matches!(c as u32,0x9|0xA|0xD|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF))&&!v.contains("_x")=>("inlineStr",format!("<{prefix}is><{prefix}t xml:space=\"preserve\">{}</{prefix}t></{prefix}is>",escape(v))),
+        Value::Formula(expr, cache) => {
+            let (t,v) = cache_xml(cache)?;
+            let f = expr.strip_prefix('=').ok_or("Thiếu dấu =")?;
+            (t, format!("<{prefix}f>{}</{prefix}f><{prefix}v>{v}</{prefix}v>", escape(f)))
+        },
         _=>return Err("Giá trị ô chưa hỗ trợ hoặc vượt giới hạn".into())
     };
     if let Some(attr) = cell.attribute_node("t") {
@@ -808,7 +1315,7 @@ mod tests {
             (4, 2, "gộp"),
             (1, 20, "outside"),
             (100, 1, "new row"),
-            (1, 1, "=2+3"),
+            (1, 1, "=RAND()"),
         ] {
             let mut doc = OfficeDocument::open(142, &source).unwrap();
             if (r, c) == (4, 2) {
@@ -851,19 +1358,259 @@ mod tests {
             "7"
         );
         let target = dir.path().join("formula-edit.xlsx");
-        assert!(imported.save(&target).is_err());
-        assert!(!target.exists());
+        imported.save(&target).unwrap();
+        let mut reopened = OfficeDocument::open(144, &target).unwrap();
+        assert_eq!(
+            grid(&mut reopened)
+                .model
+                .get_formatted_cell_value(0, 1, 2)
+                .unwrap(),
+            "7"
+        );
         assert_eq!(fs::read(&formula).unwrap(), raw);
+    }
+    const FORMULA: &[u8] = include_bytes!("../tests/data/formula-preserve.xlsx");
+    #[test]
+    fn formula_source_value_edit_recalculates_cross_sheet_and_keeps_formula_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("formula.xlsx");
+        fs::write(&source, FORMULA).unwrap();
+        let mut doc = OfficeDocument::open(150, &source).unwrap();
+        let original = dir.path().join("formula-copy.xlsx");
+        doc.save(&original).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), FORMULA);
+        fs::remove_file(&source).unwrap();
+        edit(&mut doc, 1, 1, "6");
+        let edited = dir.path().join("formula-edited.xlsx");
+        doc.save(&edited).unwrap();
+        let bytes = fs::read(&edited).unwrap();
+        let mut z = ZipArchive::new(Cursor::new(FORMULA)).unwrap();
+        for i in 0..z.len() {
+            let name = z.by_index(i).unwrap().name().unwrap().into_owned();
+            if !name.starts_with("xl/worksheets/sheet") {
+                assert_eq!(member(FORMULA, &name), member(&bytes, &name), "{name}");
+            }
+        }
+        for (sheet, expected) in [
+            (
+                1,
+                vec![
+                    ("B1", "=A1*2", Cache::Number(12.)),
+                    ("C1", "=A1>3", Cache::Boolean(true)),
+                    (
+                        "D1",
+                        "=IF(A1>3,\"Đạt\",\"Chưa\")",
+                        Cache::Text("Đạt".into()),
+                    ),
+                    ("B2", "=SUM(A1:B1)", Cache::Number(18.)),
+                    ("D2", "=A2+1", Cache::Number(8.)),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    ("A1", "=Data!B1+1", Cache::Number(13.)),
+                    ("A2", "=Data!C1", Cache::Boolean(true)),
+                    ("A3", "=Data!D1", Cache::Text("Đạt".into())),
+                ],
+            ),
+        ] {
+            let path = format!("xl/worksheets/sheet{sheet}.xml");
+            let xml = String::from_utf8(member(&bytes, &path)).unwrap();
+            let old = String::from_utf8(member(FORMULA, &path)).unwrap();
+            let d = Document::parse(&xml).unwrap();
+            let o = Document::parse(&old).unwrap();
+            for (addr, expr, cache) in expected {
+                let node = d
+                    .descendants()
+                    .find(|n| tag(*n, SS, "c") && n.attribute("r") == Some(addr))
+                    .unwrap();
+                let oldnode = o
+                    .descendants()
+                    .find(|n| tag(*n, SS, "c") && n.attribute("r") == Some(addr))
+                    .unwrap();
+                let (formula, value) = source_formula(node).unwrap();
+                assert_eq!(formula, expr);
+                assert_eq!(value, Some(cache));
+                let f = node.children().find(|n| tag(*n, SS, "f")).unwrap();
+                let oldf = oldnode.children().find(|n| tag(*n, SS, "f")).unwrap();
+                assert_eq!(&xml[f.range()], &old[oldf.range()]);
+                assert_eq!(node.attribute("s"), oldnode.attribute("s"));
+            }
+        }
+        let mut reopened = OfficeDocument::open(151, &edited).unwrap();
+        assert_eq!(
+            grid(&mut reopened)
+                .model
+                .get_formatted_cell_value(1, 1, 1)
+                .unwrap(),
+            "13"
+        );
+        grid(&mut doc).model.undo().unwrap();
+        let undo = dir.path().join("formula-undo.xlsx");
+        doc.save(&undo).unwrap();
+        assert_eq!(fs::read(&undo).unwrap(), FORMULA);
+        grid(&mut doc).model.redo().unwrap();
+        let redo = dir.path().join("formula-redo.xlsx");
+        doc.save(&redo).unwrap();
+        assert_eq!(fs::read(redo).unwrap(), bytes);
+        if let Some(dest) = std::env::var_os("DT_XLSX_SMOKE_DIR") {
+            let dest = Path::new(&dest);
+            fs::write(dest.join("formula-source.xlsx"), FORMULA).unwrap();
+            fs::copy(&edited, dest.join("formula-edited.xlsx")).unwrap();
+            fs::copy(&undo, dest.join("formula-undo.xlsx")).unwrap();
+        }
+    }
+    #[test]
+    fn formula_definitions_insert_replace_clear_and_refuse_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("formula.xlsx");
+        fs::write(&source, FORMULA).unwrap();
+        let mut doc = OfficeDocument::open(152, &source).unwrap();
+        edit(&mut doc, 1, 2, "=A1*3");
+        edit(&mut doc, 2, 3, "=A1+B1");
+        edit(&mut doc, 2, 4, "9");
+        let copy = dir.path().join("definitions.xlsx");
+        doc.save(&copy).unwrap();
+        let mut opened = OfficeDocument::open(153, &copy).unwrap();
+        let g = grid(&mut opened);
+        assert_eq!(g.model.get_cell_content(0, 1, 2).unwrap(), "=A1*3");
+        assert_eq!(g.model.get_formatted_cell_value(0, 2, 3).unwrap(), "8");
+        assert_eq!(g.model.get_cell_content(0, 2, 4).unwrap(), "9");
+        assert_eq!(g.model.get_formatted_cell_value(1, 1, 1).unwrap(), "7");
+        for bad in ["=A1/0", "=RAND()", "=INDIRECT(\"A1\")", "=SheetMissing!A1"] {
+            let mut doc = OfficeDocument::open(154, &source).unwrap();
+            edit(&mut doc, 1, 2, bad);
+            let rejected = dir.path().join("rejected.xlsx");
+            assert!(doc.save(&rejected).is_err(), "{bad}");
+            assert!(!rejected.exists());
+            grid(&mut doc).model.undo().unwrap();
+            let undo = dir.path().join("undo.xlsx");
+            doc.save(&undo).unwrap();
+            assert_eq!(fs::read(&undo).unwrap(), FORMULA);
+            fs::remove_file(undo).unwrap();
+        }
+        assert_eq!(fs::read(&source).unwrap(), FORMULA);
+    }
+    fn mutate_member(bytes: &[u8], name: &str, mut edit: impl FnMut(String) -> String) -> Vec<u8> {
+        let mut src = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut dst = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..src.len() {
+            let mut f = src.by_index(i).unwrap();
+            if f.name().unwrap().as_ref() == name {
+                let opts = f.options().into_full_options();
+                let mut xml = String::new();
+                f.read_to_string(&mut xml).unwrap();
+                dst.start_file(name, opts).unwrap();
+                dst.write_all(edit(xml).as_bytes()).unwrap();
+            } else {
+                dst.raw_copy_file(f).unwrap();
+            }
+        }
+        dst.finish().unwrap().into_inner()
+    }
+    #[test]
+    fn stale_formula_and_date1904_refuse_changed_save_but_keep_exact_source() {
+        let dir = tempfile::tempdir().unwrap();
+        for (tag, bytes) in [
+            (
+                "stale",
+                mutate_member(FORMULA, "xl/worksheets/sheet1.xml", |xml| {
+                    xml.replacen("<v>4</v>", "<v>999</v>", 1)
+                }),
+            ),
+            (
+                "1904",
+                mutate_member(FORMULA, "xl/workbook.xml", |xml| {
+                    xml.replacen("<workbookPr/>", "<workbookPr date1904=\"1\"/>", 1)
+                }),
+            ),
+            (
+                "unknown",
+                mutate_member(FORMULA, "xl/worksheets/sheet1.xml", |xml| {
+                    xml.replacen("<f>A1*2</f>", "<f>RAND()</f>", 1)
+                }),
+            ),
+        ] {
+            assert_ne!(bytes, FORMULA, "{tag}");
+            let path = dir.path().join(format!("{tag}.xlsx"));
+            fs::write(&path, &bytes).unwrap();
+            let mut doc = OfficeDocument::open(155, &path).unwrap();
+            let noop = dir.path().join(format!("{tag}-copy.xlsx"));
+            doc.save(&noop).unwrap();
+            assert_eq!(fs::read(noop).unwrap(), bytes);
+            edit(&mut doc, 1, 1, "6");
+            let rejected = dir.path().join("rejected.xlsx");
+            assert!(doc.save(&rejected).is_err(), "{tag}");
+            assert!(!rejected.exists());
+            grid(&mut doc).model.undo().unwrap();
+            let undo = dir.path().join(format!("{tag}-undo.xlsx"));
+            doc.save(&undo).unwrap();
+            assert_eq!(fs::read(undo).unwrap(), bytes);
+        }
+    }
+    #[test]
+    fn derived_chart_cache_is_not_silently_stale() {
+        // The fixture chart reads column H; when H2 depends on A1,
+        // an A1 edit also affects the chart, even without editing H2.
+        let bytes = mutate_member(SAMPLE, "xl/worksheets/sheet1.xml", |xml| {
+            let d = Document::parse(&xml).unwrap();
+            let cell = d
+                .descendants()
+                .find(|n| tag(*n, SS, "c") && n.attribute("r") == Some("H2"))
+                .unwrap();
+            let range = cell.range();
+            let original = cell
+                .children()
+                .find(|n| tag(*n, SS, "v"))
+                .unwrap()
+                .text()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            let input = d
+                .descendants()
+                .find(|n| tag(*n, SS, "c") && n.attribute("r") == Some("A1"))
+                .unwrap()
+                .children()
+                .find(|n| tag(*n, SS, "v"))
+                .unwrap()
+                .text()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            let offset = original - input;
+            let mut result = xml.clone();
+            result.replace_range(
+                range,
+                &format!("<c r=\"H2\" t=\"n\"><f>A1{offset:+}</f><v>{original}</v></c>"),
+            );
+            result
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chart.xlsx");
+        fs::write(&path, &bytes).unwrap();
+        let mut doc = OfficeDocument::open(156, &path).unwrap();
+        edit(&mut doc, 1, 1, "99");
+        let copy = dir.path().join("changed.xlsx");
+        let error = doc.save(&copy).unwrap_err();
+        assert!(error.contains("biểu đồ"), "{error}");
+        assert!(!copy.exists());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
     #[test]
     fn actual_grid_keyboard_edit_and_save_reopens() {
+        keyboard_edit_and_save(SAMPLE, false);
+        keyboard_edit_and_save(FORMULA, true);
+    }
+    fn keyboard_edit_and_save(sample: &[u8], formula: bool) {
         use eframe::egui::{
             self, Event, Id, Key, Modifiers, RawInput, Rect, TextEdit,
             text::{CCursor, CCursorRange},
         };
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.xlsx");
-        fs::write(&source, SAMPLE).unwrap();
+        fs::write(&source, sample).unwrap();
         let mut doc = OfficeDocument::open(145, &source).unwrap();
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -915,7 +1662,16 @@ mod tests {
             grid(&mut reopened).model.get_cell_content(0, 1, 1).unwrap(),
             "42"
         );
-        assert_eq!(fs::read(&source).unwrap(), SAMPLE);
+        if formula {
+            assert_eq!(
+                grid(&mut reopened)
+                    .model
+                    .get_formatted_cell_value(1, 1, 1)
+                    .unwrap(),
+                "85"
+            );
+        }
+        assert_eq!(fs::read(&source).unwrap(), sample);
     }
     #[test]
     fn shared_string_edit_keeps_original_table_and_plain_text() {

@@ -35,7 +35,7 @@ pub fn grid_tools(ui: &mut Ui, g: &mut Grid, dirty: &mut bool, ext: &str) -> Res
 }
 fn grid(ui: &mut Ui, g: &mut Grid, dirty: &mut bool) -> Result<(), String> {
     if g.preserves_import() {
-        ui.weak("XLSX nhập · lưu bản sao bảo toàn cấu trúc. Hiện sửa giá trị ô thường và thêm ô trong vùng/hàng đã có; công thức/biểu đồ phụ thuộc chưa hỗ trợ lưu thay đổi.");
+        ui.weak("XLSX nhập · lưu bản sao bảo toàn cấu trúc. Sửa giá trị và công thức thông thường, tính lại trước khi lưu; cấu trúc phức tạp hoặc dữ liệu biểu đồ phụ thuộc vẫn bị chặn.");
     }
     let mut edit = None;
     let formula_id = ui.id().with("value");
