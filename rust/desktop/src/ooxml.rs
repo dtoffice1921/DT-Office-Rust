@@ -24,7 +24,7 @@ const LIMIT: u64 = 32 * 1024 * 1024;
 fn err(e: impl ToString) -> String {
     e.to_string()
 }
-fn read<R: Read + Seek>(z: &mut ZipArchive<R>, name: &str) -> Result<String> {
+pub(crate) fn read<R: Read + Seek>(z: &mut ZipArchive<R>, name: &str) -> Result<String> {
     let f = z.by_name(name).map_err(err)?;
     let mut xml = String::new();
     f.take(LIMIT + 1).read_to_string(&mut xml).map_err(err)?;
@@ -205,7 +205,7 @@ impl Package {
     }
 }
 
-fn write(
+pub(crate) fn write(
     bytes: &[u8],
     mut changes: HashMap<String, String>,
     out: &mut std::fs::File,

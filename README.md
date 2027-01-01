@@ -1,6 +1,6 @@
 # DT Office Rust
 
-DT Office 2.0 alpha 4 (đang thử nghiệm) là ứng dụng desktop viết bằng Rust. Giao diện tiếng Việt chạy bằng egui và OpenGL qua eframe. Ứng dụng mở tệp trên máy, không khởi động Electron, Node.js hay WebView.
+DT Office 2.0 alpha 5 (đang thử nghiệm) là ứng dụng desktop viết bằng Rust. Giao diện tiếng Việt chạy bằng egui và OpenGL qua eframe. Ứng dụng mở tệp trên máy, không khởi động Electron, Node.js hay WebView.
 
 ![Trang chủ DT Office](docs/home.png)
 
@@ -13,13 +13,13 @@ cargo run --locked --release --manifest-path rust/Cargo.toml -p dt-office
 cargo run --locked --release --manifest-path rust/Cargo.toml -p dt-office -- rust/dt-sheets/tests/data/ha-long.xlsx
 ```
 
-Nhấn **Ctrl+O** để mở, **Ctrl+N** để tạo văn bản, **Ctrl+S** để lưu và **Ctrl+Shift+S** để lưu thành tệp khác. Trên Mac dùng phím Command thay Ctrl. Có thể kéo tệp vào cửa sổ hoặc truyền nhiều đường dẫn khi khởi động.
+Nhấn **Ctrl+O** để mở, **Ctrl+N** để tạo văn bản, **Ctrl+S** để lưu và **Ctrl+Shift+S** để lưu thành tệp khác. macOS và Windows dùng hộp thoại hệ thống để mở/lưu (trên Linux dùng hộp chọn tích hợp). Trên Mac dùng phím Command thay Ctrl. Có thể kéo tệp vào cửa sổ hoặc truyền nhiều đường dẫn khi khởi động.
 
 ## Tính năng và giới hạn
 
 | Định dạng | Có thể thử | Giới hạn của bản alpha |
 |---|---|---|
-| DOCX | Tạo văn bản; sửa riêng mảnh chữ của đoạn đơn giản trong nội dung, ô bảng, đầu/chân trang; lưu bản sao đã kiểm tra | Chưa dựng bố cục như Word. Các đoạn có trường, công thức, ảnh, dấu ngắt dòng, điều khiển hoặc cấu trúc chưa hỗ trợ được khóa, giữ nguyên. Chưa thêm/xóa đoạn hay sửa cấu trúc bảng ở tệp nhập. |
+| DOCX | Tạo văn bản có thanh Trang đầu/Chèn/Bố trí: chọn phông, cỡ, đậm/nghiêng/gạch dưới, màu, căn đoạn/giãn dòng, bảng nhập liệu, đầu/chân trang, trường số trang, khổ/hướng/lề. Tệp nhập: sửa đúng mảnh chữ, tìm/thay an toàn, hoàn tác/làm lại và lưu bản sao đã kiểm tra. | Định dạng áp dụng cả đoạn/ô, không phải vùng chọn ký tự. Mở lại DOCX đã lưu vẫn là chế độ bảo toàn; chưa dựng trang giống Word, chưa sửa cấu trúc tệp nhập. Các đoạn phức tạp và tài liệu được bảo vệ được khóa, giữ nguyên. |
 | XLSX | Chọn ô, sửa trên thanh công thức, nhấn Enter để tính lại, thêm trang tính, hoàn tác | Dùng IronCalc. Có thể mất biểu đồ, kiểu ô hoặc hàm chưa hỗ trợ khi xuất. |
 | PPTX | Tạo bài thuyết trình, thêm slide mới, sửa phần chữ, mở theo thứ tự trình chiếu | Chưa dựng hình và hiệu ứng, chưa cho đổi số slide trong tệp nhập. |
 | CSV | Mở, sửa và lưu bảng UTF-8 phân tách bằng dấu phẩy | Tự suy luận kiểu giá trị. Số có các chữ số 0 đầu dòng có thể thay đổi. |
@@ -30,7 +30,7 @@ DOCX nhập vào luôn lưu thành **bản sao mới**, kể cả sau khi lưu l
 
 Nút **Xuất PDF…** tạo một tệp PDF nội dung cơ bản từ Docs, Sheets hoặc Slides (và tệp chữ UTF-8). PDF được nhúng phông Open Sans, hỗ trợ tiếng Việt và có thể chọn/sao chép chữ trong trình đọc PDF hỗ trợ văn bản. Xuất bảng tính gồm các trang tính hiển thị và giá trị đã tính, chia hàng/cột theo trang. Không ghi đè tệp đã tồn tại hoặc thay đổi trạng thái lưu của nguồn. Bản xuất **chưa** tái tạo bố cục trang, ảnh, biểu đồ, hiệu ứng, kiểu ô hoặc công thức gốc như Office. Giới hạn: 50.000 ô trong vùng xuất, 2 MiB chữ và 1.000 trang. Hãy mở bản PDF để đối chiếu trước khi sử dụng.
 
-Ứng dụng đang phát triển. In ấn, AI, sửa định dạng nâng cao và khôi phục tự động chưa có trong bản này. Xem [kiến trúc và cách kiểm thử](rust/README.md).
+Ứng dụng đang phát triển. In ấn, AI, định dạng theo vùng chọn, chèn ảnh/công thức vào văn bản mới, dựng bố cục trang chính xác và khôi phục tự động chưa có trong bản này. Xem [kiến trúc và cách kiểm thử](rust/README.md).
 
 ## Nguồn gốc
 

@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod composer;
 mod document;
 mod ooxml;
 mod pdf;
@@ -50,6 +51,7 @@ struct Office {
     night: bool,
     zoom: f32,
     picker: Option<Picker>,
+    startup_dialog: Option<bool>,
     exporting_pdf: bool,
     directory: PathBuf,
     close: Option<usize>,
@@ -99,6 +101,7 @@ impl Office {
             night: false,
             zoom: 1.,
             picker: None,
+            startup_dialog: None,
             exporting_pdf: false,
             directory: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             close: None,
@@ -111,7 +114,16 @@ impl Office {
         };
         o.theme(ctx);
         for path in std::env::args_os().skip(1) {
-            o.open(path.into());
+            if path == "--open-dialog" {
+                o.startup_dialog = Some(false);
+            } else if path == "--new-docx" {
+                o.new("docx");
+            } else if path == "--save-dialog" {
+                o.new("docx");
+                o.startup_dialog = Some(true);
+            } else {
+                o.open(path.into());
+            }
         }
         o
     }
@@ -575,7 +587,7 @@ impl Office {
                                 self.notice = e
                             }
                         } else {
-                            if ext != "pdf" {
+                            if ext != "pdf" && ext != "docx" {
                                 ui.toggle_value(
                                     &mut self.side,
                                     if ext == "pptx" { "Trang chiếu" } else { "Mục lục" },
@@ -600,6 +612,17 @@ impl Office {
 }
 impl eframe::App for Office {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.startup_dialog.is_some() {
+            if ctx.input(|i| i.time) > 1.0 {
+                if self.startup_dialog.take() == Some(true) {
+                    self.save(true)
+                } else {
+                    self.browse()
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
             && self.docs.iter().any(|d| d.dirty)
@@ -654,7 +677,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α4");
+                        ui.weak("DT Office   /   Rust 2.0 α5");
                     });
                 });
             });

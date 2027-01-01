@@ -5,6 +5,7 @@ pub enum Pick {
     Cancel,
     Path(PathBuf),
 }
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub struct Picker {
     pub save: bool,
     dir: PathBuf,
@@ -12,6 +13,7 @@ pub struct Picker {
     list: Vec<(bool, PathBuf)>,
     error: String,
 }
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl Picker {
     pub fn new(save: bool, dir: PathBuf, name: String) -> Self {
         let mut p = Self {
@@ -137,5 +139,69 @@ impl Picker {
             self.refresh()
         }
         result
+    }
+}
+
+// Use the OS file panel on macOS and Windows. The existing app-level
+// Document::open/save checks still decide whether a selected path is safe.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub struct Picker {
+    pub save: bool,
+    dir: PathBuf,
+    name: String,
+}
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Picker {
+    pub fn new(save: bool, dir: PathBuf, name: String) -> Self {
+        Self { save, dir, name }
+    }
+    pub fn show(&mut self, _ctx: &Context) -> Option<Pick> {
+        // eframe calls this on the application’s main UI thread.
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(if self.save {
+                "Lưu tài liệu"
+            } else {
+                "Mở tài liệu"
+            })
+            .set_directory(&self.dir);
+        let selected = if self.save {
+            let ext = extension(std::path::Path::new(&self.name));
+            dialog = dialog.set_file_name(&self.name);
+            if !ext.is_empty() {
+                dialog = dialog.add_filter(ext.to_uppercase(), &[ext.as_str()]);
+            }
+            dialog.save_file().map(|p| ensure_extension(p, &ext))
+        } else {
+            dialog.add_filter("Tài liệu DT Office", FORMATS).pick_file()
+        };
+        Some(selected.map_or(Pick::Cancel, Pick::Path))
+    }
+}
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+fn ensure_extension(mut path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_none() && !ext.is_empty() {
+        path.set_extension(ext);
+    }
+    // An explicitly different extension is never silently changed; the
+    // existing save/export code rejects it.
+    path
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn appends_only_missing_extension() {
+        assert_eq!(
+            ensure_extension("Tài liệu".into(), "docx"),
+            PathBuf::from("Tài liệu.docx")
+        );
+        assert_eq!(
+            ensure_extension("Bài.DOCX".into(), "docx"),
+            PathBuf::from("Bài.DOCX")
+        );
+        assert_eq!(
+            ensure_extension("Bài.pdf".into(), "docx"),
+            PathBuf::from("Bài.pdf")
+        );
     }
 }

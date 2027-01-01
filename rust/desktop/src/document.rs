@@ -123,6 +123,7 @@ pub enum Content {
         index: usize,
     },
     Word(Box<WordDoc>),
+    Composer(Box<crate::composer::Composer>),
     Grid(Box<Grid>),
     Pdf(Box<PdfView>),
 }
@@ -150,6 +151,7 @@ impl Document {
             return Err("Không thể tạo mới định dạng này".into());
         }
         let content = match ext {
+            "docx" => Content::Composer(Box::default()),
             "xlsx" | "csv" => Content::Grid(Box::new(Grid::open(None, ext == "csv")?)),
             _ => Content::Text {
                 pages: vec![String::new()],
@@ -233,6 +235,7 @@ impl Document {
         let bytes = match &mut self.content {
             Content::Text { pages, .. } => pdf_export::text_pdf(pages, self.ext == "pptx")?,
             Content::Word(word) => pdf_export::text_pdf(&[word.body_text()], false)?,
+            Content::Composer(doc) => pdf_export::text_pdf(&[doc.body_text()], false)?,
             Content::Grid(grid) => pdf_export::grid_pdf(grid)?,
             Content::Pdf(_) => return Err("Tài liệu PDF ở chế độ chỉ đọc".into()),
         };
@@ -273,6 +276,7 @@ impl Document {
         let file = tmp.as_file_mut();
         match &mut self.content {
             Content::Word(word) => word.save(file)?,
+            Content::Composer(doc) => doc.save(file)?,
             Content::Grid(g) => g.write(file, self.ext == "csv")?,
             Content::Pdf(_) => return Err("Tài liệu PDF ở chế độ chỉ đọc".into()),
             Content::Text { pages, source, .. } => {
@@ -321,6 +325,19 @@ mod tests {
             _ => panic!(),
         }
     }
+    fn new_text(doc: &mut Document) -> &mut String {
+        match &mut doc.content {
+            Content::Composer(c) => {
+                &mut c
+                    .state
+                    .para_mut(crate::composer::Target::Paragraph(0))
+                    .unwrap()
+                    .text
+            }
+            Content::Text { pages, .. } => &mut pages[0],
+            _ => panic!(),
+        }
+    }
     fn grid(doc: &mut Document) -> &mut Grid {
         match &mut doc.content {
             Content::Grid(g) => g,
@@ -333,7 +350,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join(format!("Tài liệu.{ext}"));
             let mut d = Document::new(1, ext).unwrap();
-            text(&mut d)[0] = "Đà Nẵng & Huế <2026>\n\nĐổi mới".into();
+            *new_text(&mut d) = "Đà Nẵng & Huế <2026>\n\nĐổi mới".into();
             if ext == "pptx" {
                 text(&mut d).push("Lịch trình\nThứ bảy".into());
             }
@@ -426,10 +443,10 @@ mod tests {
         let source = dir.path().join("original.docx");
         let output = dir.path().join("export.pdf");
         let mut doc = Document::new(1, "docx").unwrap();
-        text(&mut doc)[0] = "Vật lí lớp 12 – Nhiệt độ".into();
+        *new_text(&mut doc) = "Vật lí lớp 12 – Nhiệt độ".into();
         doc.save(&source).unwrap();
         let original = fs::read(&source).unwrap();
-        text(&mut doc)[0].push_str("\nÔn tập học kỳ");
+        new_text(&mut doc).push_str("\nÔn tập học kỳ");
         doc.dirty = true;
         doc.export_pdf(&output).unwrap();
         assert_eq!(doc.path.as_ref(), Some(&source));
@@ -460,7 +477,7 @@ mod tests {
                     .set_user_input(0, 2, 3, "=SUM(A2:B2)".into())
                     .unwrap();
             } else {
-                text(&mut doc)[0] = sentence.into();
+                *new_text(&mut doc) = sentence.into();
                 if ext == "pptx" {
                     text(&mut doc).push("Trang chiếu thứ hai".into());
                 }

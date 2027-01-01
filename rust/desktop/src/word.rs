@@ -512,12 +512,31 @@ impl Part {
     }
 }
 
+#[derive(Clone)]
+struct TextChange {
+    part: usize,
+    paragraph: usize,
+    run: usize,
+    before: String,
+    after: String,
+}
+impl TextChange {
+    fn size(&self) -> usize {
+        self.before.len() + self.after.len() + 48
+    }
+}
 pub struct WordDoc {
     bytes: Vec<u8>,
     pub parts: Vec<Part>,
     pub locked_reason: Option<String>,
     pub part_index: usize,
     pub page: usize,
+    pub query: String,
+    pub replacement: String,
+    pub search_hit: Option<(usize, usize)>,
+    pub tool_notice: String,
+    undo: Vec<Vec<TextChange>>,
+    redo: Vec<Vec<TextChange>>,
 }
 impl WordDoc {
     pub fn open(bytes: Vec<u8>) -> Result<Self> {
@@ -594,7 +613,186 @@ impl WordDoc {
             locked_reason,
             part_index: 0,
             page: 0,
+            query: String::new(),
+            replacement: String::new(),
+            search_hit: None,
+            tool_notice: String::new(),
+            undo: vec![],
+            redo: vec![],
         })
+    }
+    fn prepare_change(
+        &self,
+        part: usize,
+        paragraph: usize,
+        run: usize,
+        after: String,
+    ) -> Result<Option<TextChange>> {
+        if self.locked_reason.is_some() {
+            return Err("Tài liệu được bảo vệ".into());
+        }
+        let p = self
+            .parts
+            .get(part)
+            .and_then(|p| p.paragraphs.get(paragraph))
+            .ok_or("Không còn đoạn")?;
+        if !p.editable() {
+            return Err("Đoạn chỉ đọc".into());
+        }
+        let r = p.runs.get(run).ok_or("Không còn mảnh chữ")?;
+        if after == r.text {
+            return Ok(None);
+        }
+        if !after.chars().all(xml_char) || after.len() > LIMIT {
+            return Err("Ký tự hoặc kích thước văn bản không hợp lệ".into());
+        }
+        if r.space.as_deref() == Some("default") && (after.starts_with(' ') || after.ends_with(' '))
+        {
+            return Err("Không thể thêm khoảng trắng đầu/cuối vào mảnh chữ này".into());
+        }
+        Ok(Some(TextChange {
+            part,
+            paragraph,
+            run,
+            before: r.text.clone(),
+            after,
+        }))
+    }
+    fn apply_changes(&mut self, changes: &[TextChange], forward: bool) {
+        for c in changes {
+            self.parts[c.part].paragraphs[c.paragraph].runs[c.run].text = if forward {
+                c.after.clone()
+            } else {
+                c.before.clone()
+            };
+        }
+    }
+    fn push_history(stack: &mut Vec<Vec<TextChange>>, changes: Vec<TextChange>) {
+        stack.push(changes);
+        while stack.len() > 64
+            || stack.iter().flatten().map(TextChange::size).sum::<usize>() > 32 * 1024 * 1024
+        {
+            stack.remove(0);
+        }
+    }
+    pub fn edit_run(
+        &mut self,
+        part: usize,
+        paragraph: usize,
+        run: usize,
+        text: String,
+    ) -> Result<bool> {
+        let Some(change) = self.prepare_change(part, paragraph, run, text)? else {
+            return Ok(false);
+        };
+        self.apply_changes(std::slice::from_ref(&change), true);
+        Self::push_history(&mut self.undo, vec![change]);
+        self.redo.clear();
+        Ok(true)
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub fn undo(&mut self) -> bool {
+        let Some(edits) = self.undo.pop() else {
+            return false;
+        };
+        self.apply_changes(&edits, false);
+        Self::push_history(&mut self.redo, edits);
+        true
+    }
+    pub fn redo(&mut self) -> bool {
+        let Some(edits) = self.redo.pop() else {
+            return false;
+        };
+        self.apply_changes(&edits, true);
+        Self::push_history(&mut self.undo, edits);
+        true
+    }
+    pub fn find_next(&mut self) -> bool {
+        if self.query.is_empty() {
+            self.search_hit = None;
+            return false;
+        }
+        let found = self
+            .parts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.paragraphs
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(j, p)| Some((i, j, p)))
+            })
+            .filter(|(_, _, p)| p.plain().contains(&self.query))
+            .map(|(i, j, _)| (i, j))
+            .collect::<Vec<_>>();
+        let Some(hit) = found
+            .iter()
+            .copied()
+            .find(|h| self.search_hit.is_none_or(|last| *h > last))
+            .or_else(|| found.first().copied())
+        else {
+            self.search_hit = None;
+            return false;
+        };
+        self.search_hit = Some(hit);
+        self.part_index = hit.0;
+        self.page = hit.1 / 30;
+        true
+    }
+    // Literal replacement within each independent editable run only. Never
+    // crosses a formatting, cell, paragraph, or protected structure boundary.
+    pub fn replace_safe(&mut self) -> Result<usize> {
+        if self.query.is_empty() {
+            return Ok(0);
+        }
+        let mut changes = vec![];
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for (i, part) in self.parts.iter().enumerate() {
+            for (j, p) in part.paragraphs.iter().enumerate() {
+                if !p.editable() {
+                    continue;
+                }
+                for (k, r) in p.runs.iter().enumerate() {
+                    let n = r.text.matches(&self.query).count();
+                    if n == 0 {
+                        continue;
+                    }
+                    let predicted = r
+                        .text
+                        .len()
+                        .saturating_sub(n.saturating_mul(self.query.len()))
+                        .saturating_add(n.saturating_mul(self.replacement.len()));
+                    if predicted > LIMIT {
+                        return Err("Kết quả thay thế quá lớn".into());
+                    }
+                    if let Some(change) = self.prepare_change(
+                        i,
+                        j,
+                        k,
+                        r.text.replace(&self.query, &self.replacement),
+                    )? {
+                        bytes += change.size();
+                        if bytes > 16 * 1024 * 1024 {
+                            return Err("Quá nhiều thay đổi, hãy chia nhỏ thao tác".into());
+                        }
+                        changes.push(change);
+                        count += n;
+                    }
+                }
+            }
+        }
+        if !changes.is_empty() {
+            self.apply_changes(&changes, true);
+            Self::push_history(&mut self.undo, changes);
+            self.redo.clear();
+        }
+        Ok(count)
     }
     pub fn body_text(&self) -> String {
         self.parts[0]
@@ -973,6 +1171,44 @@ mod tests {
             assert!(!output.shapes.is_empty());
         }
         assert!(!doc.dirty);
+    }
+    #[test]
+    fn safe_editor_replace_and_undo_across_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.docx");
+        let copy = dir.path().join("copy.docx");
+        let bytes = fixture(DOC, None);
+        std::fs::write(&original, &bytes).unwrap();
+        let mut doc = crate::document::Document::open(1, &original).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        w.query = "Đầu trang".into();
+        assert!(w.find_next());
+        assert_eq!(w.part_index, 1);
+        w.replacement = "Đầu trang mới".into();
+        assert_eq!(w.replace_safe().unwrap(), 1);
+        assert!(w.can_undo());
+        assert_eq!(w.parts[1].paragraphs[0].plain(), "Đầu trang mới");
+        w.query = "Không sửa trường".into();
+        w.replacement = "Không được sửa".into();
+        assert_eq!(w.replace_safe().unwrap(), 0);
+        w.query = "Tiêu đề Việt Nam".into();
+        w.replacement = "Không được gộp run".into();
+        assert_eq!(w.replace_safe().unwrap(), 0);
+        doc.dirty = true;
+        doc.save(&copy).unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        assert_eq!(w.parts[1].paragraphs[0].plain(), "Đầu trang");
+        assert!(w.redo());
+        assert_eq!(w.parts[1].paragraphs[0].plain(), "Đầu trang mới");
+        assert!(w.edit_run(0, 0, 0, "Tiêu đề khác".into()).unwrap());
+        assert!(w.undo());
+        assert_eq!(w.parts[0].paragraphs[0].plain(), "Tiêu đề Việt Nam");
     }
     #[test]
     fn optional_independent_fixture() {

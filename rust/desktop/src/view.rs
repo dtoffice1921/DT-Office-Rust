@@ -201,6 +201,10 @@ pub fn document(ctx: &Context, d: &mut Document, zoom: f32, sidebar: bool) -> Re
         word_view(ctx, word, id, zoom, &mut d.dirty);
         return Ok(());
     }
+    if let Content::Composer(doc) = &mut d.content {
+        composer_view(ctx, doc, id, zoom, &mut d.dirty);
+        return Ok(());
+    }
     let Content::Text {
         pages,
         index,
@@ -391,56 +395,66 @@ pub fn document(ctx: &Context, d: &mut Document, zoom: f32, sidebar: bool) -> Re
 // This avoids moving content across cells, paragraphs or formatting runs.
 fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32, dirty: &mut bool) {
     const PER_PAGE: usize = 30;
-    CentralPanel::default().show(ctx, |ui| {
-        ui.heading("Docs · Chỉnh sửa bảo toàn tệp gốc");
-        ui.weak("Tách từng đoạn chữ theo định dạng gốc; giữ nguyên bảng, ảnh, công thức, ngắt phần và các thành phần chưa hỗ trợ. Đây chưa phải chế độ bố cục Word.");
-        if let Some(reason) = &word.locked_reason {
-            ui.colored_label(Color32::from_rgb(190, 110, 30), reason);
-        }
-        let mut selected=word.part_index;
-        ComboBox::from_id_salt(("word-part", id)).selected_text(&word.parts[selected].title).show_ui(ui, |ui| {
-            for (i, part) in word.parts.iter().enumerate() {
-                ui.selectable_value(&mut selected, i, &part.title);
+    TopBottomPanel::top("word_safe_tools").show(ctx,|ui|{
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(word.can_undo(),Button::new("↶ Hoàn tác")).clicked(){*dirty|=word.undo();}
+            if ui.add_enabled(word.can_redo(),Button::new("↷ Làm lại")).clicked(){*dirty|=word.redo();}
+            let redo=ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z));
+            if redo{*dirty|=word.redo();}else if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z)){*dirty|=word.undo();}
+            ui.separator();
+            if ui.add(TextEdit::singleline(&mut word.query).hint_text("Tìm trong tài liệu").desired_width(150.)).changed(){word.search_hit=None;}
+            if ui.button("Tìm tiếp").clicked(){word.tool_notice=if word.find_next(){"Đã tìm thấy".into()}else{"Không tìm thấy".into()};}
+            ui.add(TextEdit::singleline(&mut word.replacement).hint_text("Thay bằng").desired_width(130.));
+            if ui.add_enabled(word.locked_reason.is_none()&&!word.query.is_empty(),Button::new("Thay tất cả (an toàn)")).on_hover_text("Chỉ thay trong từng mảnh chữ có thể sửa, không qua cấu trúc/định dạng. Có thể hoàn tác.").clicked(){
+                match word.replace_safe(){Ok(n)=>{*dirty|=n>0;word.tool_notice=format!("Đã thay {n} vị trí trong các mảnh chữ chỉnh sửa được");},Err(e)=>word.tool_notice=e}
             }
         });
-        if selected != word.part_index {
-            word.part_index=selected;
-            word.page=0;
-        }
-        let part=&mut word.parts[word.part_index];
-        let count=part.paragraphs.len();
+        if !word.tool_notice.is_empty(){ui.weak(&word.tool_notice);}
+    });
+    CentralPanel::default().show(ctx, |ui| {
+        ui.heading("Docs · Chỉnh sửa bảo toàn tệp gốc");
+        ui.weak("Tách đoạn chữ theo định dạng gốc; giữ nguyên bảng, ảnh, công thức, ngắt phần. Chưa phải chế độ bố cục Word; tạo tài liệu mới để dùng thanh định dạng.");
+        if let Some(reason) = &word.locked_reason {ui.colored_label(Color32::from_rgb(190, 110, 30), reason);}
+        ui.horizontal_wrapped(|ui|{
+            for (i,part) in word.parts.iter().enumerate(){
+                if ui.selectable_label(word.part_index==i,&part.title).clicked(){word.part_index=i;word.page=0;}
+            }
+        });
+        let part_index=word.part_index;
+        let count=word.parts[part_index].paragraphs.len();
         let total=count.div_ceil(PER_PAGE).max(1);
         word.page=word.page.min(total-1);
-        ui.horizontal(|ui| {
+        ui.horizontal(|ui|{
             if ui.add_enabled(word.page>0,Button::new("‹ Trước")).clicked(){word.page-=1;}
             ui.label(format!("Nhóm {}/{} · {} đoạn",word.page+1,total,count));
             if ui.add_enabled(word.page+1<total,Button::new("Sau ›")).clicked(){word.page+=1;}
-            let locked=part.paragraphs.iter().filter(|p|!p.editable()).count();
+            let locked=word.parts[part_index].paragraphs.iter().filter(|p|!p.editable()).count();
             ui.weak(format!("{locked} đoạn giữ nguyên"));
         });
         ui.separator();
-        let start=word.page*PER_PAGE;
-        let end=(start+PER_PAGE).min(count);
+        let start=word.page*PER_PAGE;let end=(start+PER_PAGE).min(count);
         let locked=word.locked_reason.is_some();
-        ScrollArea::vertical().id_salt(("word-rows",id,word.part_index,word.page)).show(ui, |ui|{
+        ScrollArea::vertical().id_salt(("word-rows",id,part_index,word.page)).show(ui,|ui|{
             if count==0{ui.weak("Không có đoạn chỉnh sửa; phần gốc vẫn được giữ nguyên.");}
-            for (offset,p) in part.paragraphs[start..end].iter_mut().enumerate(){
-                let idx=start+offset;
-                ui.push_id((id,word.part_index,idx), |ui|{
+            for idx in start..end{
+                let p=&word.parts[part_index].paragraphs[idx];
+                let location=p.location.clone();let plain=p.plain();let editable=p.editable();let hits=word.search_hit==Some((part_index,idx));
+                let runs=p.runs.len();
+                ui.push_id((id,part_index,idx),|ui|{
                     ui.group(|ui|{
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui|{
-                            ui.weak(format!("Đoạn {}",idx+1));
-                            if !p.location.is_empty(){ui.label(&p.location);}
+                        ui.set_width(ui.available_width());ui.horizontal_wrapped(|ui|{
+                            if hits{ui.colored_label(BLUE,format!("Tìm thấy · Đoạn {}",idx+1));}else{ui.weak(format!("Đoạn {}",idx+1));}
+                            if !location.is_empty(){ui.label(&location);}
                         });
-                        if locked || !p.editable(){
-                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");
-                            let plain=p.plain();
-                            if !plain.is_empty(){ui.label(RichText::new(plain).size(15.0*zoom));}
+                        if locked||!editable{
+                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
                         }else{
-                            if p.runs.len()>1{ui.label(RichText::new(p.plain()).size(15.0*zoom));ui.weak("Các mảnh chữ/định dạng gốc:");}
-                            for (n,run) in p.runs.iter_mut().enumerate(){
-                                if ui.add(TextEdit::singleline(&mut run.text).id_salt(("word-run",n)).desired_width(f32::INFINITY).font(FontId::proportional(16.0*zoom))).changed(){*dirty=true;}
+                            if runs>1{ui.label(RichText::new(plain).size(15.*zoom));ui.weak("Các mảnh chữ/định dạng gốc:");}
+                            for n in 0..runs{
+                                let mut text=word.parts[part_index].paragraphs[idx].runs[n].text.clone();
+                                if ui.add(TextEdit::singleline(&mut text).id_salt(("word-run",n)).desired_width(f32::INFINITY).font(FontId::proportional(16.*zoom))).changed(){
+                                    match word.edit_run(part_index,idx,n,text){Ok(changed)=>*dirty|=changed,Err(e)=>word.tool_notice=e}
+                                }
                             }
                         }
                     });
@@ -448,4 +462,296 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             }
         });
     });
+}
+
+fn composer_view(
+    ctx: &Context,
+    doc: &mut crate::composer::Composer,
+    id: u64,
+    zoom: f32,
+    dirty: &mut bool,
+) {
+    use crate::composer::{Align as PAlign, Block, COLORS, FONTS, Paper, SIZES, Target};
+    // A functional ribbon, acting on the active paragraph, cell or header/footer.
+    TopBottomPanel::top("docs_ribbon").frame(Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(Margin::symmetric(12,6))).show(ctx,|ui|{
+        ui.horizontal_wrapped(|ui|{
+            for (i,label) in ["Trang đầu","Chèn","Bố trí"].into_iter().enumerate(){
+                ui.selectable_value(&mut doc.ribbon,i,label);
+            }
+            ui.separator();
+            if ui.add_enabled(doc.can_undo(),Button::new("↶ Hoàn tác")).clicked(){*dirty|=doc.undo();}
+            if ui.add_enabled(doc.can_redo(),Button::new("↷ Làm lại")).clicked(){*dirty|=doc.redo();}
+            // Preserve the model-level undo history even across successful saves.
+            let redo=ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z));
+            if redo{*dirty|=doc.redo();}else if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z)){*dirty|=doc.undo();}
+            ui.separator();
+            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang".into()};
+            ui.weak(format!("Đang định dạng: {active}"));
+        });
+        ui.separator();
+        match doc.ribbon {
+            0 => {
+                let mut f=doc.format();
+                ui.horizontal_wrapped(|ui|{
+                    ComboBox::from_id_salt(("font",id)).selected_text(FONTS[f.font]).width(140.).show_ui(ui,|ui|{for (i,name) in FONTS.iter().enumerate(){ui.selectable_value(&mut f.font,i,*name);}});
+                    ComboBox::from_id_salt(("size",id)).selected_text(format!("{}",f.size)).width(48.).show_ui(ui,|ui|{for size in SIZES{ui.selectable_value(&mut f.size,size,size.to_string());}});
+                    if ui.add(Button::new(RichText::new("B").strong()).selected(f.bold)).clicked(){f.bold=!f.bold;}
+                    if ui.add(Button::new(RichText::new("I").italics()).selected(f.italic)).clicked(){f.italic=!f.italic;}
+                    if ui.add(Button::new(RichText::new("U").underline()).selected(f.underline)).clicked(){f.underline=!f.underline;}
+                    if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::B)){f.bold=!f.bold;}
+                    if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::I)){f.italic=!f.italic;}
+                    if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::U)){f.underline=!f.underline;}
+                    ui.separator();
+                    for (a,label) in [(PAlign::Left,"Trái"),(PAlign::Center,"Giữa"),(PAlign::Right,"Phải"),(PAlign::Justify,"Đều")]{
+                        ui.selectable_value(&mut f.align,a,label);
+                    }
+                    ComboBox::from_id_salt(("spacing",id)).selected_text(format!("Dòng {}",f.spacing as f32/240.)).show_ui(ui,|ui|{for (n,l) in [(240,"1"),(276,"1,15"),(360,"1,5"),(480,"2")]{ui.selectable_value(&mut f.spacing,n,l);}});
+                    ComboBox::from_id_salt(("color",id)).selected_text(COLORS[f.color].0).show_ui(ui,|ui|{for (i,(n,_)) in COLORS.iter().enumerate(){ui.selectable_value(&mut f.color,i,*n);}});
+                    if ui.button("Xóa định dạng").clicked(){f=crate::composer::Format::default();}
+                });
+                if f!=doc.format(){*dirty|=doc.apply_format(f);}
+                ui.weak("Định dạng áp dụng cho cả đoạn/ô đang chọn; phông chữ và căn đều chính xác được ghi vào DOCX.");
+            }
+            1 => {
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("+ Đoạn").clicked(){*dirty|=doc.insert_para();}
+                    ui.separator();ui.label("Bảng:");
+                    ui.add(DragValue::new(&mut doc.rows).range(1..=20).suffix(" hàng"));
+                    ui.add(DragValue::new(&mut doc.cols).range(1..=12).suffix(" cột"));
+                    if ui.button("Chèn bảng").clicked(){*dirty|=doc.insert_table(doc.rows,doc.cols);}
+                    ui.separator();
+                    if ui.button("Đầu trang").clicked(){*dirty|=doc.select_header();}
+                    if ui.button("Chân trang").clicked(){*dirty|=doc.select_footer();}
+                    if ui.add(Button::new("Số trang").selected(doc.state.page_number)).clicked(){*dirty|=doc.toggle_page_number();}
+                    ui.separator();
+                    if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn hoặc bảng đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
+                });
+                ui.weak("Chèn thật vào DOCX: bảng có ô riêng, đầu/chân trang và trường PAGE.");
+            }
+            _ => {
+                let mut paper=doc.state.paper;let mut landscape=doc.state.landscape;let mut margin=doc.state.margin;
+                ui.horizontal_wrapped(|ui|{
+                    ComboBox::from_id_salt(("paper",id)).selected_text(match paper{Paper::A4=>"A4",Paper::A5=>"A5",Paper::Letter=>"Letter"}).show_ui(ui,|ui|{for (v,n) in [(Paper::A4,"A4"),(Paper::A5,"A5"),(Paper::Letter,"Letter")]{ui.selectable_value(&mut paper,v,n);}});
+                    ui.selectable_value(&mut landscape,false,"Dọc");ui.selectable_value(&mut landscape,true,"Ngang");
+                    ComboBox::from_id_salt(("margin",id)).selected_text(match margin{720=>"Lề hẹp",2160=>"Lề rộng",_=>"Lề thường"}).show_ui(ui,|ui|{for (m,n) in [(720,"Hẹp 1,27 cm"),(1440,"Thường 2,54 cm"),(2160,"Rộng 3,81 cm")]{ui.selectable_value(&mut margin,m,n);}});
+                });
+                if (paper,landscape,margin)!=(doc.state.paper,doc.state.landscape,doc.state.margin){*dirty|=doc.change(|s|{s.paper=paper;s.landscape=landscape;s.margin=margin;});}
+                ui.weak("Khổ giấy, hướng giấy và lề được ghi vào phần section; bản xem trên màn hình chỉ là mô phỏng.");
+            }
+        }
+    });
+    let bg = if ctx.style().visuals.dark_mode {
+        Color32::from_rgb(15, 22, 34)
+    } else {
+        Color32::from_rgb(229, 236, 247)
+    };
+    CentralPanel::default()
+        .frame(Frame::new().fill(bg).inner_margin(10))
+        .show(ctx, |ui| {
+            let max_w = if doc.state.landscape { 1000. } else { 790. };
+            let width = (ui.available_width() - 20.).min(max_w * zoom).max(320.);
+            ScrollArea::both().id_salt(("composer", id)).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.);
+                    Frame::new()
+                        .fill(Color32::WHITE)
+                        .inner_margin(14)
+                        .show(ui, |ui| {
+                            ui.set_width(width - 28.);
+                            ui.visuals_mut().override_text_color =
+                                Some(Color32::from_rgb(32, 43, 54));
+                            ui.vertical(|ui| {
+                                if doc.state.header.is_some() {
+                                    ui.label(
+                                        RichText::new("ĐẦU TRANG")
+                                            .small()
+                                            .color(Color32::DARK_GRAY),
+                                    );
+                                    edit_composer_para(
+                                        ui,
+                                        doc,
+                                        Target::Header,
+                                        id,
+                                        zoom,
+                                        ui.available_width(),
+                                        dirty,
+                                    );
+                                    ui.separator();
+                                }
+                                let blocks = doc.state.blocks.len();
+                                for i in 0..blocks {
+                                    let table = match &doc.state.blocks[i] {
+                                        Block::Paragraph(_) => None,
+                                        Block::Table(t) => Some((t.rows, t.cols)),
+                                    };
+                                    if let Some((rows, cols)) = table {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Bảng {} · {} × {}",
+                                                i + 1,
+                                                rows,
+                                                cols
+                                            ))
+                                            .small()
+                                            .color(Color32::DARK_GRAY),
+                                        );
+                                        let cell_width =
+                                            (ui.available_width() / cols as f32 - 12.).max(65.);
+                                        egui::Grid::new(("table", id, i))
+                                            .spacing(vec2(1., 1.))
+                                            .show(ui, |ui| {
+                                                for r in 0..rows {
+                                                    for c in 0..cols {
+                                                        Frame::new()
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                Color32::GRAY,
+                                                            ))
+                                                            .inner_margin(3)
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(cell_width);
+                                                                edit_composer_para(
+                                                                    ui,
+                                                                    doc,
+                                                                    Target::Cell(i, r * cols + c),
+                                                                    id,
+                                                                    zoom,
+                                                                    cell_width,
+                                                                    dirty,
+                                                                );
+                                                            });
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                        ui.add_space(6.);
+                                    } else {
+                                        edit_composer_para(
+                                            ui,
+                                            doc,
+                                            Target::Paragraph(i),
+                                            id,
+                                            zoom,
+                                            ui.available_width(),
+                                            dirty,
+                                        );
+                                    }
+                                }
+                                if ui.small_button("+ Đoạn mới").clicked() {
+                                    *dirty |= doc.insert_para();
+                                }
+                                ui.add_space(12.);
+                                if doc.state.footer.is_some() {
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("CHÂN TRANG")
+                                            .small()
+                                            .color(Color32::DARK_GRAY),
+                                    );
+                                    edit_composer_para(
+                                        ui,
+                                        doc,
+                                        Target::Footer,
+                                        id,
+                                        zoom,
+                                        ui.available_width(),
+                                        dirty,
+                                    );
+                                }
+                                if doc.state.page_number {
+                                    ui.vertical_centered(|ui| {
+                                        ui.label("Số trang tự động (PAGE)");
+                                    });
+                                }
+                                ui.add_space(120.);
+                            });
+                        });
+                });
+            });
+        });
+}
+fn edit_composer_para(
+    ui: &mut Ui,
+    doc: &mut crate::composer::Composer,
+    target: crate::composer::Target,
+    id: u64,
+    zoom: f32,
+    width: f32,
+    dirty: &mut bool,
+) {
+    use crate::composer::{Align as PAlign, COLORS};
+    let Some(p) = doc.state.para(target) else {
+        return;
+    };
+    let f = p.format;
+    let mut text = p.text.clone();
+    let code = u32::from_str_radix(COLORS[f.color].1, 16).unwrap_or(0);
+    let color = Color32::from_rgb((code >> 16) as u8, (code >> 8) as u8, code as u8);
+    let font_id = if f.bold {
+        font(f.size as f32 * 1.35 * zoom)
+    } else {
+        FontId::proportional(f.size as f32 * 1.35 * zoom)
+    };
+    let align = match f.align {
+        PAlign::Center => Align::Center,
+        PAlign::Right => Align::Max,
+        _ => Align::Min,
+    };
+    let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        job.append(
+            text,
+            0.,
+            TextFormat {
+                font_id: font_id.clone(),
+                color,
+                italics: f.italic,
+                underline: if f.underline {
+                    Stroke::new(1.0_f32, color)
+                } else {
+                    Stroke::NONE
+                },
+                line_height: Some(f.size as f32 * 1.35 * zoom * f.spacing as f32 / 240.),
+                ..Default::default()
+            },
+        );
+        ui.fonts(|fonts| fonts.layout_job(job))
+    };
+    let editing = doc.active == target;
+    let response = Frame::new()
+        .fill(if editing {
+            Color32::from_rgb(245, 249, 255)
+        } else {
+            Color32::WHITE
+        })
+        .stroke(Stroke::new(if editing { 1.0_f32 } else { 0.0_f32 }, BLUE))
+        .inner_margin(3)
+        .show(ui, |ui| {
+            ui.set_width(width.max(42.) - 6.);
+            ui.add(
+                TextEdit::multiline(&mut text)
+                    .id(Id::new(("compose_text", id, target)))
+                    .layouter(&mut layouter)
+                    .font(font_id.clone())
+                    .text_color(color)
+                    .frame(false)
+                    .desired_width(width.max(42.) - 6.)
+                    .desired_rows(1)
+                    .horizontal_align(align)
+                    .hint_text("Nhập nội dung…"),
+            )
+        })
+        .inner;
+    if response.clicked() || response.has_focus() {
+        doc.active = target;
+    }
+    if response.changed() {
+        doc.active = target;
+        if doc.edit_text(target, text) {
+            *dirty = true;
+        } else {
+            ui.colored_label(Color32::DARK_RED, "Giới hạn nội dung đã đạt.");
+        }
+    }
 }

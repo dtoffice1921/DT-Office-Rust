@@ -16,6 +16,18 @@ cargo run --locked --manifest-path rust/Cargo.toml -p dt-sheets -- rust/dt-sheet
 
 Tệp ví dụ có ba trang tính, trong đó “Ghi chú” được ẩn. Trong giao diện, mở “Ngân sách”, chọn ô B2 và đổi 2 thành 3. Ô tổng D6 phải chuyển từ 53000000 sang 61000000. Kiểm tra Hoàn tác, Làm lại rồi lưu một bản sao và mở lại để đối chiếu.
 
+### Kiểm tra Docs mới và hộp thoại hệ thống
+
+Trên Mac/Windows, nút Mở, Lưu thành và Xuất PDF gọi hộp thoại hệ thống qua RFD, còn kiểm tra đường dẫn, định dạng và chống ghi đè do mô hình Document xử lý. Linux vẫn dùng picker tích hợp. Các đối số `--open-dialog`, `--save-dialog`, `--new-docx` hỗ trợ mở trực tiếp để kiểm thử.
+
+Docs mới dùng mô hình `composer.rs`; thanh Trang đầu, Chèn và Bố trí thao tác lên đoạn/ô đang chọn. Định dạng áp dụng cả đoạn/ô và được ghi thành OOXML, bao gồm bảng, đầu/chân trang và trường PAGE. Mở lại tệp đã lưu dùng chế độ bảo toàn để tránh làm mất thành phần Word chưa hỗ trợ. Kiểm tra độc lập:
+
+```sh
+DT_COMPOSER_SMOKE_OUTPUT=/tmp/dt-created.docx \
+  cargo test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::new_doc_entry_point_saves_and_keeps_undo_after_save -- --nocapture
+python3 packaging/created-docx-check.py /tmp/dt-created.docx
+```
+
 ### Kiểm tra DOCX
 
 Bản DOCX nhập mở bằng trình sửa bảo toàn cấu trúc: mỗi trường nhập sửa đúng một thẻ chữ `w:t`. Chọn nội dung, đầu hoặc chân trang trong danh sách; bảng được nhận diện theo hàng/ô, chưa dựng lưới Word. Đoạn phức tạp chỉ đọc. Lưu bản sao mới, sau đó mở trong Word để đối chiếu bố cục.

@@ -94,11 +94,17 @@ run_case() {
     echo "SMOKE: $name process snapshot (RSS KiB, CPU percent)"
     ps -p "$pid" -o rss= -o %cpu=
   done
-  if ! "$work/window" "$pid" >/dev/null; then
+  if ! window="$("$work/window" "$pid")"; then
     echo "SMOKE: $name lost its visible window" >&2
     return 1
   fi
-  screencapture -x -l "$window" "$report/$name.png" || echo "Screenshot unavailable"
+  if [[ "$name" == native_* ]]; then
+    # The macOS open/save service can own a separate system window. A full
+    # screenshot of this ephemeral CI desktop includes the native panel.
+    screencapture -x "$report/$name.png" || echo "Screenshot unavailable"
+  else
+    screencapture -x -l "$window" "$report/$name.png" || echo "Screenshot unavailable"
+  fi
   if grep -E 'panicked at|fatal runtime error' "$log"; then return 1; fi
   cat "$log"
   echo "SMOKE: $name PASS (visible window persisted 30 seconds)"
@@ -120,3 +126,12 @@ DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edite
 python3 packaging/docx-smoke.py verify "$work/sample.docx" "$work/sample-edited.docx"
 run_case docs "$work/sample.docx"
 run_case docs_saved "$work/sample-edited.docx"
+
+# Open the actual native dialogs and capture their frontmost windows. No file is
+# chosen in these smoke cases; path and no-clobber behavior is tested separately.
+run_case new_docs --new-docx
+run_case native_open --open-dialog
+run_case native_save --save-dialog
+DT_COMPOSER_SMOKE_OUTPUT="$work/created.docx" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::new_doc_entry_point_saves_and_keeps_undo_after_save -- --nocapture
+python3 packaging/created-docx-check.py "$work/created.docx"
+run_case created_docx "$work/created.docx"
