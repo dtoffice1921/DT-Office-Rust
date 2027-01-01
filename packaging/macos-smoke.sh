@@ -136,3 +136,7 @@ run_case native_save --save-dialog
 DT_COMPOSER_SMOKE_OUTPUT="$work/created.docx" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::new_doc_entry_point_saves_and_keeps_undo_after_save -- --nocapture
 python3 packaging/created-docx-check.py "$work/created.docx"
 run_case created_docx "$work/created.docx"
+DT_RICH_SMOKE_OUTPUT="$work/rich.docx" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::rich_selection_keyboard_save_and_roundtrip -- --nocapture
+python3 packaging/rich-docx-check.py "$work/rich.docx"
+run_case rich_docx_saved "$work/rich.docx"
+run_case rich_composer --rich-docx-preview

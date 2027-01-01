@@ -590,45 +590,52 @@ fn word_table_view(
                             let width = cell_width(col, cell.span);
                             ui.push_id(c, |ui| {
                                 Frame::group(ui.style()).show(ui, |ui| {
-                                    ui.set_min_width(width);
-                                    ui.set_max_width(width);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.weak(format!(
-                                            "Ô {}{}",
-                                            col + 1,
-                                            if cell.span > 1 {
-                                                format!("–{}", col + cell.span)
-                                            } else {
-                                                String::new()
+                                    ui.vertical(|ui| {
+                                        ui.set_min_width(width);
+                                        ui.set_max_width(width);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.weak(format!(
+                                                "Ô {}{}",
+                                                col + 1,
+                                                if cell.span > 1 {
+                                                    format!("–{}", col + cell.span)
+                                                } else {
+                                                    String::new()
+                                                }
+                                            ));
+                                            if let Some(v) = &cell.vertical {
+                                                ui.weak(if v == "restart" {
+                                                    "Gộp dọc: đầu"
+                                                } else if v == "continue" {
+                                                    "Gộp dọc: tiếp"
+                                                } else {
+                                                    "Gộp dọc"
+                                                });
                                             }
-                                        ));
-                                        if let Some(v) = &cell.vertical {
-                                            ui.weak(if v == "restart" {
-                                                "Gộp dọc: đầu"
-                                            } else if v == "continue" {
-                                                "Gộp dọc: tiếp"
-                                            } else {
-                                                "Gộp dọc"
-                                            });
+                                        });
+                                        if cell.paragraphs.is_empty() {
+                                            ui.label(" ");
+                                        }
+                                        for &idx in cell.paragraphs.iter().take(24) {
+                                            word_cell_paragraph(
+                                                ui, word, id, part, idx, zoom, dirty,
+                                            );
+                                        }
+                                        if cell.paragraphs.len() > 24 {
+                                            ui.weak("Các đoạn còn lại xem ở chế độ Đoạn văn.");
+                                        }
+                                        for &n in
+                                            nested_map.get(&(r, c)).into_iter().flatten().take(20)
+                                        {
+                                            if ui
+                                                .button(format!("Mở bảng lồng {}", n + 1))
+                                                .clicked()
+                                            {
+                                                word.table_view = Some(n);
+                                                word.table_page = 0;
+                                            }
                                         }
                                     });
-                                    if cell.paragraphs.is_empty() {
-                                        ui.label(" ");
-                                    }
-                                    for &idx in cell.paragraphs.iter().take(24) {
-                                        word_cell_paragraph(ui, word, id, part, idx, zoom, dirty);
-                                    }
-                                    if cell.paragraphs.len() > 24 {
-                                        ui.weak("Các đoạn còn lại xem ở chế độ Đoạn văn.");
-                                    }
-                                    for &n in nested_map.get(&(r, c)).into_iter().flatten().take(20)
-                                    {
-                                        if ui.button(format!("Mở bảng lồng {}", n + 1)).clicked()
-                                        {
-                                            word.table_view = Some(n);
-                                            word.table_page = 0;
-                                        }
-                                    }
                                 });
                             });
                             col = col.saturating_add(cell.span);
@@ -709,7 +716,7 @@ fn composer_view(
         ui.separator();
         match doc.ribbon {
             0 => {
-                let mut f=doc.format();
+                let before=doc.format();let mut f=before;let mut clear=false;
                 ui.horizontal_wrapped(|ui|{
                     ComboBox::from_id_salt(("font",id)).selected_text(FONTS[f.font]).width(140.).show_ui(ui,|ui|{for (i,name) in FONTS.iter().enumerate(){ui.selectable_value(&mut f.font,i,*name);}});
                     ComboBox::from_id_salt(("size",id)).selected_text(format!("{}",f.size)).width(48.).show_ui(ui,|ui|{for size in SIZES{ui.selectable_value(&mut f.size,size,size.to_string());}});
@@ -725,10 +732,11 @@ fn composer_view(
                     }
                     ComboBox::from_id_salt(("spacing",id)).selected_text(format!("Dòng {}",f.spacing as f32/240.)).show_ui(ui,|ui|{for (n,l) in [(240,"1"),(276,"1,15"),(360,"1,5"),(480,"2")]{ui.selectable_value(&mut f.spacing,n,l);}});
                     ComboBox::from_id_salt(("color",id)).selected_text(COLORS[f.color].0).show_ui(ui,|ui|{for (i,(n,_)) in COLORS.iter().enumerate(){ui.selectable_value(&mut f.color,i,*n);}});
-                    if ui.button("Xóa định dạng").clicked(){f=crate::composer::Format::default();}
+                    if ui.button("Xóa định dạng").clicked(){f=crate::composer::Format::default();clear=true;}
                 });
-                if f!=doc.format(){*dirty|=doc.apply_format(f);}
-                ui.weak("Định dạng áp dụng cho cả đoạn/ô đang chọn; phông chữ và căn đều chính xác được ghi vào DOCX.");
+                if f!=before||clear{*dirty|=doc.apply_ribbon(before,f,clear);}
+                let selected=doc.selection.as_ref().map_or(0,|r|r.end.saturating_sub(r.start));
+                ui.weak(if selected>0 {format!("Đang chọn {selected} ký tự · định dạng chữ theo vùng chọn; căn đoạn/giãn dòng áp dụng cả đoạn.")}else{"Chọn chữ để định dạng từng vùng; không chọn thì áp dụng cả đoạn/ô. Phông xem trước dùng phông cài sẵn.".into()});
             }
             1 => {
                 ui.horizontal_wrapped(|ui|{
@@ -898,11 +906,16 @@ fn edit_composer_para(
     dirty: &mut bool,
 ) {
     use crate::composer::{Align as PAlign, COLORS};
-    let Some(p) = doc.state.para(target) else {
+    let Some(p) = doc.state.para(target).cloned() else {
         return;
     };
     let f = p.format;
     let mut text = p.text.clone();
+    let selection = if doc.active == target {
+        doc.selection.clone()
+    } else {
+        None
+    };
     let code = u32::from_str_radix(COLORS[f.color].1, 16).unwrap_or(0);
     let color = Color32::from_rgb((code >> 16) as u8, (code >> 8) as u8, code as u8);
     let font_id = if f.bold {
@@ -918,22 +931,38 @@ fn edit_composer_para(
     let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = wrap_width;
-        job.append(
-            text,
-            0.,
-            TextFormat {
-                font_id: font_id.clone(),
-                color,
-                italics: f.italic,
-                underline: if f.underline {
-                    Stroke::new(1.0_f32, color)
-                } else {
-                    Stroke::NONE
+        let preview;
+        let para = if text == p.text {
+            &p
+        } else {
+            preview = p.preview(text, selection.clone());
+            &preview
+        };
+        for (segment, style) in para.styled_text() {
+            let code = u32::from_str_radix(COLORS[style.color].1, 16).unwrap_or(0);
+            let color = Color32::from_rgb((code >> 16) as u8, (code >> 8) as u8, code as u8);
+            let size = style.size as f32 * 1.35 * zoom;
+            job.append(
+                segment,
+                0.,
+                TextFormat {
+                    font_id: if style.bold {
+                        font(size)
+                    } else {
+                        FontId::proportional(size)
+                    },
+                    color,
+                    italics: style.italic,
+                    underline: if style.underline {
+                        Stroke::new(1.0_f32, color)
+                    } else {
+                        Stroke::NONE
+                    },
+                    line_height: Some(size * f.spacing as f32 / 240.),
+                    ..Default::default()
                 },
-                line_height: Some(f.size as f32 * 1.35 * zoom * f.spacing as f32 / 240.),
-                ..Default::default()
-            },
-        );
+            );
+        }
         ui.fonts(|fonts| fonts.layout_job(job))
     };
     let editing = doc.active == target;
@@ -947,29 +976,45 @@ fn edit_composer_para(
         .inner_margin(3)
         .show(ui, |ui| {
             ui.set_width(width.max(42.) - 6.);
-            ui.add(
-                TextEdit::multiline(&mut text)
-                    .id(Id::new(("compose_text", id, target)))
-                    .layouter(&mut layouter)
-                    .font(font_id.clone())
-                    .text_color(color)
-                    .frame(false)
-                    .desired_width(width.max(42.) - 6.)
-                    .desired_rows(1)
-                    .horizontal_align(align)
-                    .hint_text("Nhập nội dung…"),
-            )
+            TextEdit::multiline(&mut text)
+                .id(Id::new(("compose_text", id, target)))
+                .layouter(&mut layouter)
+                .font(font_id.clone())
+                .text_color(color)
+                .frame(false)
+                .desired_width(width.max(42.) - 6.)
+                .desired_rows(1)
+                .horizontal_align(align)
+                .hint_text("Nhập nội dung…")
+                .show(ui)
         })
         .inner;
-    if response.clicked() || response.has_focus() {
+    let focused = response.response.clicked() || response.response.has_focus();
+    if focused && doc.active != target {
         doc.active = target;
+        doc.selection = None;
     }
-    if response.changed() {
-        doc.active = target;
-        if doc.edit_text(target, text) {
+    if response.response.changed() {
+        if doc.active != target {
+            doc.active = target;
+            doc.selection = None;
+        }
+        if doc.edit_text_at(
+            target,
+            text,
+            response.cursor_range.map(|r| r.primary.ccursor.index),
+        ) {
             *dirty = true;
         } else {
             ui.colored_label(Color32::DARK_RED, "Giới hạn nội dung đã đạt.");
         }
+    }
+    if focused || response.response.changed() {
+        let len = doc.state.para(target).map_or(0, |p| p.text.chars().count());
+        doc.selection = response.cursor_range.map(|r| {
+            let a = r.primary.ccursor.index.min(len);
+            let b = r.secondary.ccursor.index.min(len);
+            a.min(b)..a.max(b)
+        });
     }
 }

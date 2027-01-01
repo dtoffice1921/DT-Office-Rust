@@ -2,7 +2,7 @@
 //! conservative WordDoc editor; they never pass through this serializer.
 use crate::ooxml;
 use quick_xml::escape::escape;
-use std::{collections::HashMap, fs::File, io::Cursor};
+use std::{collections::HashMap, fs::File, io::Cursor, ops::Range};
 use zip::ZipArchive;
 
 type Result<T> = std::result::Result<T, String>;
@@ -60,10 +60,250 @@ impl Default for Format {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CharStyle {
+    pub font: usize,
+    pub size: u16,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub color: usize,
+}
+impl From<Format> for CharStyle {
+    fn from(f: Format) -> Self {
+        Self {
+            font: f.font,
+            size: f.size,
+            bold: f.bold,
+            italic: f.italic,
+            underline: f.underline,
+            color: f.color,
+        }
+    }
+}
+impl CharStyle {
+    fn put(self, f: &mut Format) {
+        f.font = self.font;
+        f.size = self.size;
+        f.bold = self.bold;
+        f.italic = self.italic;
+        f.underline = self.underline;
+        f.color = self.color;
+    }
+    fn changed(self, before: Self, after: Self, clear: bool) -> Self {
+        if clear {
+            return after;
+        }
+        Self {
+            font: if before.font != after.font {
+                after.font
+            } else {
+                self.font
+            },
+            size: if before.size != after.size {
+                after.size
+            } else {
+                self.size
+            },
+            bold: if before.bold != after.bold {
+                after.bold
+            } else {
+                self.bold
+            },
+            italic: if before.italic != after.italic {
+                after.italic
+            } else {
+                self.italic
+            },
+            underline: if before.underline != after.underline {
+                after.underline
+            } else {
+                self.underline
+            },
+            color: if before.color != after.color {
+                after.color
+            } else {
+                self.color
+            },
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Span {
+    len: usize,
+    style: CharStyle,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Para {
     pub text: String,
     pub format: Format,
+    // Contiguous character-count runs covering the whole text. Empty means
+    // uniform formatting from format. Positions match egui's character indices.
+    spans: Vec<Span>,
+}
+fn push_span(out: &mut Vec<Span>, len: usize, style: CharStyle) {
+    if len == 0 {
+        return;
+    }
+    if let Some(last) = out.last_mut().filter(|r| r.style == style) {
+        last.len += len;
+    } else {
+        out.push(Span { len, style });
+    }
+}
+impl Para {
+    fn runs(&self) -> Vec<Span> {
+        if self.spans.is_empty() {
+            let mut out = vec![];
+            push_span(&mut out, self.text.chars().count(), self.format.into());
+            out
+        } else {
+            self.spans.clone()
+        }
+    }
+    fn set_runs(&mut self, runs: Vec<Span>) {
+        if runs.len() == 1 {
+            runs[0].style.put(&mut self.format);
+            self.spans.clear();
+        } else {
+            self.spans = runs;
+        }
+    }
+    fn style_at(&self, i: usize) -> CharStyle {
+        let mut offset = 0;
+        for r in &self.spans {
+            offset += r.len;
+            if i < offset {
+                return r.style;
+            }
+        }
+        self.spans
+            .last()
+            .map(|r| r.style)
+            .unwrap_or(self.format.into())
+    }
+    fn subset(&self, range: Range<usize>, out: &mut Vec<Span>) {
+        let mut offset = 0;
+        for r in self.runs() {
+            let end = offset + r.len;
+            let len = end.min(range.end).saturating_sub(offset.max(range.start));
+            push_span(out, len, r.style);
+            offset = end;
+            if offset >= range.end {
+                break;
+            }
+        }
+    }
+    fn apply_partial(&mut self, range: Range<usize>, before: Format, after: Format, clear: bool) {
+        let len = self.text.chars().count();
+        let range = range.start.min(len)..range.end.min(len);
+        if range.is_empty() {
+            return;
+        }
+        let mut out = vec![];
+        self.subset(0..range.start, &mut out);
+        let mut selected = vec![];
+        self.subset(range.clone(), &mut selected);
+        for r in selected {
+            push_span(
+                &mut out,
+                r.len,
+                r.style.changed(before.into(), after.into(), clear),
+            );
+        }
+        self.subset(range.end..len, &mut out);
+        self.set_runs(out);
+    }
+    fn replace_text(
+        &mut self,
+        text: String,
+        selection: Option<Range<usize>>,
+        new_caret: Option<usize>,
+    ) {
+        if self.text == text {
+            return;
+        }
+        if self.spans.is_empty() {
+            self.text = text;
+            return;
+        }
+        // Prefer the actual pre-edit selection when the unchanged prefix and
+        // suffix match. Otherwise compute a contiguous edit from common edges.
+        let old: Vec<char> = self.text.chars().collect();
+        let new: Vec<char> = text.chars().collect();
+        let selection = selection.map(|r| {
+            if r.is_empty() && new.len() < old.len() {
+                let removed = old.len() - new.len();
+                if new_caret.is_some() && new_caret == r.start.checked_sub(removed) {
+                    return r.start.saturating_sub(removed)..r.start;
+                }
+                if new_caret == Some(r.start) {
+                    return r.start..r.start.saturating_add(removed);
+                }
+            }
+            r
+        });
+        let exact = selection.filter(|r| {
+            r.start <= r.end
+                && r.end <= old.len()
+                && new.len() >= r.start + old.len() - r.end
+                && old[..r.start] == new[..r.start]
+                && old[r.end..] == new[new.len() - (old.len() - r.end)..]
+        });
+        let (prefix, suffix) = if let Some(r) = exact {
+            (r.start, old.len() - r.end)
+        } else {
+            let p = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+            let s = old[p..]
+                .iter()
+                .rev()
+                .zip(new[p..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            (p, s)
+        };
+        let mut out = vec![];
+        self.subset(0..prefix, &mut out);
+        let insertion_style = if prefix < old.len() - suffix {
+            self.style_at(prefix)
+        } else {
+            self.style_at(prefix.saturating_sub(1))
+        };
+        push_span(&mut out, new.len() - prefix - suffix, insertion_style);
+        self.subset(old.len() - suffix..old.len(), &mut out);
+        self.text = text;
+        if out.is_empty() {
+            insertion_style.put(&mut self.format);
+        }
+        self.set_runs(out);
+    }
+    pub fn styled_text(&self) -> Vec<(&str, CharStyle)> {
+        if self.spans.is_empty() {
+            return vec![(&self.text, self.format.into())];
+        }
+        let mut iter = self.text.char_indices();
+        let mut start = 0;
+        let mut end = 0;
+        let mut out = vec![];
+        for r in &self.spans {
+            for _ in 0..r.len {
+                if let Some((i, c)) = iter.next() {
+                    end = i + c.len_utf8();
+                }
+            }
+            out.push((&self.text[start..end], r.style));
+            start = end;
+        }
+        if end < self.text.len() {
+            out.push((&self.text[end..], self.format.into()));
+        }
+        out
+    }
+    pub fn preview(&self, text: &str, selection: Option<Range<usize>>) -> Self {
+        let mut p = self.clone();
+        p.replace_text(text.to_owned(), selection, None);
+        p
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Table {
@@ -172,7 +412,7 @@ impl State {
                 .targets()
                 .into_iter()
                 .filter_map(|t| self.para(t))
-                .map(|p| p.text.len() + 96)
+                .map(|p| p.text.len() + 96 + p.spans.len() * std::mem::size_of::<Span>())
                 .sum::<usize>()
     }
     fn width_height(&self) -> (u32, u32) {
@@ -183,6 +423,7 @@ impl State {
 pub struct Composer {
     pub state: State,
     pub active: Target,
+    pub selection: Option<Range<usize>>,
     pub ribbon: usize,
     pub rows: usize,
     pub cols: usize,
@@ -194,6 +435,7 @@ impl Default for Composer {
         Self {
             state: State::default(),
             active: Target::Paragraph(0),
+            selection: None,
             ribbon: 0,
             rows: 2,
             cols: 2,
@@ -222,6 +464,10 @@ impl Composer {
     pub fn change(&mut self, action: impl FnOnce(&mut State)) -> bool {
         let old = self.state.clone();
         action(&mut self.state);
+        if self.state.mem() > MAX_BYTES {
+            self.state = old;
+            return false;
+        }
         if self.state == old {
             return false;
         }
@@ -241,6 +487,7 @@ impl Composer {
             return false;
         };
         Self::push(&mut self.redo, std::mem::replace(&mut self.state, prev));
+        self.selection = None;
         self.normalize();
         true
     }
@@ -249,24 +496,58 @@ impl Composer {
             return false;
         };
         Self::push(&mut self.undo, std::mem::replace(&mut self.state, next));
+        self.selection = None;
         self.normalize();
         true
     }
     pub fn format(&self) -> Format {
-        self.state
-            .para(self.active)
-            .map_or(Format::default(), |p| p.format)
+        self.state.para(self.active).map_or(Format::default(), |p| {
+            let mut f = p.format;
+            if let Some(r) = &self.selection {
+                p.style_at(r.start).put(&mut f);
+            }
+            f
+        })
     }
+    #[cfg(test)]
     pub fn apply_format(&mut self, f: Format) -> bool {
         let target = self.active;
         self.change(|s| {
             if let Some(p) = s.para_mut(target) {
                 p.format = f;
+                p.spans.clear();
+            }
+        })
+    }
+    pub fn apply_ribbon(&mut self, before: Format, after: Format, clear: bool) -> bool {
+        let target = self.active;
+        let selection = self.selection.clone();
+        self.change(|s| {
+            if let Some(p) = s.para_mut(target) {
+                if let Some(r) = selection.filter(|r| !r.is_empty()) {
+                    p.apply_partial(r, before, after, clear);
+                } else {
+                    let len = p.text.chars().count();
+                    if len == 0 {
+                        CharStyle::from(after).put(&mut p.format);
+                    } else {
+                        p.apply_partial(0..len, before, after, clear);
+                    }
+                }
+                // Paragraph-level properties remain independent of text selection.
+                if before.align != after.align {
+                    p.format.align = after.align;
+                }
+                if before.spacing != after.spacing {
+                    p.format.spacing = after.spacing;
+                }
             }
         })
     }
     pub fn edit_text(&mut self, target: Target, text: String) -> bool {
-        // Bound the editor before storing arbitrary paste content and snapshots.
+        self.edit_text_at(target, text, None)
+    }
+    pub fn edit_text_at(&mut self, target: Target, text: String, new_caret: Option<usize>) -> bool {
         let old = self.state.para(target).map_or(0, |p| p.text.len());
         if self
             .state
@@ -277,9 +558,14 @@ impl Composer {
         {
             return false;
         }
+        let selection = if self.active == target {
+            self.selection.clone()
+        } else {
+            None
+        };
         self.change(|s| {
             if let Some(p) = s.para_mut(target) {
-                p.text = text;
+                p.replace_text(text, selection, new_caret);
             }
         })
     }
@@ -302,10 +588,12 @@ impl Composer {
                 Block::Paragraph(Para {
                     text: String::new(),
                     format: f,
+                    spans: vec![],
                 }),
             )
         });
         self.active = Target::Paragraph(i);
+        self.selection = None;
         changed
     }
     pub fn insert_table(&mut self, rows: usize, cols: usize) -> bool {
@@ -324,7 +612,8 @@ impl Composer {
                     cells: vec![
                         Para {
                             text: String::new(),
-                            format: f
+                            format: f,
+                            spans: vec![],
                         };
                         rows * cols
                     ],
@@ -332,6 +621,7 @@ impl Composer {
             )
         });
         self.active = Target::Cell(i, 0);
+        self.selection = None;
         changed
     }
     pub fn delete_block(&mut self) -> bool {
@@ -347,6 +637,7 @@ impl Composer {
                 s.blocks.push(Block::Paragraph(Para::default()));
             }
         });
+        self.selection = None;
         self.normalize();
         changed
     }
@@ -355,6 +646,7 @@ impl Composer {
             s.header.get_or_insert_with(Para::default);
         });
         self.active = Target::Header;
+        self.selection = None;
         changed
     }
     pub fn select_footer(&mut self) -> bool {
@@ -362,6 +654,7 @@ impl Composer {
             s.footer.get_or_insert_with(Para::default);
         });
         self.active = Target::Footer;
+        self.selection = None;
         changed
     }
     pub fn toggle_page_number(&mut self) -> bool {
@@ -470,16 +763,10 @@ impl Composer {
 fn xml_char(c: char) -> bool {
     matches!(c as u32,0x9|0xA|0xD|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF)
 }
-fn paragraphs(p: &Para) -> Result<String> {
-    if !p.text.chars().all(xml_char) {
-        return Err("Văn bản chứa ký tự XML không hợp lệ".into());
-    }
-    let f = p.format;
+fn run_xml(text: &str, f: CharStyle) -> Result<String> {
     let font = FONTS.get(f.font).ok_or("Phông chữ không hợp lệ")?;
     let color = COLORS.get(f.color).ok_or("Màu không hợp lệ")?.1;
     let size = f.size.clamp(8, 72) * 2;
-    let align = f.align.xml();
-    let spacing = f.spacing.clamp(240, 480);
     let mut fmt = format!(
         r#"<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}" w:cs="{font}"/>"#
     );
@@ -495,21 +782,58 @@ fn paragraphs(p: &Para) -> Result<String> {
     if f.underline {
         fmt.push_str(r#"<w:u w:val="single"/>"#);
     }
-    let normalized = p.text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = String::new();
-    for line in normalized.split('\n') {
-        out.push_str(&format!(r#"<w:p><w:pPr><w:spacing w:line="{spacing}" w:lineRule="auto"/><w:jc w:val="{align}"/></w:pPr><w:r><w:rPr>{fmt}</w:rPr>"#));
-        for (i, segment) in line.split('\t').enumerate() {
-            if i > 0 {
-                out.push_str("<w:tab/>");
-            }
-            out.push_str(&format!(
-                r#"<w:t xml:space="preserve">{}</w:t>"#,
-                escape(segment)
-            ));
+    let mut out = format!("<w:r><w:rPr>{fmt}</w:rPr>");
+    for (i, segment) in text.split('\t').enumerate() {
+        if i > 0 {
+            out.push_str("<w:tab/>");
         }
-        out.push_str("</w:r></w:p>");
+        out.push_str(&format!(
+            r#"<w:t xml:space="preserve">{}</w:t>"#,
+            escape(segment)
+        ));
     }
+    out.push_str("</w:r>");
+    Ok(out)
+}
+fn paragraphs(p: &Para) -> Result<String> {
+    if !p.text.chars().all(xml_char) {
+        return Err("Văn bản chứa ký tự XML không hợp lệ".into());
+    }
+    let align = p.format.align.xml();
+    let spacing = p.format.spacing.clamp(240, 480);
+    let opening = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="{spacing}" w:lineRule="auto"/><w:jc w:val="{align}"/></w:pPr>"#
+    );
+    let mut out = opening.clone();
+    let mut prev_cr = false;
+    let mut pending = String::new();
+    for (text, style) in p.styled_text() {
+        for c in text.chars() {
+            if c == '\n' && prev_cr {
+                prev_cr = false;
+                continue;
+            }
+            prev_cr = c == '\r';
+            if c == '\n' || c == '\r' {
+                if !pending.is_empty() {
+                    out.push_str(&run_xml(&pending, style)?);
+                    pending.clear();
+                }
+                out.push_str("</w:p>");
+                out.push_str(&opening);
+            } else {
+                pending.push(c);
+            }
+        }
+        if !pending.is_empty() {
+            out.push_str(&run_xml(&pending, style)?);
+            pending.clear();
+        }
+    }
+    if p.text.is_empty() {
+        out.push_str(&run_xml("", p.format.into())?);
+    }
+    out.push_str("</w:p>");
     Ok(out)
 }
 fn table(t: &Table, width: u32) -> Result<String> {
@@ -548,6 +872,146 @@ fn table(t: &Table, width: u32) -> Result<String> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek};
+    #[test]
+    fn rich_selection_keyboard_save_and_roundtrip() {
+        use eframe::egui::{
+            self, Event, Id, Key, Modifiers, RawInput, TextEdit,
+            text::{CCursor, CCursorRange},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rich.docx");
+        let mut doc = crate::document::Document::new(7, "docx").unwrap();
+        let target = Target::Paragraph(0);
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.edit_text(target, "Đầu chữ Ω cuối".into()));
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("strong".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let field = Id::new(("compose_text", 7u64, target));
+        let render = |doc: &mut crate::document::Document, input: RawInput| {
+            let out = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 1., true).unwrap()
+            });
+            assert!(!out.shapes.is_empty());
+        };
+        render(&mut doc, RawInput::default());
+        ctx.memory_mut(|m| m.request_focus(field));
+        let mut edit = TextEdit::load_state(&ctx, field).unwrap();
+        edit.cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(4), CCursor::new(9))));
+        edit.store(&ctx, field);
+        render(&mut doc, RawInput::default());
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(c.selection, Some(4..9));
+        let modifiers = Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        for key in [Key::B, Key::I, Key::U] {
+            render(
+                &mut doc,
+                RawInput {
+                    modifiers,
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        let before = c.format();
+        let mut f = before;
+        f.font = 1;
+        f.size = 18;
+        f.color = 2;
+        assert!(c.apply_ribbon(before, f, false));
+        let p = c.state.para(target).unwrap();
+        let chunks = p.styled_text();
+        assert_eq!(
+            chunks.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec!["Đầu ", "chữ Ω", " cuối"]
+        );
+        assert!(!chunks[0].1.bold && !chunks[2].1.bold);
+        assert!(chunks[1].1.bold && chunks[1].1.italic && chunks[1].1.underline);
+        assert_eq!(chunks[1].1.font, 1);
+        assert_eq!(chunks[1].1.size, 18);
+        assert_eq!(chunks[1].1.color, 2);
+        assert!(doc.dirty);
+        doc.save(&path).unwrap();
+        if let Some(dest) = std::env::var_os("DT_RICH_SMOKE_OUTPUT") {
+            std::fs::copy(&path, dest).unwrap();
+        }
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.undo());
+        assert_eq!(c.state.para(target).unwrap().styled_text()[1].1.font, 0);
+        assert!(c.redo());
+        assert_eq!(c.state.para(target).unwrap().styled_text()[1].1.font, 1);
+        let crate::document::Content::Word(w) =
+            crate::document::Document::open(8, &path).unwrap().content
+        else {
+            panic!()
+        };
+        assert_eq!(w.body_text(), "Đầu chữ Ω cuối");
+        assert_eq!(w.parts[0].paragraphs[0].runs.len(), 3);
+    }
+    #[test]
+    fn rich_edits_preserve_unselected_runs_and_unicode_positions() {
+        let mut c = Composer::default();
+        let t = Target::Paragraph(0);
+        c.edit_text(t, "aaaa😀ắ".into());
+        c.selection = Some(1..3);
+        let before = c.format();
+        let mut after = before;
+        after.bold = true;
+        assert!(c.apply_ribbon(before, after, false));
+        c.selection = Some(2..2);
+        assert!(c.edit_text_at(t, "aaa😀ắ".into(), Some(1))); // backspace the selected-style a
+        let p = c.state.para(t).unwrap();
+        assert_eq!(
+            p.styled_text()
+                .iter()
+                .map(|(s, f)| (*s, f.bold))
+                .collect::<Vec<_>>(),
+            vec![("a", false), ("a", true), ("a😀ắ", false)]
+        );
+        c.selection = Some(1..2);
+        assert!(c.edit_text_at(t, "aViệta😀ắ".into(), Some(5)));
+        let p = c.state.para(t).unwrap();
+        assert_eq!(
+            p.styled_text()
+                .iter()
+                .map(|(s, f)| (*s, f.bold))
+                .collect::<Vec<_>>(),
+            vec![("a", false), ("Việt", true), ("a😀ắ", false)]
+        );
+        c.selection = Some(1..5);
+        let before = c.format();
+        let mut after = before;
+        after.italic = true;
+        assert!(c.apply_ribbon(before, after, false));
+        assert!(c.state.para(t).unwrap().styled_text()[1].1.bold);
+        assert!(c.state.para(t).unwrap().styled_text()[1].1.italic);
+        assert!(c.undo());
+        assert!(!c.state.para(t).unwrap().styled_text()[1].1.italic);
+    }
     #[test]
     fn composer_stores_format_table_layout_header_footer_and_undo() {
         let mut c = Composer::default();

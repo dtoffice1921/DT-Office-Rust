@@ -118,6 +118,29 @@ impl Office {
                 o.startup_dialog = Some(false);
             } else if path == "--new-docx" {
                 o.new("docx");
+            } else if path == "--rich-docx-preview" {
+                // Synthetic CI smoke: demonstrate mixed formatting in the
+                // composer, not an imported DOCX or a user file.
+                o.new("docx");
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        c.edit_text(composer::Target::Paragraph(0), "Đầu chữ Ω cuối".into());
+                        c.selection = Some(4..9);
+                        let before = c.format();
+                        let after = composer::Format {
+                            font: 1,
+                            size: 18,
+                            bold: true,
+                            italic: true,
+                            underline: true,
+                            color: 2,
+                            ..before
+                        };
+                        c.apply_ribbon(before, after, false);
+                        c.selection = None;
+                        d.dirty = true;
+                    }
+                }
             } else if path == "--word-table-view" {
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
                     if let Content::Word(w) = &mut d.content {
@@ -686,7 +709,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α6");
+                        ui.weak("DT Office   /   Rust 2.0 α7");
                     });
                 });
             });
