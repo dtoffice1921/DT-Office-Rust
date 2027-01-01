@@ -396,6 +396,7 @@ pub enum Block {
     Equation(String),
     Picture(crate::picture::Picture),
     PageBreak,
+    SectionBreak(u32),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -408,6 +409,23 @@ pub enum Target {
     Footer,
     FirstHeader,
     FirstFooter,
+    SectionBreak(usize),
+    SectionHf(u32, HfKind),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HfKind {
+    Header,
+    Footer,
+    FirstHeader,
+    FirstFooter,
+}
+impl HfKind {
+    pub fn first(self) -> bool {
+        matches!(self, Self::FirstHeader | Self::FirstFooter)
+    }
+    pub fn header(self) -> bool {
+        matches!(self, Self::Header | Self::FirstHeader)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Paper {
@@ -425,8 +443,7 @@ impl Paper {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct State {
-    pub blocks: Vec<Block>,
+pub struct SectionProps {
     pub header: Option<Para>,
     pub footer: Option<Para>,
     pub page_number: bool,
@@ -435,14 +452,14 @@ pub struct State {
     pub first_footer: Option<Para>,
     pub first_page_number: bool,
     pub page_start: u32,
+    pub restart_numbering: bool,
     pub paper: Paper,
     pub landscape: bool,
     pub margin: u32,
 }
-impl Default for State {
+impl Default for SectionProps {
     fn default() -> Self {
         Self {
-            blocks: vec![Block::Paragraph(Para::default())],
             header: None,
             footer: None,
             page_number: false,
@@ -451,9 +468,148 @@ impl Default for State {
             first_footer: None,
             first_page_number: false,
             page_start: 1,
+            restart_numbering: true,
             paper: Paper::A4,
             landscape: false,
             margin: 1440,
+        }
+    }
+}
+impl SectionProps {
+    pub fn width_height(&self) -> (u32, u32) {
+        let (w, h) = self.paper.size();
+        if self.landscape { (h, w) } else { (w, h) }
+    }
+    fn para(&self, k: HfKind) -> Option<&Para> {
+        match k {
+            HfKind::Header => self.header.as_ref(),
+            HfKind::Footer => self.footer.as_ref(),
+            HfKind::FirstHeader => self.first_header.as_ref(),
+            HfKind::FirstFooter => self.first_footer.as_ref(),
+        }
+    }
+    fn para_mut(&mut self, k: HfKind) -> Option<&mut Para> {
+        match k {
+            HfKind::Header => self.header.as_mut(),
+            HfKind::Footer => self.footer.as_mut(),
+            HfKind::FirstHeader => self.first_header.as_mut(),
+            HfKind::FirstFooter => self.first_footer.as_mut(),
+        }
+    }
+    fn ensure_first(&mut self) {
+        self.different_first = true;
+        self.first_header.get_or_insert_with(Para::default);
+        self.first_footer.get_or_insert_with(Para::default);
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub blocks: Vec<Block>,
+    pub last: SectionProps,
+    pub sections: HashMap<u32, SectionProps>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            blocks: vec![Block::Paragraph(Para::default())],
+            last: SectionProps::default(),
+            sections: HashMap::new(),
+        }
+    }
+}
+impl std::ops::Deref for State {
+    type Target = SectionProps;
+    fn deref(&self) -> &SectionProps {
+        &self.last
+    }
+}
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut SectionProps {
+        &mut self.last
+    }
+}
+impl State {
+    pub fn section(&self, id: u32) -> &SectionProps {
+        if id == 0 {
+            &self.last
+        } else {
+            self.sections.get(&id).expect("valid section")
+        }
+    }
+    fn section_mut(&mut self, id: u32) -> &mut SectionProps {
+        if id == 0 {
+            &mut self.last
+        } else {
+            self.sections.get_mut(&id).expect("valid section")
+        }
+    }
+    pub fn section_at(&self, block: usize) -> u32 {
+        self.blocks
+            .iter()
+            .skip(block)
+            .find_map(|b| {
+                if let Block::SectionBreak(id) = b {
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    }
+    pub fn section_order(&self) -> Vec<u32> {
+        self.blocks
+            .iter()
+            .filter_map(|b| {
+                if let Block::SectionBreak(id) = b {
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
+            .chain(std::iter::once(0))
+            .collect()
+    }
+    pub fn section_for(&self, target: Target) -> u32 {
+        match target {
+            Target::SectionHf(id, _) if self.sections.contains_key(&id) => id,
+            Target::Paragraph(i)
+            | Target::Cell(i, _)
+            | Target::Equation(i)
+            | Target::Picture(i)
+            | Target::PageBreak(i)
+            | Target::SectionBreak(i) => self.section_at(i),
+            _ => 0,
+        }
+    }
+    pub fn hf_target(id: u32, k: HfKind) -> Target {
+        if id != 0 {
+            return Target::SectionHf(id, k);
+        }
+        match k {
+            HfKind::Header => Target::Header,
+            HfKind::Footer => Target::Footer,
+            HfKind::FirstHeader => Target::FirstHeader,
+            HfKind::FirstFooter => Target::FirstFooter,
+        }
+    }
+    pub fn hf_kind(t: Target) -> Option<HfKind> {
+        match t {
+            Target::Header => Some(HfKind::Header),
+            Target::Footer => Some(HfKind::Footer),
+            Target::FirstHeader => Some(HfKind::FirstHeader),
+            Target::FirstFooter => Some(HfKind::FirstFooter),
+            Target::SectionHf(_, k) => Some(k),
+            _ => None,
+        }
+    }
+    pub fn target_for_block(&self, i: usize) -> Target {
+        match &self.blocks[i] {
+            Block::Paragraph(_) => Target::Paragraph(i),
+            Block::Table(_) => Target::Cell(i, 0),
+            Block::Equation(_) => Target::Equation(i),
+            Block::Picture(_) => Target::Picture(i),
+            Block::PageBreak => Target::PageBreak(i),
+            Block::SectionBreak(_) => Target::SectionBreak(i),
         }
     }
 }
@@ -468,11 +624,15 @@ impl State {
                 Block::Table(t) => t.cells.get(j),
                 _ => None,
             },
-            Target::Equation(_) | Target::Picture(_) | Target::PageBreak(_) => None,
+            Target::Equation(_)
+            | Target::Picture(_)
+            | Target::PageBreak(_)
+            | Target::SectionBreak(_) => None,
             Target::Header => self.header.as_ref(),
             Target::Footer => self.footer.as_ref(),
             Target::FirstHeader => self.first_header.as_ref(),
             Target::FirstFooter => self.first_footer.as_ref(),
+            Target::SectionHf(id, k) => self.sections.get(&id)?.para(k),
         }
     }
     pub fn para_mut(&mut self, target: Target) -> Option<&mut Para> {
@@ -485,11 +645,15 @@ impl State {
                 Block::Table(t) => t.cells.get_mut(j),
                 _ => None,
             },
-            Target::Equation(_) | Target::Picture(_) | Target::PageBreak(_) => None,
+            Target::Equation(_)
+            | Target::Picture(_)
+            | Target::PageBreak(_)
+            | Target::SectionBreak(_) => None,
             Target::Header => self.header.as_mut(),
             Target::Footer => self.footer.as_mut(),
             Target::FirstHeader => self.first_header.as_mut(),
             Target::FirstFooter => self.first_footer.as_mut(),
+            Target::SectionHf(id, k) => self.sections.get_mut(&id)?.para_mut(k),
         }
     }
     pub fn targets(&self) -> Vec<Target> {
@@ -507,6 +671,21 @@ impl State {
                 Block::Equation(_) => out.push(Target::Equation(i)),
                 Block::Picture(_) => out.push(Target::Picture(i)),
                 Block::PageBreak => out.push(Target::PageBreak(i)),
+                Block::SectionBreak(id) => {
+                    out.push(Target::SectionBreak(i));
+                    if let Some(p) = self.sections.get(id) {
+                        for k in [
+                            HfKind::Header,
+                            HfKind::Footer,
+                            HfKind::FirstHeader,
+                            HfKind::FirstFooter,
+                        ] {
+                            if p.para(k).is_some() {
+                                out.push(Target::SectionHf(*id, k));
+                            }
+                        }
+                    }
+                }
             }
         }
         if self.footer.is_some() {
@@ -517,6 +696,7 @@ impl State {
         }
         out
     }
+    #[cfg(test)]
     pub fn header_for_page(&self, page: usize) -> Target {
         if page == 0 && self.different_first {
             Target::FirstHeader
@@ -524,6 +704,7 @@ impl State {
             Target::Header
         }
     }
+    #[cfg(test)]
     pub fn footer_for_page(&self, page: usize) -> Target {
         if page == 0 && self.different_first {
             Target::FirstFooter
@@ -531,6 +712,7 @@ impl State {
             Target::Footer
         }
     }
+    #[cfg(test)]
     pub fn page_number_for(&self, page: usize) -> Option<u32> {
         let show = if page == 0 && self.different_first {
             self.first_page_number
@@ -539,16 +721,16 @@ impl State {
         };
         show.then(|| self.page_start.saturating_add(page as u32))
     }
-    fn ensure_first(&mut self) {
-        self.different_first = true;
-        self.first_header.get_or_insert_with(Para::default);
-        self.first_footer.get_or_insert_with(Para::default);
-    }
     fn valid_target(&self, target: Target) -> bool {
         match target {
             Target::Equation(i) => matches!(self.blocks.get(i), Some(Block::Equation(_))),
             Target::Picture(i) => matches!(self.blocks.get(i), Some(Block::Picture(_))),
             Target::PageBreak(i) => matches!(self.blocks.get(i), Some(Block::PageBreak)),
+            Target::SectionBreak(i) => matches!(self.blocks.get(i), Some(Block::SectionBreak(_))),
+            Target::SectionHf(id, k) => self
+                .sections
+                .get(&id)
+                .is_some_and(|p| (!k.first() || p.different_first) && p.para(k).is_some()),
             Target::FirstHeader | Target::FirstFooter => {
                 self.different_first && self.para(target).is_some()
             }
@@ -587,44 +769,109 @@ impl State {
                 .map(|p| p.text.len() + 96 + p.spans.len() * std::mem::size_of::<Span>())
                 .sum::<usize>()
     }
-    pub fn width_height(&self) -> (u32, u32) {
-        let (w, h) = self.paper.size();
-        if self.landscape { (h, w) } else { (w, h) }
-    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviewPage {
     pub blocks: Vec<usize>,
     pub manual_start: Option<usize>,
+    pub section_start: Option<usize>,
+    pub section: u32,
+    pub section_page: usize,
+    pub number: u32,
 }
 impl State {
-    /// Preview-only pagination between whole editable blocks. Manual breaks
-    /// are authoritative; estimated breaks are never written into the file.
+    #[cfg(test)]
     pub fn preview_pages(&self, heights: &[f32], body_height: f32) -> Vec<PreviewPage> {
-        let mut out = Vec::new();
-        let mut page = PreviewPage::default();
+        self.preview_pages_by(heights, |_| body_height)
+    }
+    pub fn preview_pages_by(
+        &self,
+        heights: &[f32],
+        body_height: impl Fn(u32) -> f32,
+    ) -> Vec<PreviewPage> {
+        let mut out = vec![];
+        let mut page = PreviewPage {
+            section: self.section_at(0),
+            ..Default::default()
+        };
         let mut used = 0.;
         for (i, block) in self.blocks.iter().enumerate() {
-            if matches!(block, Block::PageBreak) {
+            if matches!(block, Block::SectionBreak(_)) {
                 out.push(page);
                 page = PreviewPage {
+                    section: self.section_at(i + 1),
+                    section_start: Some(i),
+                    ..Default::default()
+                };
+                used = 0.;
+                continue;
+            }
+            if matches!(block, Block::PageBreak) {
+                let section = page.section;
+                out.push(page);
+                page = PreviewPage {
+                    section,
                     manual_start: Some(i),
                     ..Default::default()
                 };
                 used = 0.;
                 continue;
             }
-            let height = heights.get(i).copied().unwrap_or(36.).max(1.);
-            if !page.blocks.is_empty() && used + height > body_height.max(1.) {
+            let h = heights.get(i).copied().unwrap_or(36.).max(1.);
+            if !page.blocks.is_empty() && used + h > body_height(page.section).max(1.) {
+                let section = page.section;
                 out.push(page);
-                page = PreviewPage::default();
+                page = PreviewPage {
+                    section,
+                    ..Default::default()
+                };
                 used = 0.;
             }
             page.blocks.push(i);
-            used += height;
+            used += h;
         }
         out.push(page);
+        let mut prev = None;
+        let mut n = 0;
+        let mut local = 0;
+        for p in &mut out {
+            let props = self.section(p.section);
+            if prev != Some(p.section) {
+                local = 0;
+                n = if prev.is_none() || props.restart_numbering {
+                    props.page_start
+                } else {
+                    n + 1
+                };
+            } else {
+                local += 1;
+                n += 1;
+            }
+            p.section_page = local;
+            p.number = n;
+            prev = Some(p.section);
+        }
         out
+    }
+    pub fn page_hf(&self, p: &PreviewPage, header: bool) -> Target {
+        let first = p.section_page == 0 && self.section(p.section).different_first;
+        Self::hf_target(
+            p.section,
+            match (header, first) {
+                (true, true) => HfKind::FirstHeader,
+                (true, false) => HfKind::Header,
+                (false, true) => HfKind::FirstFooter,
+                _ => HfKind::Footer,
+            },
+        )
+    }
+    pub fn show_number(&self, p: &PreviewPage) -> bool {
+        let s = self.section(p.section);
+        if p.section_page == 0 && s.different_first {
+            s.first_page_number
+        } else {
+            s.page_number
+        }
     }
 }
 pub struct Composer {
@@ -708,6 +955,7 @@ impl Composer {
             return false;
         };
         Self::push(&mut self.redo, std::mem::replace(&mut self.state, prev));
+        self.preview_geometry = None;
         self.selection = None;
         self.normalize();
         true
@@ -717,6 +965,7 @@ impl Composer {
             return false;
         };
         Self::push(&mut self.undo, std::mem::replace(&mut self.state, next));
+        self.preview_geometry = None;
         self.selection = None;
         self.normalize();
         true
@@ -790,13 +1039,39 @@ impl Composer {
             }
         })
     }
+    pub fn active_section(&self) -> u32 {
+        self.state.section_for(self.active)
+    }
+    pub fn active_props(&self) -> &SectionProps {
+        self.state.section(self.active_section())
+    }
+    pub fn set_layout(&mut self, paper: Paper, landscape: bool, margin: u32) -> bool {
+        let id = self.active_section();
+        let changed = self.change(|s| {
+            let p = s.section_mut(id);
+            p.paper = paper;
+            p.landscape = landscape;
+            p.margin = margin;
+        });
+        if changed {
+            self.preview_geometry = None;
+        }
+        changed
+    }
     fn insert_index(&self) -> usize {
         match self.active {
             Target::Paragraph(i)
             | Target::Cell(i, _)
             | Target::Equation(i)
             | Target::Picture(i)
-            | Target::PageBreak(i) => i + 1,
+            | Target::PageBreak(i)
+            | Target::SectionBreak(i) => i + 1,
+            Target::SectionHf(id, _) => self
+                .state
+                .blocks
+                .iter()
+                .position(|b| matches!(b,Block::SectionBreak(sid) if *sid==id))
+                .unwrap_or(self.state.blocks.len()),
             _ => self.state.blocks.len(),
         }
         .min(self.state.blocks.len())
@@ -1077,6 +1352,46 @@ impl Composer {
         }
         changed
     }
+    pub fn insert_section_break(&mut self) -> bool {
+        if !matches!(
+            self.active,
+            Target::Paragraph(_)
+                | Target::Cell(_, _)
+                | Target::Equation(_)
+                | Target::Picture(_)
+                | Target::PageBreak(_)
+        ) {
+            return false;
+        }
+        let i = self.insert_index();
+        let after = self.active_section();
+        let append = i == self.state.blocks.len();
+        if self.state.sections.len() >= 20
+            || self.state.blocks.len() + 1 + usize::from(append) > MAX_BLOCKS
+        {
+            return false;
+        }
+        let id = self.state.sections.keys().copied().max().unwrap_or(0) + 1;
+        let props = self.state.section(after).clone();
+        let f = self.format();
+        let changed = self.change(|s| {
+            s.sections.insert(id, props);
+            s.blocks.insert(i, Block::SectionBreak(id));
+            s.section_mut(after).restart_numbering = false;
+            if append {
+                s.blocks.push(Block::Paragraph(Para {
+                    format: f,
+                    ..Default::default()
+                }));
+            }
+        });
+        if changed {
+            self.active = self.state.target_for_block(i + 1);
+            self.selection = None;
+            self.preview_geometry = None;
+        }
+        changed
+    }
     pub fn delete_block(&mut self) -> bool {
         let i = match self.active {
             Target::Paragraph(i)
@@ -1090,7 +1405,7 @@ impl Composer {
             if i < s.blocks.len() {
                 s.blocks.remove(i);
             }
-            if s.blocks.is_empty() {
+            if s.blocks.is_empty() || matches!(s.blocks.last(), Some(Block::SectionBreak(_))) {
                 s.blocks.push(Block::Paragraph(Para::default()));
             }
         });
@@ -1098,64 +1413,86 @@ impl Composer {
         self.normalize();
         changed
     }
-    pub fn select_header(&mut self) -> bool {
+    fn select_hf(&mut self, k: HfKind) -> bool {
+        let id = self.active_section();
         let changed = self.change(|s| {
-            s.header.get_or_insert_with(Para::default);
+            let p = s.section_mut(id);
+            if k.first() {
+                p.ensure_first();
+            } else if k.header() {
+                p.header.get_or_insert_with(Para::default);
+            } else {
+                p.footer.get_or_insert_with(Para::default);
+            }
         });
-        self.active = Target::Header;
+        self.active = State::hf_target(id, k);
         self.selection = None;
         changed
+    }
+    pub fn select_header(&mut self) -> bool {
+        self.select_hf(HfKind::Header)
     }
     pub fn select_footer(&mut self) -> bool {
-        let changed = self.change(|s| {
-            s.footer.get_or_insert_with(Para::default);
-        });
-        self.active = Target::Footer;
-        self.selection = None;
-        changed
+        self.select_hf(HfKind::Footer)
+    }
+    pub fn select_first_header(&mut self) -> bool {
+        self.select_hf(HfKind::FirstHeader)
+    }
+    pub fn select_first_footer(&mut self) -> bool {
+        self.select_hf(HfKind::FirstFooter)
     }
     pub fn toggle_page_number(&mut self) -> bool {
+        let id = self.active_section();
         self.change(|s| {
-            s.page_number = !s.page_number;
-            if s.page_number {
-                s.footer.get_or_insert_with(Para::default);
+            let p = s.section_mut(id);
+            p.page_number = !p.page_number;
+            if p.page_number {
+                p.footer.get_or_insert_with(Para::default);
             }
         })
     }
     pub fn toggle_different_first(&mut self) -> bool {
+        let id = self.active_section();
         let changed = self.change(|s| {
-            if s.different_first {
-                s.different_first = false;
+            let p = s.section_mut(id);
+            if p.different_first {
+                p.different_first = false;
             } else {
-                s.ensure_first();
+                p.ensure_first();
             }
         });
-        self.selection = None;
-        changed
-    }
-    pub fn select_first_header(&mut self) -> bool {
-        let changed = self.change(|s| s.ensure_first());
-        self.active = Target::FirstHeader;
-        self.selection = None;
-        changed
-    }
-    pub fn select_first_footer(&mut self) -> bool {
-        let changed = self.change(|s| s.ensure_first());
-        self.active = Target::FirstFooter;
+        if changed && State::hf_kind(self.active).is_some_and(|k| k.first()) {
+            self.active = State::hf_target(id, HfKind::Header);
+            self.normalize();
+        }
         self.selection = None;
         changed
     }
     pub fn toggle_first_page_number(&mut self) -> bool {
+        let id = self.active_section();
         self.change(|s| {
-            s.ensure_first();
-            s.first_page_number = !s.first_page_number;
+            let p = s.section_mut(id);
+            p.ensure_first();
+            p.first_page_number = !p.first_page_number;
         })
     }
     pub fn set_page_start(&mut self, n: u32) -> bool {
         if n > 999999 {
             return false;
         }
-        self.change(|s| s.page_start = n)
+        let id = self.active_section();
+        self.change(|s| {
+            let p = s.section_mut(id);
+            p.page_start = n;
+            p.restart_numbering = true;
+        })
+    }
+    pub fn continue_numbering(&mut self) -> bool {
+        let id = self.active_section();
+        if self.state.section_order().first() == Some(&id) {
+            return false;
+        }
+        self.change(|s| s.section_mut(id).restart_numbering = false)
     }
     pub fn body_text(&self) -> String {
         self.state
@@ -1165,7 +1502,7 @@ impl Composer {
                 Block::Paragraph(p) => p.text.clone(),
                 Block::Equation(source) => crate::equation::linear(source),
                 Block::Picture(pic) => format!("[Ảnh: {}]", pic.name),
-                Block::PageBreak => String::new(),
+                Block::PageBreak | Block::SectionBreak(_) => String::new(),
                 Block::Table(t) => t
                     .cells
                     .chunks(t.cols)
@@ -1183,7 +1520,21 @@ impl Composer {
     }
     pub fn save(&self, out: &mut File) -> Result<()> {
         let s = &self.state;
-        if s.page_start > 999999 {
+        let order = s.section_order();
+        if order.len() != s.sections.len() + 1
+            || order
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != order.len()
+            || order
+                .iter()
+                .any(|&id| id != 0 && !s.sections.contains_key(&id))
+        {
+            return Err("Cấu trúc section không hợp lệ".into());
+        }
+        if order.iter().any(|&id| s.section(id).page_start > 999999) {
             return Err("Số trang bắt đầu vượt giới hạn Alpha.".into());
         }
         if s.mem() > MAX_BYTES
@@ -1194,19 +1545,22 @@ impl Composer {
             return Err("Tài liệu mới vượt giới hạn Alpha".into());
         }
         let mut body = String::new();
-        let (w, h) = s.width_height();
-        let width = w.saturating_sub(s.margin * 2);
+        let mut changes = HashMap::new();
         let mut rels = String::new();
         let mut types = String::new();
         let mut media = HashMap::new();
+        let mut ordinal = 0;
         for (index, block) in s.blocks.iter().enumerate() {
+            let props = s.section(s.section_at(index));
+            let (w, h) = props.width_height();
+            let width = w.saturating_sub(props.margin * 2);
             match block {
                 Block::Paragraph(p) => body.push_str(&paragraphs(p)?),
                 Block::Equation(source) => body.push_str(&crate::equation::paragraph(source)?),
                 Block::Picture(pic) => {
                     let n = index + 1;
                     let filename = format!("dtimage{n}.{}", pic.extension);
-                    body.push_str(&pic.drawing(n, width, h.saturating_sub(s.margin * 2)));
+                    body.push_str(&pic.drawing(n, width, h.saturating_sub(props.margin * 2)));
                     rels.push_str(&format!(r#"<Relationship Id="rIdDTImage{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{filename}"/>"#));
                     types.push_str(&format!(
                         r#"<Override PartName="/word/media/{filename}" ContentType="{}"/>"#,
@@ -1216,61 +1570,28 @@ impl Composer {
                 }
                 Block::Table(t) => body.push_str(&table(t, width)?),
                 Block::PageBreak => body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#),
-            }
-        }
-        let mut section = String::from("<w:sectPr>");
-        let mut changes = HashMap::new();
-        // First-page references remain in the file even when titlePg is
-        // turned off. They are inactive, not discarded; Word can re-enable.
-        for (kind, variant, number, para, extra) in [
-            ("header", "default", 1, s.header.as_ref(), false),
-            ("header", "first", 2, s.first_header.as_ref(), false),
-            ("footer", "default", 1, s.footer.as_ref(), s.page_number),
-            (
-                "footer",
-                "first",
-                2,
-                s.first_footer.as_ref(),
-                s.first_page_number,
-            ),
-        ] {
-            if para.is_none() && !extra {
-                continue;
-            }
-            let id = if number == 1 {
-                if kind == "header" {
-                    "rIdHeader"
-                } else {
-                    "rIdFooter"
+                Block::SectionBreak(_) => {
+                    let sect = section_xml(
+                        props,
+                        ordinal,
+                        order.len() > 1,
+                        &mut rels,
+                        &mut types,
+                        &mut changes,
+                    )?;
+                    body.push_str(&format!("<w:p><w:pPr>{sect}</w:pPr></w:p>"));
+                    ordinal += 1;
                 }
-            } else if kind == "header" {
-                "rIdFirstHeader"
-            } else {
-                "rIdFirstFooter"
-            };
-            let root = if kind == "header" { "hdr" } else { "ftr" };
-            let mut content = match para {
-                Some(p) => paragraphs(p)?,
-                None => "<w:p/>".into(),
-            };
-            if extra {
-                let cached = s.page_start + u32::from(number == 1 && s.different_first);
-                content.push_str(&format!(r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:fldSimple w:instr=" PAGE " w:dirty="true"><w:r><w:t>{cached}</w:t></w:r></w:fldSimple></w:p>"#));
             }
-            section.push_str(&format!(
-                r#"<w:{kind}Reference w:type="{variant}" r:id="{id}"/>"#
-            ));
-            rels.push_str(&format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{kind}{number}.xml"/>"#));
-            types.push_str(&format!(r#"<Override PartName="/word/{kind}{number}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/>"#));
-            changes.insert(format!("word/{kind}{number}.xml"),format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{root} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{content}</w:{root}>"#));
         }
-        let orientation = if s.landscape { "landscape" } else { "portrait" };
-        let m = s.margin;
-        section.push_str(&format!(r#"<w:pgSz w:w="{w}" w:h="{h}" w:orient="{orientation}"/><w:pgMar w:top="{m}" w:right="{m}" w:bottom="{m}" w:left="{m}" w:header="360" w:footer="360" w:gutter="0"/><w:pgNumType w:start="{}"/>"#,s.page_start));
-        if s.different_first {
-            section.push_str("<w:titlePg/>");
-        }
-        section.push_str("</w:sectPr>");
+        let section = section_xml(
+            &s.last,
+            ordinal,
+            order.len() > 1,
+            &mut rels,
+            &mut types,
+            &mut changes,
+        )?;
         let bytes = include_bytes!("../assets/blank.docx");
         let mut z = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         let mut doc = ooxml::read(&mut z, "word/document.xml")?;
@@ -1296,6 +1617,81 @@ impl Composer {
         }
         ooxml::write_with_media(bytes, changes, media, out)
     }
+}
+fn section_xml(
+    s: &SectionProps,
+    ordinal: usize,
+    multi: bool,
+    rels: &mut String,
+    types: &mut String,
+    changes: &mut HashMap<String, String>,
+) -> Result<String> {
+    let mut section = String::from("<w:sectPr>");
+    // First-page references remain in the file even when titlePg is
+    // turned off. They are inactive, not discarded; Word can re-enable.
+    for (kind, variant, number, para, extra) in [
+        ("header", "default", 1, s.header.as_ref(), false),
+        ("header", "first", 2, s.first_header.as_ref(), false),
+        ("footer", "default", 1, s.footer.as_ref(), s.page_number),
+        (
+            "footer",
+            "first",
+            2,
+            s.first_footer.as_ref(),
+            s.first_page_number,
+        ),
+    ] {
+        if para.is_none() && !extra && !multi {
+            continue;
+        }
+        let id = if number == 1 {
+            if kind == "header" {
+                "rIdHeader"
+            } else {
+                "rIdFooter"
+            }
+        } else if kind == "header" {
+            "rIdFirstHeader"
+        } else {
+            "rIdFirstFooter"
+        };
+        let id = if ordinal == 0 {
+            id.to_owned()
+        } else {
+            format!("{id}S{}", ordinal + 1)
+        };
+        let filename_number = ordinal * 2 + number;
+        let root = if kind == "header" { "hdr" } else { "ftr" };
+        let mut content = match para {
+            Some(p) => paragraphs(p)?,
+            None => "<w:p/>".into(),
+        };
+        if extra {
+            let cached = s.page_start + u32::from(number == 1 && s.different_first);
+            content.push_str(&format!(r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:fldSimple w:instr=" PAGE " w:dirty="true"><w:r><w:t>{cached}</w:t></w:r></w:fldSimple></w:p>"#));
+        }
+        section.push_str(&format!(
+            r#"<w:{kind}Reference w:type="{variant}" r:id="{id}"/>"#
+        ));
+        rels.push_str(&format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{kind}{filename_number}.xml"/>"#));
+        types.push_str(&format!(r#"<Override PartName="/word/{kind}{filename_number}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/>"#));
+        changes.insert(format!("word/{kind}{filename_number}.xml"),format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{root} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{content}</w:{root}>"#));
+    }
+    if multi {
+        section.push_str(r#"<w:type w:val="nextPage"/>"#);
+    }
+    let (w, h) = s.width_height();
+    let orientation = if s.landscape { "landscape" } else { "portrait" };
+    let m = s.margin;
+    section.push_str(&format!(r#"<w:pgSz w:w="{w}" w:h="{h}" w:orient="{orientation}"/><w:pgMar w:top="{m}" w:right="{m}" w:bottom="{m}" w:left="{m}" w:header="360" w:footer="360" w:gutter="0"/>"#));
+    if ordinal == 0 || s.restart_numbering {
+        section.push_str(&format!(r#"<w:pgNumType w:start="{}"/>"#, s.page_start));
+    }
+    if s.different_first {
+        section.push_str("<w:titlePg/>");
+    }
+    section.push_str("</w:sectPr>");
+    Ok(section)
 }
 fn xml_char(c: char) -> bool {
     matches!(c as u32,0x9|0xA|0xD|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF)
@@ -1884,6 +2280,253 @@ mod tests {
         assert_eq!(pages[2].manual_start, Some(2));
         assert_eq!(pages[3].manual_start, Some(3));
         assert_eq!(pages[3].blocks, vec![4]);
+    }
+    #[test]
+    fn repeated_section_insert_keeps_stable_props_and_blocks_destructive_delete() {
+        let mut c = Composer::default();
+        c.edit_text(Target::Paragraph(0), "A".into());
+        c.select_header();
+        c.edit_text(c.active, "A header".into());
+        c.active = Target::Paragraph(0);
+        c.set_page_start(9);
+        assert!(c.insert_section_break());
+        c.edit_text(c.active, "C".into());
+        c.select_header();
+        c.edit_text(c.active, "C header".into());
+        c.active = Target::Paragraph(0);
+        assert!(c.insert_section_break());
+        assert_eq!(c.state.section_order(), vec![2, 1, 0]);
+        assert_eq!(c.state.section(2).header.as_ref().unwrap().text, "A header");
+        assert_eq!(c.state.section(1).header.as_ref().unwrap().text, "A header");
+        assert_eq!(c.state.last.header.as_ref().unwrap().text, "C header");
+        assert_eq!(c.state.section(2).page_start, 9);
+        assert!(!c.state.section(1).restart_numbering);
+        c.active = Target::SectionHf(1, HfKind::Header);
+        c.edit_text(c.active, "B header".into());
+        assert!(c.insert_para());
+        assert_eq!(c.active_section(), 1);
+        c.edit_text(c.active, "B".into());
+        let plan = c.state.preview_pages(&[], 1000.);
+        assert_eq!(
+            plan.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![9, 10, 11]
+        );
+        assert_eq!(c.state.section(2).header.as_ref().unwrap().text, "A header");
+        assert_eq!(c.state.section(1).header.as_ref().unwrap().text, "B header");
+        c.active = Target::SectionBreak(1);
+        let before = c.state.clone();
+        assert!(!c.delete_block());
+        assert_eq!(c.state, before);
+        let last = c.state.blocks.len() - 1;
+        c.active = Target::Paragraph(last);
+        assert!(c.delete_block());
+        assert!(matches!(c.state.blocks.last(), Some(Block::Paragraph(_))));
+    }
+    #[test]
+    fn section_break_gui_independent_headers_layout_and_numbering() {
+        use eframe::egui::{self, Event, Id, Key, Modifiers, PointerButton, RawInput, Rect};
+        let dir = tempfile::tempdir().unwrap();
+        let restart = dir.path().join("sections.docx");
+        let continued = dir.path().join("sections-continued.docx");
+        let mut doc = crate::document::Document::new(20, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.set_layout(Paper::A5, true, 1440);
+        c.select_header();
+        c.edit_text(Target::Header, "Đầu P1".into());
+        c.select_footer();
+        c.edit_text(Target::Footer, "Chân P1".into());
+        c.toggle_page_number();
+        c.set_page_start(5);
+        c.active = Target::Paragraph(0);
+        c.edit_text(c.active, "Nội dung phần 1".into());
+        c.ribbon = 1;
+        let original = c.state.clone();
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 1000.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 0.35, true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        let click = |doc: &mut crate::document::Document, key: Id| {
+            render(doc, RawInput::default());
+            render(doc, RawInput::default());
+            let pos = ctx.data(|d| d.get_temp::<Rect>(key)).unwrap().center();
+            render(
+                doc,
+                RawInput {
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+            );
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    RawInput {
+                        events: vec![Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let button = |doc: &mut crate::document::Document, k: &str| {
+            click(doc, Id::new(("hf-action", 20u64, k)))
+        };
+        click(&mut doc, Id::new(("section-insert", 20u64)));
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.section_order(), vec![1, 0]);
+        assert_eq!(c.active, Target::Paragraph(2));
+        assert_eq!(c.state.section(1).header.as_ref().unwrap().text, "Đầu P1");
+        assert!(!c.state.last.restart_numbering);
+        assert!(c.undo());
+        assert_eq!(c.state, original);
+        assert!(c.redo());
+        c.active = Target::Paragraph(2);
+        c.edit_text(c.active, "Nội dung phần 2".into());
+        c.set_layout(Paper::A4, false, 720);
+        button(&mut doc, "regular-header");
+        click(&mut doc, Id::new(("compose-rect", 20u64, Target::Header)));
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Text("Đầu P2".into()),
+                ],
+                ..Default::default()
+            },
+        );
+        button(&mut doc, "regular-footer");
+        click(&mut doc, Id::new(("compose-rect", 20u64, Target::Footer)));
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Text("Chân P2".into()),
+                ],
+                ..Default::default()
+            },
+        );
+        button(&mut doc, "plus");
+        button(&mut doc, "plus");
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.last.header.as_ref().unwrap().text, "Đầu P2");
+        assert_eq!(c.state.last.footer.as_ref().unwrap().text, "Chân P2");
+        assert_eq!(c.state.last.page_start, 7);
+        let plan = c.state.preview_pages(&c.preview_heights, 1000.);
+        assert_eq!(
+            plan.iter()
+                .map(|p| (p.section, p.number))
+                .collect::<Vec<_>>(),
+            vec![(1, 5), (0, 7)]
+        );
+        assert_eq!(c.state.section(1).paper, Paper::A5);
+        assert_eq!(c.state.last.paper, Paper::A4);
+        let first = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("page-rect", 20u64, 0usize))))
+            .unwrap();
+        let second = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("page-rect", 20u64, 1usize))))
+            .unwrap();
+        assert!(first.width() > first.height());
+        assert!(second.height() > second.width());
+        click(&mut doc, Id::new(("section-select", 20u64, 0usize)));
+        button(&mut doc, "regular-header");
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(c.active, Target::SectionHf(1, HfKind::Header));
+        assert_eq!(c.state.para(c.active).unwrap().text, "Đầu P1");
+        // Existing first-page controls also operate on the selected section.
+        button(&mut doc, "first");
+        button(&mut doc, "header");
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(c.active, Target::SectionHf(1, HfKind::FirstHeader));
+        c.edit_text(c.active, "Đầu riêng P1".into());
+        c.select_first_footer();
+        c.edit_text(c.active, "Chân riêng P1".into());
+        c.toggle_first_page_number();
+        let saved = c.state.clone();
+        c.active = Target::SectionBreak(1);
+        assert!(!c.delete_block());
+        assert_eq!(c.state, saved);
+        doc.save(&restart).unwrap();
+        click(&mut doc, Id::new(("section-select", 20u64, 1usize)));
+        button(&mut doc, "continue");
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert!(!c.state.last.restart_numbering);
+        assert_eq!(
+            c.state.preview_pages(&c.preview_heights, 1000.)[1].number,
+            6
+        );
+        doc.save(&continued).unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.undo());
+        assert_eq!(c.state, saved);
+        assert!(c.redo());
+        for (p, restarts) in [(&restart, true), (&continued, false)] {
+            let crate::document::Content::Word(w) =
+                crate::document::Document::open(21, p).unwrap().content
+            else {
+                panic!()
+            };
+            assert_eq!(w.parts.len(), 9);
+            let ss = &w.parts[0].sections;
+            assert_eq!(ss.len(), 2);
+            assert_eq!(ss[0].page_start, Some(5));
+            assert_eq!(ss[1].page_start, restarts.then_some(7));
+            assert!(ss[0].first_page && !ss[1].first_page);
+            assert_eq!(ss[0].size, Some(Paper::A5.size()).map(|(w, h)| (h, w)));
+            assert_eq!(ss[1].size, Some(Paper::A4.size()));
+            assert_eq!(ss[1].margins, [Some(720); 4]);
+            assert_eq!(ss[0].break_type.as_deref(), Some("nextPage"));
+            assert!(ss[0].end_paragraph.is_some());
+            assert!(ss[1].end_paragraph.is_none());
+            assert_eq!(ss[0].references.len(), 4);
+            assert_eq!(ss[1].references.len(), 4);
+            for (kind, _, rid) in ss.iter().flat_map(|s| &s.references) {
+                assert!(w.section_part(kind, rid).is_some());
+            }
+        }
+        if let Some(dest) = std::env::var_os("DT_SECTIONS_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            std::fs::copy(&restart, dest.join("sections.docx")).unwrap();
+            std::fs::copy(&continued, dest.join("sections-continued.docx")).unwrap();
+        }
     }
     #[test]
     fn different_first_page_gui_save_reopen_and_restore_hidden_parts() {

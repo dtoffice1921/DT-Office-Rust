@@ -167,3 +167,8 @@ DT_FIRST_PAGE_SMOKE_DIR="$work/first-page" cargo +stable test --locked --manifes
 python3 packaging/first-page-docx-check.py "$work/first-page"
 run_case first_page_saved "$work/first-page/first-page.docx" --word-section-view
 run_case first_page_composer --first-page-preview
+mkdir -p "$work/sections"
+DT_SECTIONS_SMOKE_DIR="$work/sections" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::section_break_gui_independent_headers_layout_and_numbering -- --nocapture
+python3 packaging/sections-docx-check.py "$work/sections"
+run_case sections_saved "$work/sections/sections.docx" --word-section-view
+run_case sections_composer --sections-preview

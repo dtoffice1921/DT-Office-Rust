@@ -190,6 +190,34 @@ impl Office {
                         d.dirty = true;
                     }
                 }
+            } else if path == "--sections-preview" {
+                o.new("docx");
+                o.zoom = 0.32;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        use composer::Target;
+                        c.set_layout(composer::Paper::A5, true, 1440);
+                        c.select_header();
+                        c.edit_text(c.active, "Đầu phần 1".into());
+                        c.select_footer();
+                        c.edit_text(c.active, "Chân phần 1".into());
+                        c.toggle_page_number();
+                        c.set_page_start(5);
+                        c.active = Target::Paragraph(0);
+                        c.edit_text(c.active, "Phần một · giấy ngang".into());
+                        c.insert_section_break();
+                        c.edit_text(c.active, "Phần hai · giấy dọc".into());
+                        c.set_layout(composer::Paper::A4, false, 720);
+                        c.select_header();
+                        c.edit_text(c.active, "Đầu phần 2".into());
+                        c.select_footer();
+                        c.edit_text(c.active, "Chân phần 2".into());
+                        c.set_page_start(10);
+                        c.active = Target::Paragraph(2);
+                        c.ribbon = 1;
+                        d.dirty = true;
+                    }
+                }
             } else if path == "--first-page-preview" {
                 o.new("docx");
                 o.zoom = 0.35;
@@ -869,7 +897,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α13");
+                        ui.weak("DT Office   /   Rust 2.0 α14");
                     });
                 });
             });
