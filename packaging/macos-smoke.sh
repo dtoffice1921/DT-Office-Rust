@@ -134,6 +134,10 @@ DT_WORD_PAPER_SMOKE_DIR="$work/exam" cargo +stable test --locked --manifest-path
 python3 packaging/exam-paper-check.py "$work/exam"
 run_case exam_paper "$work/exam/paper-edited.docx" --word-paper-exam-view
 run_case exam_duplicate "$work/exam/exam-edited.docx" --word-duplicate-view
+DT_DOC_CLIP_SMOKE_DIR="$work/exam" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace whole_doc_keyboard_copy_paste_keeps_unsaved_snapshot_and_undo_after_save -- --nocapture
+python3 packaging/exam-clipboard-check.py "$work/exam"
+DT_NATIVE_CLIPBOARD_SMOKE=1 cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace optional_native_html_clipboard_roundtrip_and_invalidation -- --nocapture
+run_case exam_clipboard "$work/exam/clipboard-pasted.docx" --word-paper-exam-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
   cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture

@@ -141,6 +141,10 @@ pub enum Content {
     Grid(Box<Grid>),
     Pdf(Box<PdfView>),
 }
+enum WholePasteHistory {
+    Applied(Box<crate::composer::Composer>),
+    Undone(Box<WordDoc>),
+}
 pub struct Document {
     pub id: u64,
     pub path: Option<PathBuf>,
@@ -150,6 +154,7 @@ pub struct Document {
     pub content: Content,
     stamp: Option<SystemTime>,
     pub copy_only: bool,
+    whole_paste: Option<WholePasteHistory>,
 }
 pub const CREATABLE_FORMATS: &[&str] = &["docx", "xlsx", "pptx", "csv", "txt", "md", "html"];
 pub const FORMATS: &[&str] = &["docx", "xlsx", "pptx", "csv", "txt", "md", "html", "pdf"];
@@ -182,6 +187,7 @@ impl Document {
             dirty: false,
             stamp: None,
             copy_only: false,
+            whole_paste: None,
         })
     }
     pub fn open(id: u64, path: &Path) -> Result<Self> {
@@ -237,26 +243,54 @@ impl Document {
             ext,
             content,
             dirty: false,
+            whole_paste: None,
         })
     }
     // An independent untitled tab containing the entire current DOCX
     // package (including unsaved edits), not a plain-text clipboard copy.
     // This uses the same verified lossless serializer as Save As.
-    pub fn duplicate_imported_word(&self, id: u64) -> Result<Self> {
-        let Content::Word(word) = &self.content else {
-            return Err("Nhân bản toàn bộ chỉ hỗ trợ DOCX nhập".into());
-        };
+    fn serialize_docx_snapshot(&self) -> Result<Vec<u8>> {
         let mut tmp = tempfile::tempfile().map_err(err)?;
-        word.save(&mut tmp)?;
+        match &self.content {
+            Content::Word(w) => w.save(&mut tmp)?,
+            Content::Composer(c) => c.save(&mut tmp)?,
+            _ => return Err("Chỉ hỗ trợ sao chép toàn bộ DOCX".into()),
+        }
         tmp.rewind().map_err(err)?;
         let mut bytes = vec![];
         tmp.take((64 << 20) + 1)
             .read_to_end(&mut bytes)
             .map_err(err)?;
         if bytes.len() > (64 << 20) {
-            return Err("DOCX nhân bản vượt 64 MiB".into());
+            return Err("DOCX bản sao vượt 64 MiB".into());
         }
-        let content = Content::Word(Box::new(WordDoc::open(bytes)?));
+        Ok(bytes)
+    }
+    pub fn docx_snapshot(&self) -> Result<Vec<u8>> {
+        let bytes = self.serialize_docx_snapshot()?;
+        // Reopen exact saved package before accepting it as a clipboard snapshot.
+        WordDoc::open(bytes.clone())?;
+        Ok(bytes)
+    }
+    pub fn docx_plain_fallback(&self) -> Result<String> {
+        let text = match &self.content {
+            Content::Word(w) => w.body_text(),
+            Content::Composer(c) => c.body_text(),
+            _ => return Err("Không phải DOCX".into()),
+        };
+        // Plain text is only a fallback for other applications; large or
+        // object-only packages still use the full verified internal snapshot.
+        if text.trim().is_empty() || text.len() > 8 * 1024 * 1024 {
+            Ok("DT Office – bản sao DOCX; dán vào tài liệu mới trống trong DT Office để giữ toàn bộ cấu trúc.".into())
+        } else {
+            Ok(text)
+        }
+    }
+    pub fn duplicate_imported_word(&self, id: u64) -> Result<Self> {
+        if !matches!(self.content, Content::Word(_)) {
+            return Err("Nhân bản toàn bộ chỉ hỗ trợ DOCX nhập".into());
+        }
+        let content = Content::Word(Box::new(WordDoc::open(self.serialize_docx_snapshot()?)?));
         let stem = self
             .title
             .rsplit_once('.')
@@ -271,7 +305,78 @@ impl Document {
             content,
             stamp: None,
             copy_only: true,
+            whole_paste: None,
         })
+    }
+    fn pristine_composer(&self) -> bool {
+        matches!(&self.content,Content::Composer(c) if c.state==crate::composer::State::default()&&!c.can_undo()&&!c.can_redo())
+    }
+    pub fn can_paste_whole_docx(&self) -> bool {
+        self.ext == "docx" && self.path.is_none() && !self.dirty && self.pristine_composer()
+    }
+    pub fn paste_whole_docx(&mut self, bytes: &[u8]) -> Result<()> {
+        if !self.can_paste_whole_docx() {
+            return Err("Chỉ dán toàn bộ DOCX vào tài liệu mới hoàn toàn trống; không ghi đè tài liệu đang có.".into());
+        }
+        if bytes.len() > (64 << 20) {
+            return Err("DOCX vượt 64 MiB".into());
+        }
+        let imported = Box::new(WordDoc::open(bytes.to_vec())?);
+        let Content::Composer(blank) =
+            std::mem::replace(&mut self.content, Content::Word(imported))
+        else {
+            unreachable!()
+        };
+        self.whole_paste = Some(WholePasteHistory::Applied(blank));
+        self.dirty = true;
+        self.copy_only = true;
+        Ok(())
+    }
+    pub fn can_undo_whole_paste(&self) -> bool {
+        matches!(self.whole_paste, Some(WholePasteHistory::Applied(_)))
+            && matches!(&self.content,Content::Word(w) if !w.can_undo())
+    }
+    pub fn can_redo_whole_paste(&self) -> bool {
+        matches!(self.whole_paste, Some(WholePasteHistory::Undone(_))) && self.pristine_composer()
+    }
+    pub fn undo_whole_paste(&mut self) -> bool {
+        if !self.can_undo_whole_paste() {
+            return false;
+        }
+        let Some(WholePasteHistory::Applied(blank)) = self.whole_paste.take() else {
+            unreachable!()
+        };
+        let Content::Word(word) = std::mem::replace(&mut self.content, Content::Composer(blank))
+        else {
+            unreachable!()
+        };
+        self.whole_paste = Some(WholePasteHistory::Undone(word));
+        self.dirty = self.path.is_some();
+        self.copy_only = self.path.is_some();
+        true
+    }
+    pub fn redo_whole_paste(&mut self) -> bool {
+        if !self.can_redo_whole_paste() {
+            return false;
+        }
+        let Some(WholePasteHistory::Undone(word)) = self.whole_paste.take() else {
+            unreachable!()
+        };
+        let Content::Composer(blank) = std::mem::replace(&mut self.content, Content::Word(word))
+        else {
+            unreachable!()
+        };
+        self.whole_paste = Some(WholePasteHistory::Applied(blank));
+        self.dirty = true;
+        self.copy_only = true;
+        true
+    }
+    pub fn invalidate_whole_redo_if_edited(&mut self) {
+        if matches!(self.whole_paste, Some(WholePasteHistory::Undone(_)))
+            && !self.pristine_composer()
+        {
+            self.whole_paste = None;
+        }
     }
     pub fn pdf_export_limitation(&self) -> Option<&'static str> {
         matches!(&self.content,Content::Word(w) if w.has_complex_embedded_content())

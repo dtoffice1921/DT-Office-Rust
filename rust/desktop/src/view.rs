@@ -1342,6 +1342,10 @@ fn word_paragraph_editor(
             d.insert_temp(Id::new(("grid-test", id, part, idx, 0usize)), widget);
         }
     });
+    if response.response.has_focus() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new(("doc-editor-focus", id)), response.response.id));
+    }
     if response.response.has_focus() || response.response.clicked() {
         let target = response.cursor_range.map(|r| {
             let a = r.primary.ccursor.index;
@@ -2430,6 +2434,10 @@ fn edit_composer_fragment(
             response.response.rect,
         )
     });
+    if response.response.has_focus() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new(("doc-editor-focus", id)), response.response.id));
+    }
     let focused = response.response.clicked() || response.response.has_focus();
     if focused || response.response.changed() {
         doc.active = target;
@@ -2555,6 +2563,10 @@ fn edit_composer_para_instance(
             response.response.rect,
         )
     });
+    if response.response.has_focus() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new(("doc-editor-focus", id)), response.response.id));
+    }
     let focused = response.response.clicked() || response.response.has_focus();
     if focused && doc.active != target {
         doc.active = target;

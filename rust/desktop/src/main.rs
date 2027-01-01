@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod composer;
+mod doc_clipboard;
 mod document;
 mod equation;
 mod ooxml;
@@ -66,6 +67,9 @@ struct Office {
     recent: Vec<PathBuf>,
     side: bool,
     focus: bool,
+    whole_selected: Option<u64>,
+    whole_clipboard: doc_clipboard::WholeClipboard,
+    clip_notice: String,
 }
 impl Office {
     fn init(cc: &eframe::CreationContext<'_>) -> Self {
@@ -117,6 +121,9 @@ impl Office {
             recent: vec![],
             side: true,
             focus: false,
+            whole_selected: None,
+            whole_clipboard: doc_clipboard::WholeClipboard::default(),
+            clip_notice: String::new(),
         };
         o.theme(ctx);
         let mut next_image = false;
@@ -465,6 +472,7 @@ impl Office {
         ctx.set_visuals(v)
     }
     fn new(&mut self, ext: &str) {
+        self.clear_doc_selection();
         self.serial += 1;
         match Document::new(self.serial, ext) {
             Ok(d) => {
@@ -474,7 +482,228 @@ impl Office {
             Err(e) => self.notice = e,
         }
     }
+    fn clear_doc_selection(&mut self) {
+        self.whole_selected = None;
+    }
+    fn surrender_editor_focus(ctx: &Context) {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        ctx.request_repaint();
+    }
+    fn select_whole_document(&mut self, ctx: &Context) {
+        let Some(i) = self.current else {
+            return;
+        };
+        if self.docs[i].ext != "docx" {
+            return;
+        }
+        self.whole_selected = Some(self.docs[i].id);
+        self.clip_notice =
+            "Đã chọn toàn bộ DOCX (kể cả bảng, hình, đầu/chân trang). Cmd/Ctrl+C để sao chép."
+                .into();
+        Self::surrender_editor_focus(ctx);
+    }
+    fn copy_whole_document(&mut self, ctx: &Context) {
+        let Some(i) = self.current else {
+            return;
+        };
+        if self.docs[i].ext != "docx" {
+            return;
+        }
+        match self.whole_clipboard.copy_document(&self.docs[i]){
+            Ok(())=>self.clip_notice="Đã sao chép toàn bộ DOCX. Tạo tài liệu DOCX mới rồi Cmd/Ctrl+V để giữ cấu trúc; ứng dụng khác nhận chữ.".into(),
+            Err(e)=>{
+                self.whole_clipboard.clear_package();
+                // Don't claim to have copied a rich package on failure.
+                if let Ok(text)=self.docs[i].docx_plain_fallback(){
+                    ctx.copy_text(text);
+                    self.clip_notice=format!("Chỉ sao chép phần chữ; chưa giữ cấu trúc qua clipboard: {e}");
+                }else{self.clip_notice=e;}
+            }
+        }
+        Self::surrender_editor_focus(ctx);
+    }
+    fn paste_whole_document(&mut self, ctx: &Context, event: Option<&str>) -> bool {
+        let Some(i) = self.current else {
+            return false;
+        };
+        if self.docs[i].ext != "docx" {
+            return false;
+        }
+        let bytes = if let Some(text) = event {
+            self.whole_clipboard.package_for_paste(text)
+        } else {
+            self.whole_clipboard.current_package()
+        };
+        let Some(bytes) = bytes else {
+            if event.is_none() {
+                self.clip_notice = "Clipboard không có bản sao DOCX toàn bộ còn hợp lệ.".into();
+            }
+            return false;
+        };
+        // Verified whole-document payloads must never fall back to destructive
+        // partial paste in a nonblank DOCX.
+        match self.docs[i].paste_whole_docx(bytes) {
+            Ok(()) => {
+                self.whole_selected = None;
+                self.clip_notice =
+                    "Đã dán toàn bộ DOCX, giữ cấu trúc. Lưu bản sao mới; Cmd/Ctrl+Z hoàn tác."
+                        .into();
+                Self::surrender_editor_focus(ctx);
+            }
+            Err(e) => {
+                self.clip_notice = e;
+            }
+        }
+        true
+    }
+    fn undo_or_redo_whole(&mut self, ctx: &Context, redo: bool) -> bool {
+        let Some(i) = self.current else {
+            return false;
+        };
+        let done = if redo {
+            self.docs[i].redo_whole_paste()
+        } else {
+            self.docs[i].undo_whole_paste()
+        };
+        if done {
+            self.whole_selected = None;
+            self.clip_notice = if redo {
+                "Đã làm lại dán toàn bộ DOCX".into()
+            } else {
+                "Đã hoàn tác dán toàn bộ DOCX; tệp đã lưu không thay đổi".into()
+            };
+            Self::surrender_editor_focus(ctx);
+        }
+        done
+    }
+    // Run before rendering any editor, so a consumed full-document paste
+    // cannot also be inserted as plain text by a focused TextEdit.
+    fn whole_clipboard_shortcuts(&mut self, ctx: &Context) {
+        let Some(i) = self.current else {
+            self.whole_selected = None;
+            return;
+        };
+        self.docs[i].invalidate_whole_redo_if_edited();
+        let id = self.docs[i].id;
+        if self.whole_selected != Some(id) {
+            self.whole_selected = None;
+        }
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
+        }) {
+            self.whole_selected = None;
+        }
+        let focus = ctx.memory(|m| m.focused());
+        let editor = ctx.data(|d| d.get_temp::<Id>(Id::new(("doc-editor-focus", id))));
+        let allowed = self.docs[i].ext == "docx"
+            && (focus.is_none() || focus == editor || self.whole_selected == Some(id));
+        if allowed && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+            self.select_whole_document(ctx);
+        }
+        if self.whole_selected.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.whole_selected = None;
+            self.clip_notice.clear();
+        }
+        let copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy)));
+        let cut = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Cut)));
+        if self.whole_selected == Some(id) && copy {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Copy)));
+            self.copy_whole_document(ctx);
+        } else if copy || cut {
+            // Ordinary Copy/Cut replaces or invalidates our package state.
+            self.whole_clipboard.clear_package();
+        }
+        // No copy of potentially huge external clipboard data unless a
+        // bounded internal packet exists to match. Ordinary paste stays local.
+        let paste = if allowed && self.whole_clipboard.has_package() {
+            let oversized = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e,Event::Paste(s) if s.len()>16*1024*1024))
+            });
+            if oversized {
+                self.whole_clipboard.clear_package();
+                vec![]
+            } else {
+                ctx.input(|i| {
+                    i.events
+                        .iter()
+                        .filter_map(|e| {
+                            if let Event::Paste(s) = e {
+                                Some(s.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            }
+        } else {
+            vec![]
+        };
+        if allowed && !paste.is_empty() {
+            if paste.iter().all(|s| s == &paste[0]) {
+                if self.paste_whole_document(ctx, Some(&paste[0])) {
+                    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Paste(_))));
+                }
+            } else if self.whole_clipboard.current_package().is_some() {
+                // Mixed paste events in one frame cannot establish which
+                // request owns the full package. Do not silently paste text.
+                ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Paste(_))));
+                self.clip_notice = "Nhiều thao tác dán cùng lúc; hãy dán lại từng lần.".into();
+            }
+        }
+        // Ctrl/Cmd-Z reaches cross-model history only when the model's own
+        // undo is exhausted (and vice versa); regular paragraph undo is unchanged.
+        if allowed
+            && self.docs[i].can_redo_whole_paste()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
+        {
+            self.undo_or_redo_whole(ctx, true);
+        } else if allowed
+            && self.docs[i].can_undo_whole_paste()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z))
+        {
+            self.undo_or_redo_whole(ctx, false);
+        }
+        if self.whole_selected == Some(id) {
+            // Whole-file selection is a copy-only operation until structural
+            // deletion/replacement can be made lossless.
+            let mut blocked = false;
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    let destructive = matches!(
+                        e,
+                        Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Ime(_)
+                    ) || matches!(
+                        e,
+                        Event::Key {
+                            key: Key::Backspace | Key::Delete | Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    );
+                    blocked |= destructive;
+                    !destructive
+                })
+            });
+            if blocked {
+                self.clip_notice =
+                    "Vùng chọn toàn DOCX chỉ dùng để sao chép. Bỏ chọn trước khi sửa/xóa nội dung."
+                        .into();
+            }
+        }
+    }
     fn duplicate_word(&mut self) {
+        self.clear_doc_selection();
         let Some(i) = self.current else { return };
         self.serial += 1;
         match self.docs[i].duplicate_imported_word(self.serial) {
@@ -496,6 +725,7 @@ impl Office {
         self.recent.truncate(8);
     }
     fn open(&mut self, path: PathBuf) {
+        self.clear_doc_selection();
         if let Ok(real) = path.canonicalize() {
             if let Some(n) = self
                 .docs
@@ -906,6 +1136,15 @@ impl Office {
                                 ctx.data_mut(|d|d.insert_temp(egui::Id::new("duplicate-word-button"),duplicate.rect));
                                 if duplicate.clicked(){self.duplicate_word();}
                             }
+                            if ext=="docx"{
+                                ui.menu_button("Sao chép",|ui|{
+                                    if ui.button("Chọn toàn bộ DOCX (Cmd/Ctrl+A)").clicked(){self.select_whole_document(ctx);ui.close_menu();}
+                                    if ui.button("Sao chép toàn bộ DOCX").clicked(){self.select_whole_document(ctx);self.copy_whole_document(ctx);ui.close_menu();}
+                                    if ui.button("Dán toàn bộ DOCX vào tài liệu trống").clicked(){self.paste_whole_document(ctx,None);ui.close_menu();}
+                                });
+                                if self.docs[i].can_undo_whole_paste()&&ui.button("Hoàn tác dán DOCX").clicked(){self.undo_or_redo_whole(ctx,false);}
+                                if self.docs[i].can_redo_whole_paste()&&ui.button("Làm lại dán DOCX").clicked(){self.undo_or_redo_whole(ctx,true);}
+                            }
                             if ui.button("Xuất PDF…")
                                 .on_hover_text("Xuất nội dung dạng chữ/bảng cơ bản; chưa giữ bố cục, hình ảnh và biểu đồ Office")
                                 .clicked() {
@@ -940,6 +1179,10 @@ impl Office {
                             if ext != "pdf" { ui.toggle_value(&mut self.focus, "Tập trung"); }
                         }
                     });
+                    if self.whole_selected==Some(self.docs[i].id) {
+                        ui.colored_label(BLUE,"Đang chọn toàn bộ DOCX · chỉ sao chép; Esc để bỏ chọn.");
+                    }
+                    if !self.clip_notice.is_empty(){ui.weak(&self.clip_notice);}
                 });
         }
     }
@@ -981,6 +1224,7 @@ impl eframe::App for Office {
                     self.open(p)
                 }
             }
+            self.whole_clipboard_shortcuts(ctx);
             let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
                 self.save(true)
@@ -1021,13 +1265,14 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α29");
+                        ui.weak("DT Office   /   Rust 2.0 α30");
                     });
                 });
             });
             if let Err(e) = view::document(ctx, d, self.zoom, self.side && !self.focus) {
                 self.notice = e
             }
+            d.invalidate_whole_redo_if_edited();
             if let Content::Composer(c) = &mut d.content {
                 if std::mem::take(&mut c.request_picture) && self.picker.is_none() {
                     self.picker = Some(Picker::image(self.directory.clone(), d.id));
@@ -1096,6 +1341,9 @@ mod duplicate_docx_tests {
             recent: vec![],
             side: false,
             focus: false,
+            whole_selected: None,
+            whole_clipboard: doc_clipboard::WholeClipboard::default(),
+            clip_notice: String::new(),
         };
         let ctx = Context::default();
         let mut fonts = FontDefinitions::default();
@@ -1175,5 +1423,285 @@ mod duplicate_docx_tests {
         app.export_pdf();
         assert!(app.picker.is_none() && app.notice.contains("không tạo PDF thiếu nội dung"));
         assert_eq!(fs::read(path).unwrap(), original);
+    }
+}
+
+#[cfg(test)]
+mod whole_clipboard_tests {
+    use super::*;
+    use std::fs;
+    const EXAM: &[u8] = include_bytes!("../tests/data/exam-synthetic.docx");
+    fn mock_app(doc: Document, dir: &std::path::Path) -> Office {
+        Office {
+            docs: vec![doc],
+            current: Some(0),
+            serial: 310,
+            night: false,
+            zoom: 0.65,
+            picker: None,
+            startup_dialog: None,
+            startup_image: false,
+            exporting_pdf: false,
+            directory: dir.into(),
+            close: None,
+            quitting: false,
+            notice: String::new(),
+            art: None,
+            recent: vec![],
+            side: false,
+            focus: false,
+            whole_selected: None,
+            whole_clipboard: doc_clipboard::WholeClipboard::mock(),
+            clip_notice: String::new(),
+        }
+    }
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+    fn context() -> Context {
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(
+            FontFamily::Name("strong".into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        ctx
+    }
+    fn frame(app: &mut Office, ctx: &Context, events: Vec<Event>) {
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 850.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.whole_clipboard_shortcuts(ctx);
+                app.chrome(ctx);
+                if let Some(i) = app.current {
+                    view::document(ctx, &mut app.docs[i], app.zoom, true).unwrap();
+                    app.docs[i].invalidate_whole_redo_if_edited();
+                }
+            },
+        );
+        assert!(!out.shapes.is_empty());
+    }
+    #[test]
+    fn whole_doc_keyboard_copy_paste_keeps_unsaved_snapshot_and_undo_after_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("exam.docx");
+        fs::write(&source, EXAM).unwrap();
+        let mut doc = Document::open(310, &source).unwrap();
+        let Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        let idx = w.parts[0]
+            .paragraphs
+            .iter()
+            .position(|p| p.plain().starts_with("DÒNG THÂN BÀI SAU HỘP"))
+            .unwrap();
+        let hp = w
+            .parts
+            .iter()
+            .position(|part| {
+                part.paragraphs
+                    .iter()
+                    .any(|p| p.plain() == "PHẦN B – ĐẦU TRANG ĐẦU RIÊNG")
+            })
+            .unwrap();
+        w.edit_paragraph(
+            0,
+            idx,
+            "DÒNG THÂN BÀI SAU HỘP: COPY TOÀN BỘ".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        w.edit_paragraph(hp, 0, "PHẦN B – HEADER COPY TOÀN BỘ".into(), None, None)
+            .unwrap();
+        doc.dirty = true;
+        let expected = doc.docx_snapshot().unwrap();
+        let mut app = mock_app(doc, dir.path());
+        let ctx = context();
+        frame(&mut app, &ctx, vec![]);
+        let widget = Id::new(("word-paragraph", 310u64, 0usize, idx, false));
+        ctx.memory_mut(|m| m.request_focus(widget));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![key(Key::A, Modifiers::COMMAND)]);
+        assert_eq!(app.whole_selected, Some(310));
+        frame(&mut app, &ctx, vec![Event::Cut]);
+        assert_eq!(app.docs[0].docx_snapshot().unwrap(), expected);
+        frame(&mut app, &ctx, vec![Event::Copy]);
+        let plain = app.whole_clipboard.mock_text();
+        assert!(plain.contains("COPY TOÀN BỘ"));
+        let Content::Word(w) = &mut app.docs[0].content else {
+            panic!()
+        };
+        w.edit_paragraph(0, idx, "Thay đổi SAU khi sao chép".into(), None, None)
+            .unwrap();
+        fs::remove_file(&source).unwrap();
+        app.new("docx");
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Paste(plain.clone())]);
+        assert_eq!(app.current, Some(1));
+        let pasted = &app.docs[1];
+        assert!(
+            pasted.dirty
+                && pasted.copy_only
+                && pasted.path.is_none()
+                && pasted.can_undo_whole_paste()
+        );
+        assert_eq!(pasted.docx_snapshot().unwrap(), expected);
+        let Content::Word(w) = &pasted.content else {
+            panic!()
+        };
+        assert!(w.body_text().contains("COPY TOÀN BỘ"));
+        assert!(!w.body_text().contains("Thay đổi SAU"));
+        let saved = dir.path().join("paste.docx");
+        app.docs[1].save(&saved).unwrap();
+        assert_eq!(fs::read(&saved).unwrap(), expected);
+        frame(&mut app, &ctx, vec![key(Key::Z, Modifiers::COMMAND)]);
+        assert!(
+            matches!(app.docs[1].content, Content::Composer(_))
+                && app.docs[1].can_redo_whole_paste()
+                && app.docs[1].copy_only
+        );
+        assert!(app.docs[1].save(&saved).is_err());
+        assert_eq!(fs::read(&saved).unwrap(), expected);
+        frame(
+            &mut app,
+            &ctx,
+            vec![key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)],
+        );
+        assert_eq!(app.docs[1].docx_snapshot().unwrap(), expected);
+        let Content::Word(w) = &mut app.docs[1].content else {
+            panic!()
+        };
+        w.edit_paragraph(0, idx, "Chỉ sửa ở tài liệu đích".into(), None, None)
+            .unwrap();
+        frame(&mut app, &ctx, vec![key(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(
+            app.docs[1].docx_snapshot().unwrap(),
+            expected,
+            "first undo uses Word history"
+        );
+        frame(&mut app, &ctx, vec![key(Key::Z, Modifiers::COMMAND)]);
+        assert!(matches!(app.docs[1].content, Content::Composer(_)));
+        frame(
+            &mut app,
+            &ctx,
+            vec![key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)],
+        );
+        assert_eq!(app.docs[1].docx_snapshot().unwrap(), expected);
+        let Content::Word(w) = &app.docs[0].content else {
+            panic!()
+        };
+        assert!(w.body_text().contains("Thay đổi SAU khi sao chép"));
+        assert!(!w.body_text().contains("Chỉ sửa ở tài liệu đích"));
+        assert_eq!(fs::read(&saved).unwrap(), expected);
+        if let Some(out) = std::env::var_os("DT_DOC_CLIP_SMOKE_DIR") {
+            let out = std::path::PathBuf::from(out);
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("clipboard-source.docx"), EXAM).unwrap();
+            fs::write(out.join("clipboard-snapshot.docx"), &expected).unwrap();
+            fs::copy(&saved, out.join("clipboard-pasted.docx")).unwrap();
+        }
+    }
+    #[test]
+    fn rich_paste_refuses_nonblank_dest_and_external_same_text_pastes_normally() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("exam.docx");
+        fs::write(&src, EXAM).unwrap();
+        let mut app = mock_app(Document::open(310, &src).unwrap(), dir.path());
+        let ctx = context();
+        frame(&mut app, &ctx, vec![]);
+        app.select_whole_document(&ctx);
+        frame(&mut app, &ctx, vec![Event::Copy]);
+        let plain = app.whole_clipboard.mock_text();
+        app.new("docx");
+        let id = app.docs[1].id;
+        let Content::Composer(c) = &mut app.docs[1].content else {
+            panic!()
+        };
+        c.edit_text(c.active, "Nội dung đích phải giữ".into());
+        app.docs[1].dirty = true;
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|m| {
+            m.request_focus(Id::new((
+                "compose_text",
+                id,
+                composer::Target::Paragraph(0),
+            )))
+        });
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Paste(plain.clone())]);
+        let Content::Composer(c) = &app.docs[1].content else {
+            panic!()
+        };
+        assert_eq!(c.body_text(), "Nội dung đích phải giữ");
+        assert!(app.clip_notice.contains("tài liệu mới hoàn toàn trống"));
+        app.new("docx");
+        let id = app.docs[2].id;
+        app.whole_clipboard.mock_external_copy(plain.clone());
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|m| {
+            m.request_focus(Id::new((
+                "compose_text",
+                id,
+                composer::Target::Paragraph(0),
+            )))
+        });
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Paste(plain)]);
+        let Content::Composer(c) = &app.docs[2].content else {
+            panic!("stale package applied")
+        };
+        assert!(
+            c.body_text().contains("BÀI THỰC HÀNH VẬT LÍ"),
+            "plain fallback not pasted"
+        );
+        assert_eq!(fs::read(src).unwrap(), EXAM);
+    }
+    #[test]
+    fn composer_snapshot_and_nondefault_blank_layout_are_guarded() {
+        let mut src = Document::new(312, "docx").unwrap();
+        let Content::Composer(c) = &mut src.content else {
+            panic!()
+        };
+        c.edit_text(c.active, "Văn bản mới có định dạng".into());
+        c.select_header();
+        c.edit_text(c.active, "Đầu trang mới".into());
+        let bytes = src.docx_snapshot().unwrap();
+        let mut target = Document::new(313, "docx").unwrap();
+        let Content::Composer(c) = &mut target.content else {
+            panic!()
+        };
+        c.set_layout(composer::Paper::A5, true, 720);
+        assert!(!target.can_paste_whole_docx());
+        assert!(target.paste_whole_docx(&bytes).is_err());
+        let mut target = Document::new(314, "docx").unwrap();
+        target.paste_whole_docx(&bytes).unwrap();
+        assert_eq!(target.docx_snapshot().unwrap(), bytes);
+    }
+    #[test]
+    fn edit_after_undo_clears_whole_paste_redo() {
+        let mut d = Document::new(311, "docx").unwrap();
+        d.paste_whole_docx(EXAM).unwrap();
+        assert!(d.undo_whole_paste());
+        assert!(!d.dirty && d.can_paste_whole_docx());
+        let Content::Composer(c) = &mut d.content else {
+            panic!()
+        };
+        c.edit_text(c.active, "Nội dung mới".into());
+        d.invalidate_whole_redo_if_edited();
+        assert!(!d.redo_whole_paste());
+        assert!(!d.can_redo_whole_paste());
+        assert!(!d.can_paste_whole_docx());
     }
 }
