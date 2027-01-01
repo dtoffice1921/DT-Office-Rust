@@ -251,6 +251,17 @@ impl Document {
         tmp.persist_noclobber(path).map_err(err)?;
         Ok(())
     }
+    pub fn insert_picture(&mut self, path: &Path) -> Result<()> {
+        let Content::Composer(c) = &mut self.content else {
+            return Err("Chèn ảnh chỉ hỗ trợ tài liệu DOCX mới".into());
+        };
+        let pic = crate::picture::Picture::read(path)?;
+        if !c.insert_picture(pic) {
+            return Err("Tài liệu vượt giới hạn ảnh hoặc số khối".into());
+        }
+        self.dirty = true;
+        Ok(())
+    }
     pub fn save(&mut self, path: &Path) -> Result<()> {
         if matches!(self.content, Content::Pdf(_)) {
             return Err("Tài liệu PDF ở chế độ chỉ đọc".into());

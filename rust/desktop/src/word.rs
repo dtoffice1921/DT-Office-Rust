@@ -178,6 +178,7 @@ pub struct Paragraph {
     pub runs: Vec<Run>,
     pub equation_tokens: Vec<String>,
     pub has_equation: bool,
+    pub has_picture: bool,
 }
 impl Paragraph {
     pub fn plain(&self) -> String {
@@ -304,6 +305,12 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             && grandparent == Some("p")
                             && !matches!(key.as_str(), "rPr" | "t"))
                     {
+                        paragraphs[p].protected = true;
+                    }
+                }
+                if word && matches!(local.as_str(), "drawing" | "pict") {
+                    if let Some(&p) = stack.last() {
+                        paragraphs[p].has_picture = true;
                         paragraphs[p].protected = true;
                     }
                 }
@@ -510,6 +517,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             runs: vec![],
                             equation_tokens: vec![],
                             has_equation: false,
+                            has_picture: false,
                         });
                         if !empty {
                             stack.push(i);
@@ -1066,7 +1074,8 @@ impl WordDoc {
                     return Err("Số đoạn Word thay đổi không mong muốn".into());
                 }
                 for (after, before) in checked.paragraphs.iter().zip(&part.paragraphs) {
-                    if after.has_equation != before.has_equation
+                    if after.has_picture != before.has_picture
+                        || after.has_equation != before.has_equation
                         || after.equation_tokens != before.equation_tokens
                         || after.runs.len() != before.runs.len()
                         || after

@@ -8,6 +8,7 @@ pub enum Pick {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub struct Picker {
     pub save: bool,
+    pub image_target: Option<u64>,
     dir: PathBuf,
     input: String,
     list: Vec<(bool, PathBuf)>,
@@ -18,11 +19,18 @@ impl Picker {
     pub fn new(save: bool, dir: PathBuf, name: String) -> Self {
         let mut p = Self {
             save,
+            image_target: None,
             dir,
             input: name,
             list: vec![],
             error: String::new(),
         };
+        p.refresh();
+        p
+    }
+    pub fn image(dir: PathBuf, document: u64) -> Self {
+        let mut p = Self::new(false, dir, String::new());
+        p.image_target = Some(document);
         p.refresh();
         p
     }
@@ -37,7 +45,13 @@ impl Picker {
                         continue;
                     }
                     let folder = path.is_dir();
-                    if folder || FORMATS.contains(&extension(&path).as_str()) {
+                    if folder
+                        || if self.image_target.is_some() {
+                            matches!(extension(&path).as_str(), "png" | "jpg" | "jpeg")
+                        } else {
+                            FORMATS.contains(&extension(&path).as_str())
+                        }
+                    {
                         self.list.push((folder, path))
                     }
                 }
@@ -51,7 +65,9 @@ impl Picker {
         let mut change = None;
         let dlg = egui::Modal::new("files".into()).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 80.).min(600.));
-            ui.heading(if self.save {
+            ui.heading(if self.image_target.is_some() {
+                "Chèn ảnh PNG/JPEG"
+            } else if self.save {
                 "Lưu tài liệu"
             } else {
                 "Mở tài liệu"
@@ -147,18 +163,34 @@ impl Picker {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub struct Picker {
     pub save: bool,
+    pub image_target: Option<u64>,
     dir: PathBuf,
     name: String,
 }
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Picker {
     pub fn new(save: bool, dir: PathBuf, name: String) -> Self {
-        Self { save, dir, name }
+        Self {
+            save,
+            image_target: None,
+            dir,
+            name,
+        }
+    }
+    pub fn image(dir: PathBuf, document: u64) -> Self {
+        Self {
+            save: false,
+            image_target: Some(document),
+            dir,
+            name: String::new(),
+        }
     }
     pub fn show(&mut self, _ctx: &Context) -> Option<Pick> {
         // eframe calls this on the application’s main UI thread.
         let mut dialog = rfd::FileDialog::new()
-            .set_title(if self.save {
+            .set_title(if self.image_target.is_some() {
+                "Chèn ảnh PNG/JPEG"
+            } else if self.save {
                 "Lưu tài liệu"
             } else {
                 "Mở tài liệu"
@@ -171,6 +203,10 @@ impl Picker {
                 dialog = dialog.add_filter(ext.to_uppercase(), &[ext.as_str()]);
             }
             dialog.save_file().map(|p| ensure_extension(p, &ext))
+        } else if self.image_target.is_some() {
+            dialog
+                .add_filter("Ảnh PNG / JPEG", &["png", "jpg", "jpeg"])
+                .pick_file()
         } else {
             dialog.add_filter("Tài liệu DT Office", FORMATS).pick_file()
         };

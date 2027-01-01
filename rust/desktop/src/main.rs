@@ -6,6 +6,7 @@ mod ooxml;
 mod pdf;
 mod pdf_export;
 mod picker;
+mod picture;
 mod view;
 mod word;
 use document::{Content, Document};
@@ -53,6 +54,7 @@ struct Office {
     zoom: f32,
     picker: Option<Picker>,
     startup_dialog: Option<bool>,
+    startup_image: bool,
     exporting_pdf: bool,
     directory: PathBuf,
     close: Option<usize>,
@@ -103,6 +105,7 @@ impl Office {
             zoom: 1.,
             picker: None,
             startup_dialog: None,
+            startup_image: false,
             exporting_pdf: false,
             directory: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             close: None,
@@ -114,8 +117,22 @@ impl Office {
             focus: false,
         };
         o.theme(ctx);
+        let mut next_image = false;
         for path in std::env::args_os().skip(1) {
-            if path == "--open-dialog" {
+            if next_image {
+                next_image = false;
+                if let Some(i) = o.current {
+                    if let Err(e) = o.docs[i].insert_picture(&PathBuf::from(path)) {
+                        o.notice = e;
+                    }
+                }
+            } else if path == "--image-preview" {
+                o.new("docx");
+                next_image = true;
+            } else if path == "--image-dialog" {
+                o.new("docx");
+                o.startup_image = true;
+            } else if path == "--open-dialog" {
                 o.startup_dialog = Some(false);
             } else if path == "--new-docx" {
                 o.new("docx");
@@ -342,10 +359,17 @@ impl Office {
         if let Some(p) = &mut self.picker {
             if let Some(event) = p.show(ctx) {
                 let save = p.save;
+                let image_target = p.image_target;
                 let exporting_pdf = std::mem::take(&mut self.exporting_pdf);
                 self.picker = None;
                 if let Pick::Path(path) = event {
-                    if save && exporting_pdf {
+                    if let Some(target) = image_target {
+                        if let Some(d) = self.docs.iter_mut().find(|d| d.id == target) {
+                            if let Err(e) = d.insert_picture(&path) {
+                                self.notice = e;
+                            }
+                        }
+                    } else if save && exporting_pdf {
                         self.export_pdf_to(path)
                     } else if save {
                         self.save_to(path)
@@ -659,6 +683,16 @@ impl Office {
 }
 impl eframe::App for Office {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.startup_image {
+            if ctx.input(|i| i.time) > 1.0 {
+                self.startup_image = false;
+                if let Some(i) = self.current {
+                    self.picker = Some(Picker::image(self.directory.clone(), self.docs[i].id));
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
         if self.startup_dialog.is_some() {
             if ctx.input(|i| i.time) > 1.0 {
                 if self.startup_dialog.take() == Some(true) {
@@ -724,12 +758,17 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α8");
+                        ui.weak("DT Office   /   Rust 2.0 α9");
                     });
                 });
             });
             if let Err(e) = view::document(ctx, d, self.zoom, self.side && !self.focus) {
                 self.notice = e
+            }
+            if let Content::Composer(c) = &mut d.content {
+                if std::mem::take(&mut c.request_picture) && self.picker.is_none() {
+                    self.picker = Some(Picker::image(self.directory.clone(), d.id));
+                }
             }
         } else {
             let bg = ctx.style().visuals.extreme_bg_color;

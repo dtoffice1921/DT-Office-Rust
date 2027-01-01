@@ -316,12 +316,14 @@ pub enum Block {
     Paragraph(Para),
     Table(Table),
     Equation(String),
+    Picture(crate::picture::Picture),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Paragraph(usize),
     Cell(usize, usize),
     Equation(usize),
+    Picture(usize),
     Header,
     Footer,
 }
@@ -374,7 +376,7 @@ impl State {
                 Block::Table(t) => t.cells.get(j),
                 _ => None,
             },
-            Target::Equation(_) => None,
+            Target::Equation(_) | Target::Picture(_) => None,
             Target::Header => self.header.as_ref(),
             Target::Footer => self.footer.as_ref(),
         }
@@ -389,7 +391,7 @@ impl State {
                 Block::Table(t) => t.cells.get_mut(j),
                 _ => None,
             },
-            Target::Equation(_) => None,
+            Target::Equation(_) | Target::Picture(_) => None,
             Target::Header => self.header.as_mut(),
             Target::Footer => self.footer.as_mut(),
         }
@@ -404,6 +406,7 @@ impl State {
                 Block::Paragraph(_) => out.push(Target::Paragraph(i)),
                 Block::Table(t) => out.extend((0..t.cells.len()).map(|j| Target::Cell(i, j))),
                 Block::Equation(_) => out.push(Target::Equation(i)),
+                Block::Picture(_) => out.push(Target::Picture(i)),
             }
         }
         if self.footer.is_some() {
@@ -414,8 +417,21 @@ impl State {
     fn valid_target(&self, target: Target) -> bool {
         match target {
             Target::Equation(i) => matches!(self.blocks.get(i), Some(Block::Equation(_))),
+            Target::Picture(i) => matches!(self.blocks.get(i), Some(Block::Picture(_))),
             _ => self.para(target).is_some(),
         }
+    }
+    fn media_mem(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter_map(|b| {
+                if let Block::Picture(p) = b {
+                    Some(p.mem())
+                } else {
+                    None
+                }
+            })
+            .sum()
     }
     fn mem(&self) -> usize {
         self.blocks.len() * 64
@@ -446,6 +462,8 @@ pub struct Composer {
     pub state: State,
     pub active: Target,
     pub selection: Option<Range<usize>>,
+    pub request_picture: bool,
+    pub picture_textures: HashMap<usize, (std::sync::Arc<Vec<u8>>, eframe::egui::TextureHandle)>,
     pub ribbon: usize,
     pub rows: usize,
     pub cols: usize,
@@ -458,6 +476,8 @@ impl Default for Composer {
             state: State::default(),
             active: Target::Paragraph(0),
             selection: None,
+            request_picture: false,
+            picture_textures: HashMap::new(),
             ribbon: 0,
             rows: 2,
             cols: 2,
@@ -480,14 +500,17 @@ impl Composer {
     }
     fn push(stack: &mut Vec<State>, s: State) {
         stack.push(s);
-        while stack.len() > 32 || stack.iter().map(State::mem).sum::<usize>() > 16 * 1024 * 1024 {
+        while stack.len() > 32
+            || stack.iter().map(|s| s.mem() + s.media_mem()).sum::<usize>() > 64 * 1024 * 1024
+        {
             stack.remove(0);
         }
     }
     pub fn change(&mut self, action: impl FnOnce(&mut State)) -> bool {
         let old = self.state.clone();
         action(&mut self.state);
-        if self.state.mem() > MAX_BYTES {
+        if self.state.mem() > MAX_BYTES || self.state.media_mem() > crate::picture::MAX_MEDIA_BYTES
+        {
             self.state = old;
             return false;
         }
@@ -594,7 +617,10 @@ impl Composer {
     }
     fn insert_index(&self) -> usize {
         match self.active {
-            Target::Paragraph(i) | Target::Cell(i, _) | Target::Equation(i) => i + 1,
+            Target::Paragraph(i)
+            | Target::Cell(i, _)
+            | Target::Equation(i)
+            | Target::Picture(i) => i + 1,
             _ => self.state.blocks.len(),
         }
         .min(self.state.blocks.len())
@@ -669,9 +695,31 @@ impl Composer {
             }
         })
     }
+    pub fn insert_picture(&mut self, pic: crate::picture::Picture) -> bool {
+        if self.state.blocks.len() >= MAX_BLOCKS {
+            return false;
+        }
+        let i = self.insert_index();
+        let changed = self.change(|s| s.blocks.insert(i, Block::Picture(pic)));
+        if changed {
+            self.active = Target::Picture(i);
+            self.selection = None;
+        }
+        changed
+    }
+    pub fn picture_width(&mut self, i: usize, width: u32) -> bool {
+        self.change(|s| {
+            if let Some(Block::Picture(p)) = s.blocks.get_mut(i) {
+                p.width_twips = width.clamp(120, 14400);
+            }
+        })
+    }
     pub fn delete_block(&mut self) -> bool {
         let i = match self.active {
-            Target::Paragraph(i) | Target::Cell(i, _) | Target::Equation(i) => i,
+            Target::Paragraph(i)
+            | Target::Cell(i, _)
+            | Target::Equation(i)
+            | Target::Picture(i) => i,
             _ => return false,
         };
         let changed = self.change(|s| {
@@ -717,6 +765,7 @@ impl Composer {
             .map(|b| match b {
                 Block::Paragraph(p) => p.text.clone(),
                 Block::Equation(source) => crate::equation::linear(source),
+                Block::Picture(pic) => format!("[Ảnh: {}]", pic.name),
                 Block::Table(t) => t
                     .cells
                     .chunks(t.cols)
@@ -734,22 +783,38 @@ impl Composer {
     }
     pub fn save(&self, out: &mut File) -> Result<()> {
         let s = &self.state;
-        if s.mem() > MAX_BYTES || s.blocks.is_empty() || s.blocks.len() > MAX_BLOCKS {
+        if s.mem() > MAX_BYTES
+            || s.media_mem() > crate::picture::MAX_MEDIA_BYTES
+            || s.blocks.is_empty()
+            || s.blocks.len() > MAX_BLOCKS
+        {
             return Err("Tài liệu mới vượt giới hạn Alpha".into());
         }
         let mut body = String::new();
         let (w, h) = s.width_height();
         let width = w.saturating_sub(s.margin * 2);
-        for block in &s.blocks {
+        let mut rels = String::new();
+        let mut types = String::new();
+        let mut media = HashMap::new();
+        for (index, block) in s.blocks.iter().enumerate() {
             match block {
                 Block::Paragraph(p) => body.push_str(&paragraphs(p)?),
                 Block::Equation(source) => body.push_str(&crate::equation::paragraph(source)?),
+                Block::Picture(pic) => {
+                    let n = index + 1;
+                    let filename = format!("dtimage{n}.{}", pic.extension);
+                    body.push_str(&pic.drawing(n, width, h.saturating_sub(s.margin * 2)));
+                    rels.push_str(&format!(r#"<Relationship Id="rIdDTImage{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{filename}"/>"#));
+                    types.push_str(&format!(
+                        r#"<Override PartName="/word/media/{filename}" ContentType="{}"/>"#,
+                        pic.mime()
+                    ));
+                    media.insert(format!("word/media/{filename}"), pic.bytes.clone());
+                }
                 Block::Table(t) => body.push_str(&table(t, width)?),
             }
         }
         let mut section = String::from("<w:sectPr>");
-        let mut rels = String::new();
-        let mut types = String::new();
         let mut changes = HashMap::new();
         for (kind, para, extra) in [
             ("header", s.header.as_ref(), false),
@@ -804,7 +869,7 @@ impl Composer {
                 ooxml::read(&mut z, part)?.replace("</Types>", &(types + "</Types>")),
             );
         }
-        ooxml::write(bytes, changes, out)
+        ooxml::write_with_media(bytes, changes, media, out)
     }
 }
 fn xml_char(c: char) -> bool {
@@ -919,6 +984,156 @@ fn table(t: &Table, width: u32) -> Result<String> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek};
+    #[test]
+    fn picture_gui_request_embed_save_and_preserve() {
+        use eframe::egui::{self, Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("synthetic.png");
+        let jpg = dir.path().join("synthetic.jpg");
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_fn(160, 80, |x, y| {
+            if x < 80 {
+                Rgba([16, 90, 210, 255])
+            } else {
+                Rgba([210, 90, (y * 3) as u8, 255])
+            }
+        }));
+        image.save_with_format(&png, ImageFormat::Png).unwrap();
+        DynamicImage::ImageRgb8(image.to_rgb8())
+            .save_with_format(&jpg, ImageFormat::Jpeg)
+            .unwrap();
+        let original_png = std::fs::read(&png).unwrap();
+        let original_jpg = std::fs::read(&jpg).unwrap();
+        let path = dir.path().join("picture.docx");
+        let mut doc = crate::document::Document::new(11, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.edit_text(Target::Paragraph(0), "Ảnh thử".into());
+        c.ribbon = 1;
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024., 768.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 1., true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        render(&mut doc, RawInput::default());
+        render(&mut doc, RawInput::default());
+        let button = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("pic-insert", 11u64))))
+            .unwrap()
+            .center();
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::PointerMoved(button)],
+                ..Default::default()
+            },
+        );
+        for pressed in [true, false] {
+            render(
+                &mut doc,
+                RawInput {
+                    events: vec![Event::PointerButton {
+                        pos: button,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(std::mem::take(&mut c.request_picture));
+        // Simulate the path returned by the file panel; the OS panel itself
+        // is opened separately in packaged macOS smoke.
+        doc.insert_picture(&png).unwrap();
+        doc.insert_picture(&jpg).unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.picture_width(1, 2880)); // 2 inches, ratio 2:1
+        assert!(c.picture_width(2, 1440));
+        render(&mut doc, RawInput::default());
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(c.picture_textures.len(), 2);
+        if let Some(folder) = std::env::var_os("DT_PICTURE_SMOKE_DIR") {
+            let folder = std::path::PathBuf::from(folder);
+            std::fs::copy(&png, folder.join("synthetic.png")).unwrap();
+            std::fs::copy(&jpg, folder.join("synthetic.jpg")).unwrap();
+        }
+        std::fs::remove_file(&png).unwrap();
+        std::fs::remove_file(&jpg).unwrap();
+        doc.save(&path).unwrap();
+        if let Some(folder) = std::env::var_os("DT_PICTURE_SMOKE_DIR") {
+            std::fs::copy(&path, std::path::PathBuf::from(folder).join("picture.docx")).unwrap();
+        }
+        let mut z = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut b = vec![];
+        z.by_name("word/media/dtimage2.png")
+            .unwrap()
+            .read_to_end(&mut b)
+            .unwrap();
+        assert_eq!(b, original_png);
+        b.clear();
+        z.by_name("word/media/dtimage3.jpg")
+            .unwrap()
+            .read_to_end(&mut b)
+            .unwrap();
+        assert_eq!(b, original_jpg);
+        let xml = ooxml::read(&mut z, "word/document.xml").unwrap();
+        assert!(xml.contains(r#"cx="1828800" cy="914400""#));
+        assert!(xml.contains(r#"cx="914400" cy="457200""#));
+        drop(z);
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.undo());
+        assert!(c.redo());
+        let mut opened = crate::document::Document::open(12, &path).unwrap();
+        let crate::document::Content::Word(w) = &mut opened.content else {
+            panic!()
+        };
+        assert!(w.parts[0].paragraphs[1].has_picture && !w.parts[0].paragraphs[1].editable());
+        assert!(w.parts[0].paragraphs[2].has_picture && !w.parts[0].paragraphs[2].editable());
+        w.edit_run(0, 0, 0, "Ảnh mới".into()).unwrap();
+        opened.dirty = true;
+        let edited = dir.path().join("edited.docx");
+        opened.save(&edited).unwrap();
+        let mut a = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut b = ZipArchive::new(std::fs::File::open(&edited).unwrap()).unwrap();
+        assert_eq!(a.len(), b.len());
+        for i in 0..a.len() {
+            let mut x = a.by_index(i).unwrap();
+            let mut y = b.by_index(i).unwrap();
+            assert_eq!(x.name().unwrap(), y.name().unwrap());
+            let mut p = vec![];
+            let mut q = vec![];
+            x.read_to_end(&mut p).unwrap();
+            y.read_to_end(&mut q).unwrap();
+            if x.name().unwrap().as_ref() == "word/document.xml" {
+                assert_eq!(
+                    q,
+                    String::from_utf8(p)
+                        .unwrap()
+                        .replacen("Ảnh thử", "Ảnh mới", 1)
+                        .into_bytes()
+                );
+            } else {
+                assert_eq!(p, q);
+            }
+        }
+    }
     #[test]
     fn equation_gui_insert_edit_save_and_preserve() {
         use eframe::egui::{

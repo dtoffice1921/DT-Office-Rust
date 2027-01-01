@@ -482,7 +482,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             for idx in start..end{
                 let p=&word.parts[part_index].paragraphs[idx];
                 let location=p.location.clone();let plain=p.plain();let editable=p.editable();let hits=word.search_hit==Some((part_index,idx));
-                let runs=p.runs.len();let has_equation=p.has_equation;let tokens=p.equation_tokens.join(" · ");
+                let runs=p.runs.len();let has_equation=p.has_equation;let has_picture=p.has_picture;let tokens=p.equation_tokens.join(" · ");
                 ui.push_id((id,part_index,idx),|ui|{
                     ui.group(|ui|{
                         ui.set_width(ui.available_width());ui.horizontal_wrapped(|ui|{
@@ -491,6 +491,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                         });
                         if locked||!editable{
                             ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
+                            if has_picture{ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");}
                             if has_equation {ui.label("Công thức Equation · giữ nguyên");if !tokens.is_empty(){ui.weak(format!("Ký hiệu gốc (không phải bố cục): {tokens}"));}}
                         }else{
                             if runs>1{ui.label(RichText::new(plain).size(15.*zoom));ui.weak("Các mảnh chữ/định dạng gốc:");}
@@ -664,6 +665,9 @@ fn word_cell_paragraph(
         if !plain.is_empty() {
             ui.label(RichText::new(plain).size(14. * zoom));
         }
+        if p.has_picture {
+            ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");
+        }
         if p.has_equation {
             ui.label("Equation · giữ nguyên");
             if !p.equation_tokens.is_empty() {
@@ -717,11 +721,12 @@ fn composer_view(
             let redo=ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z));
             if redo{*dirty|=doc.redo();}else if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z)){*dirty|=doc.undo();}
             ui.separator();
-            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Equation(n)=>format!("Công thức {}",n+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang".into()};
+            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Equation(n)=>format!("Công thức {}",n+1),Target::Picture(n)=>format!("Ảnh {}",n+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang".into()};
             ui.weak(format!("Đang định dạng: {active}"));
         });
         ui.separator();
         match doc.ribbon {
+            0 if matches!(doc.active,Target::Picture(_))=>{ui.weak("Chỉnh kích thước ảnh trong khối ảnh; định dạng chữ không áp dụng cho ảnh.");}
             0 if matches!(doc.active,Target::Equation(_))=>{ui.weak("Chỉnh nội dung Equation trong ô công thức; định dạng chữ thường không áp dụng cho Equation.");}
             0 => {
                 let before=doc.format();let mut f=before;let mut clear=false;
@@ -753,6 +758,10 @@ fn composer_view(
                     #[cfg(test)]
                     ctx.data_mut(|d|d.insert_temp(Id::new(("eq-insert",id)),eq_button.rect));
                     if eq_button.clicked(){*dirty|=doc.insert_equation();}
+                    let pic_button=ui.button("Chèn ảnh");
+                    #[cfg(test)]
+                    ctx.data_mut(|d|d.insert_temp(Id::new(("pic-insert",id)),pic_button.rect));
+                    if pic_button.clicked(){doc.request_picture=true;}
                     ui.separator();ui.label("Bảng:");
                     ui.add(DragValue::new(&mut doc.rows).range(1..=20).suffix(" hàng"));
                     ui.add(DragValue::new(&mut doc.cols).range(1..=12).suffix(" cột"));
@@ -762,9 +771,9 @@ fn composer_view(
                     if ui.button("Chân trang").clicked(){*dirty|=doc.select_footer();}
                     if ui.add(Button::new("Số trang").selected(doc.state.page_number)).clicked(){*dirty|=doc.toggle_page_number();}
                     ui.separator();
-                    if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)|Target::Equation(_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn, bảng hoặc công thức đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
+                    if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)|Target::Equation(_)|Target::Picture(_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn, bảng, ảnh hoặc công thức đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
                 });
-                ui.weak("Chèn thật vào DOCX: bảng, công thức Equation, đầu/chân trang và trường PAGE.");
+                ui.weak("Chèn thật vào DOCX: bảng, ảnh PNG/JPEG, Equation, đầu/chân trang và PAGE.");
             }
             _ => {
                 let mut paper=doc.state.paper;let mut landscape=doc.state.landscape;let mut margin=doc.state.margin;
@@ -816,14 +825,18 @@ fn composer_view(
                                     );
                                     ui.separator();
                                 }
+                                doc.picture_textures.retain(|i,(bytes,_)|matches!(doc.state.blocks.get(*i),Some(Block::Picture(p)) if std::sync::Arc::ptr_eq(bytes,&p.rgba)));
                                 let blocks = doc.state.blocks.len();
                                 for i in 0..blocks {
+                                    if matches!(&doc.state.blocks[i],Block::Picture(_)){
+                                        edit_picture_block(ui,doc,id,i,zoom,dirty);continue;
+                                    }
                                     if matches!(&doc.state.blocks[i], Block::Equation(_)) {
                                         edit_equation_block(ui, doc, id, i, zoom, dirty);
                                         continue;
                                     }
                                     let table = match &doc.state.blocks[i] {
-                                        Block::Paragraph(_) | Block::Equation(_) => None,
+                                        Block::Paragraph(_) | Block::Equation(_) | Block::Picture(_) => None,
                                         Block::Table(t) => Some((t.rows, t.cols)),
                                     };
                                     if let Some((rows, cols)) = table {
@@ -912,6 +925,102 @@ fn composer_view(
             });
         });
 }
+fn edit_picture_block(
+    ui: &mut Ui,
+    doc: &mut crate::composer::Composer,
+    id: u64,
+    index: usize,
+    zoom: f32,
+    dirty: &mut bool,
+) {
+    use crate::composer::{Block, Target};
+    let Block::Picture(p) = &doc.state.blocks[index] else {
+        return;
+    };
+    let pic = p.clone();
+    let (w, h) = doc.state.paper.size();
+    let (w, h) = if doc.state.landscape { (h, w) } else { (w, h) };
+    let (w, h) = pic.dimensions(
+        w.saturating_sub(doc.state.margin * 2),
+        h.saturating_sub(doc.state.margin * 2),
+    );
+    let texture = doc
+        .picture_textures
+        .entry(index)
+        .or_insert_with(|| {
+            let t = ui.ctx().load_texture(
+                format!("doc-image-{id}-{index}"),
+                ColorImage::from_rgba_unmultiplied(pic.preview_size, &pic.rgba),
+                TextureOptions::LINEAR,
+            );
+            (pic.rgba.clone(), t)
+        })
+        .1
+        .id();
+    let target = Target::Picture(index);
+    Frame::new()
+        .stroke(Stroke::new(
+            1.0_f32,
+            if doc.active == target {
+                BLUE
+            } else {
+                Color32::GRAY
+            },
+        ))
+        .inner_margin(7)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Ảnh · {} · {} × {} px",
+                            pic.name, pic.pixels.0, pic.pixels.1
+                        ))
+                        .small(),
+                    );
+                    if ui.button("Chọn ảnh").clicked() {
+                        doc.active = target;
+                        doc.selection = None;
+                    }
+                    let mut cm = pic.width_twips as f32 * 2.54 / 1440.;
+                    if ui
+                        .add(
+                            DragValue::new(&mut cm)
+                                .range(0.2..=25.)
+                                .speed(0.1)
+                                .suffix(" cm"),
+                        )
+                        .changed()
+                    {
+                        *dirty |= doc.picture_width(index, (cm * 1440. / 2.54).round() as u32);
+                        doc.active = target;
+                        doc.selection = None;
+                    }
+                });
+                let width = (w as f32 / 20. * 1.35 * zoom)
+                    .min(ui.available_width())
+                    .max(8.);
+                let height = (width * h as f32 / w as f32).max(1.);
+                let scale = (400. / height).min(1.);
+                if ui
+                    .add(
+                        Image::new((texture, vec2(width * scale, height * scale)))
+                            .sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    doc.active = target;
+                    doc.selection = None;
+                }
+                ui.weak(format!(
+                    "Kích thước lưu: {:.2} × {:.2} cm · giữ nguyên byte ảnh",
+                    w as f32 * 2.54 / 1440.,
+                    h as f32 * 2.54 / 1440.
+                ));
+            });
+        });
+}
+
 fn edit_equation_block(
     ui: &mut Ui,
     doc: &mut crate::composer::Composer,

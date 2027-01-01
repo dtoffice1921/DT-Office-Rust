@@ -675,11 +675,12 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dt-office"
-version = "2.0.0-alpha.8"
+version = "2.0.0-alpha.9"
 dependencies = [
  "csv",
  "eframe",
  "hayro",
+ "image",
  "ironcalc",
  "krilla",
  "quick-xml 0.38.4",
@@ -1539,6 +1540,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

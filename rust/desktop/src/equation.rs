@@ -1,6 +1,6 @@
 //! Bounded, deliberately small math-expression grammar. The result is genuine
 //! Office Math (OMML), never a rendered image or an embedded LaTeX string.
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Ui};
 use quick_xml::escape::escape;
 type Result<T> = std::result::Result<T, String>;
 const LIMIT: usize = 4096;
@@ -240,62 +240,201 @@ pub fn linear(source: &str) -> String {
         .map(|n| linear_seq(&n))
         .unwrap_or_else(|_| source.into())
 }
-// Approximate structural preview; the Word document retains the actual OMML.
-pub fn preview(ui: &mut Ui, nodes: &[Node], size: f32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 1.;
-        let mut text = String::new();
-        for node in nodes {
-            if let Node::Text(s) = node {
-                text.push_str(s);
-                continue;
-            }
-            if !text.is_empty() {
-                ui.label(RichText::new(std::mem::take(&mut text)).size(size));
-            }
-            match node {
-                Node::Text(_) => {}
-                Node::Group(v) => preview(ui, v, size),
-                Node::Fraction(a, b) => {
-                    ui.vertical_centered(|ui| {
-                        preview(ui, a, size * 0.85);
-                        let width = ui.min_rect().width().max(16.);
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
-                        ui.painter().line_segment(
-                            [r.left_center(), r.right_center()],
-                            egui::Stroke::new(1.0_f32, ui.visuals().text_color()),
-                        );
-                        preview(ui, b, size * 0.85);
-                    });
-                }
-                Node::Root(v) => {
-                    ui.label(RichText::new("√").size(size * 1.3));
-                    preview(ui, v, size);
-                }
-                Node::Script { base, sub, sup } => {
-                    preview(ui, std::slice::from_ref(base.as_ref()), size);
-                    ui.vertical(|ui| {
-                        if let Some(v) = sup {
-                            preview(ui, v, size * 0.68);
-                        } else {
-                            ui.add_space(size * 0.68);
-                        }
-                        if let Some(v) = sub {
-                            preview(ui, v, size * 0.68);
-                        }
-                    });
-                }
-            }
+// Measured boxes with a common baseline. Paint numerator/denominator and line
+// in the same measured box, rather than laying a full-width UI separator.
+enum Mark {
+    Text(egui::Vec2, std::sync::Arc<egui::Galley>),
+    Line(egui::Vec2, egui::Vec2),
+}
+struct MathBox {
+    w: f32,
+    h: f32,
+    base: f32,
+    marks: Vec<Mark>,
+}
+impl MathBox {
+    fn add(&mut self, child: MathBox, x: f32, y: f32) {
+        let delta = egui::vec2(x, y);
+        for m in child.marks {
+            self.marks.push(match m {
+                Mark::Text(p, g) => Mark::Text(p + delta, g),
+                Mark::Line(a, b) => Mark::Line(a + delta, b + delta),
+            });
+        }
+    }
+}
+fn text_box(ui: &Ui, text: String, size: f32) -> MathBox {
+    let g = ui.fonts(|f| {
+        f.layout_no_wrap(
+            text,
+            egui::FontId::proportional(size),
+            ui.visuals().text_color(),
+        )
+    });
+    let s = g.size();
+    MathBox {
+        w: s.x,
+        h: s.y,
+        base: s.y * 0.78,
+        marks: vec![Mark::Text(egui::Vec2::ZERO, g)],
+    }
+}
+fn seq_box(ui: &Ui, nodes: &[Node], size: f32) -> MathBox {
+    let mut children = vec![];
+    let mut text = String::new();
+    for n in nodes {
+        if let Node::Text(s) = n {
+            text.push_str(s);
+            continue;
         }
         if !text.is_empty() {
-            ui.label(RichText::new(text).size(size));
+            children.push(text_box(ui, std::mem::take(&mut text), size));
         }
-    });
+        children.push(node_box(ui, n, size));
+    }
+    if !text.is_empty() {
+        children.push(text_box(ui, text, size));
+    }
+    let base = children.iter().map(|b| b.base).fold(0., f32::max);
+    let below = children.iter().map(|b| b.h - b.base).fold(0., f32::max);
+    let mut result = MathBox {
+        w: 0.,
+        h: base + below,
+        base,
+        marks: vec![],
+    };
+    for child in children {
+        let x = result.w;
+        let y = base - child.base;
+        result.w += child.w;
+        result.add(child, x, y);
+    }
+    result
+}
+fn node_box(ui: &Ui, n: &Node, size: f32) -> MathBox {
+    match n {
+        Node::Text(s) => text_box(ui, s.clone(), size),
+        Node::Group(v) => seq_box(ui, v, size),
+        Node::Fraction(a, b) => {
+            let num = seq_box(ui, a, size * 0.85);
+            let den = seq_box(ui, b, size * 0.85);
+            let w = num.w.max(den.w) + 8.;
+            let line = num.h + 3.;
+            let h = line + 3. + den.h;
+            let mut out = MathBox {
+                w,
+                h,
+                base: (line + size * 0.25).min(h),
+                marks: vec![Mark::Line(egui::vec2(0., line), egui::vec2(w, line))],
+            };
+            let x = (w - num.w) / 2.;
+            out.add(num, x, 0.);
+            let x = (w - den.w) / 2.;
+            out.add(den, x, line + 3.);
+            out
+        }
+        Node::Root(v) => {
+            let child = seq_box(ui, v, size);
+            let radical = text_box(ui, "√".into(), size * 1.3);
+            let x = radical.w;
+            let base = (child.base + 3.).max(radical.base);
+            let h = (base + child.h - child.base).max(base + radical.h - radical.base);
+            let mut out = MathBox {
+                w: x + child.w + 2.,
+                h,
+                base,
+                marks: vec![],
+            };
+            let y = base - child.base;
+            out.marks.push(Mark::Line(
+                egui::vec2(x, y - 2.),
+                egui::vec2(x + child.w + 2., y - 2.),
+            ));
+            let ry = base - radical.base;
+            out.add(radical, 0., ry);
+            out.add(child, x, y);
+            out
+        }
+        Node::Script { base, sub, sup } => {
+            let b = node_box(ui, base, size);
+            let a = sup.as_ref().map(|v| seq_box(ui, v, size * 0.67));
+            let z = sub.as_ref().map(|v| seq_box(ui, v, size * 0.67));
+            let above = a.as_ref().map_or(0., |x| x.h);
+            let below = z.as_ref().map_or(0., |x| x.h);
+            let b_y = (above - b.base * 0.4).max(0.);
+            let base = b_y + b.base;
+            let width = b.w
+                + a.as_ref()
+                    .map_or(0., |x| x.w)
+                    .max(z.as_ref().map_or(0., |x| x.w));
+            let h = (b_y + b.h).max(base + below);
+            let mut out = MathBox {
+                w: width,
+                h,
+                base,
+                marks: vec![],
+            };
+            let x = b.w;
+            out.add(b, 0., b_y);
+            if let Some(v) = a {
+                let y = (base - size * 0.55 - v.h).max(0.);
+                out.add(v, x, y);
+            }
+            if let Some(v) = z {
+                out.add(v, x, base);
+            }
+            out
+        }
+    }
+}
+pub fn preview(ui: &mut Ui, nodes: &[Node], size: f32) {
+    let b = seq_box(ui, nodes, size.max(4.));
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(b.w.max(1.), b.h.max(1.)), egui::Sense::hover());
+    let color = ui.visuals().text_color();
+    for m in b.marks {
+        match m {
+            Mark::Text(p, g) => ui.painter().galley(rect.min + p, g, color),
+            Mark::Line(a, b) => {
+                ui.painter().line_segment(
+                    [rect.min + a, rect.min + b],
+                    egui::Stroke::new(1.0_f32, color),
+                );
+            }
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn measured_fraction_line_stays_within_formula_box() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let nodes = parse(r"v_{0}^{2}=\frac{2s}{\sqrt{t^{2}}}").unwrap();
+                let b = seq_box(ui, &nodes, 18.);
+                assert!(b.w > 0. && b.w < 300. && b.h > 18. && b.h < 150.);
+                assert!(b.base > 0. && b.base <= b.h);
+                for m in &b.marks {
+                    match m {
+                        Mark::Line(a, z) => {
+                            assert!(a.x >= 0. && z.x <= b.w + 0.1 && a.y >= 0. && z.y <= b.h + 0.1);
+                        }
+                        Mark::Text(p, g) => {
+                            assert!(
+                                p.x >= -0.1
+                                    && p.y >= -0.1
+                                    && p.x + g.size().x <= b.w + 0.1
+                                    && p.y + g.size().y <= b.h + 0.1
+                            );
+                        }
+                    }
+                }
+                preview(ui, &nodes, 18.);
+            });
+        });
+    }
     #[test]
     fn nested_structure_and_escaping() {
         let x = paragraph(r"v_{0}^{2}=\frac{2s}{\sqrt{t^{2}}}<3").unwrap();

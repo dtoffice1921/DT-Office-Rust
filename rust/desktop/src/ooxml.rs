@@ -207,14 +207,23 @@ impl Package {
 
 pub(crate) fn write(
     bytes: &[u8],
+    changes: HashMap<String, String>,
+    out: &mut std::fs::File,
+) -> Result<()> {
+    write_with_media(bytes, changes, HashMap::new(), out)
+}
+pub(crate) fn write_with_media(
+    bytes: &[u8],
     mut changes: HashMap<String, String>,
+    mut media: HashMap<String, std::sync::Arc<Vec<u8>>>,
     out: &mut std::fs::File,
 ) -> Result<()> {
     let mut z = ZipArchive::new(Cursor::new(bytes)).map_err(err)?;
     let mut w = ZipWriter::new(out);
     for i in 0..z.len() {
         let f = z.by_index(i).map_err(err)?;
-        if !changes.contains_key(f.name().map_err(err)?.as_ref()) {
+        let name = f.name().map_err(err)?;
+        if !changes.contains_key(name.as_ref()) && !media.contains_key(name.as_ref()) {
             w.raw_copy_file(f).map_err(err)?
         }
     }
@@ -225,6 +234,13 @@ pub(crate) fn write(
             .map_err(err)?;
         w.write_all(changes.remove(&name).unwrap().as_bytes())
             .map_err(err)?;
+    }
+    let mut names: Vec<_> = media.keys().cloned().collect();
+    names.sort();
+    for name in names {
+        w.start_file(&name, SimpleFileOptions::default())
+            .map_err(err)?;
+        w.write_all(&media.remove(&name).unwrap()).map_err(err)?;
     }
     w.finish().map_err(err)?;
     Ok(())

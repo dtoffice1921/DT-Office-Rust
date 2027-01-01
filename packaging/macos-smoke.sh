@@ -144,3 +144,9 @@ DT_EQUATION_SMOKE_OUTPUT="$work/equation.docx" cargo +stable test --locked --man
 python3 packaging/equation-docx-check.py "$work/equation.docx"
 run_case equation_saved "$work/equation.docx"
 run_case equation_composer --equation-docx-preview
+mkdir -p "$work/picture"
+DT_PICTURE_SMOKE_DIR="$work/picture" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::picture_gui_request_embed_save_and_preserve -- --nocapture
+python3 packaging/picture-docx-check.py "$work/picture"
+run_case picture_saved "$work/picture/picture.docx"
+run_case picture_composer --image-preview "$work/picture/synthetic.png"
+run_case native_image --image-dialog
