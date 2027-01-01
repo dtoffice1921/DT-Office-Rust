@@ -174,6 +174,220 @@ pub struct DirectStyle {
     pub half_points: Option<u16>,
     pub color: Option<[u8; 3]>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleKind {
+    Bold,
+    Italic,
+    Underline,
+    Size,
+    Color,
+}
+impl StyleKind {
+    fn index(self) -> usize {
+        match self {
+            Self::Bold => 0,
+            Self::Italic => 1,
+            Self::Underline => 2,
+            Self::Size => 3,
+            Self::Color => 4,
+        }
+    }
+    fn rank(self) -> usize {
+        match self {
+            Self::Bold => rpr_rank("b"),
+            Self::Italic => rpr_rank("i"),
+            Self::Underline => rpr_rank("u"),
+            Self::Size => rpr_rank("sz"),
+            Self::Color => rpr_rank("color"),
+        }
+    }
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "b" => Self::Bold,
+            "i" => Self::Italic,
+            "u" => Self::Underline,
+            "sz" => Self::Size,
+            "color" => Self::Color,
+            _ => return None,
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleEdit {
+    Bold(bool),
+    Italic(bool),
+    Underline(bool),
+    Size(u16),
+    Color([u8; 3]),
+}
+impl StyleEdit {
+    pub fn kind(self) -> StyleKind {
+        match self {
+            Self::Bold(_) => StyleKind::Bold,
+            Self::Italic(_) => StyleKind::Italic,
+            Self::Underline(_) => StyleKind::Underline,
+            Self::Size(_) => StyleKind::Size,
+            Self::Color(_) => StyleKind::Color,
+        }
+    }
+    fn apply(self, style: &mut DirectStyle) {
+        match self {
+            Self::Bold(v) => style.bold = v,
+            Self::Italic(v) => style.italic = v,
+            Self::Underline(v) => style.underline = v,
+            Self::Size(v) => style.half_points = Some(v),
+            Self::Color(v) => style.color = Some(v),
+        }
+    }
+    fn matches(self, style: DirectStyle) -> bool {
+        let mut after = style;
+        self.apply(&mut after);
+        after == style
+    }
+    fn xml(self, ns: &str) -> String {
+        let (name, value) = match self {
+            Self::Bold(v) => ("b", if v { "1" } else { "0" }.into()),
+            Self::Italic(v) => ("i", if v { "1" } else { "0" }.into()),
+            Self::Underline(v) => ("u", if v { "single" } else { "none" }.into()),
+            Self::Size(v) => ("sz", v.to_string()),
+            Self::Color([r, g, b]) => ("color", format!("{r:02X}{g:02X}{b:02X}")),
+        };
+        // The local prefix is bound to the actual run namespace. No reliance
+        // on arbitrary document prefixes or default attribute namespaces.
+        format!(r#"<dtw:{name} xmlns:dtw="{ns}" dtw:val="{value}"/>"#)
+    }
+}
+// Insert new direct properties before their customary OOXML successors,
+// preserving the existing order and bytes of every unrelated property.
+fn rpr_rank(name: &str) -> usize {
+    [
+        "rStyle",
+        "rFonts",
+        "b",
+        "bCs",
+        "i",
+        "iCs",
+        "caps",
+        "smallCaps",
+        "strike",
+        "dstrike",
+        "outline",
+        "shadow",
+        "emboss",
+        "imprint",
+        "noProof",
+        "snapToGrid",
+        "vanish",
+        "webHidden",
+        "color",
+        "spacing",
+        "w",
+        "kern",
+        "position",
+        "sz",
+        "szCs",
+        "highlight",
+        "u",
+        "effect",
+        "bdr",
+        "shd",
+        "fitText",
+        "vertAlign",
+        "rtl",
+        "cs",
+        "em",
+        "lang",
+        "eastAsianLayout",
+        "specVanish",
+        "oMath",
+        "rPrChange",
+    ]
+    .iter()
+    .position(|&v| v == name)
+    .unwrap_or(usize::MAX)
+}
+type StyleOverrides = [Option<StyleEdit>; 5];
+#[derive(Debug)]
+struct RprAnchor {
+    opening: Range<usize>,
+    name: String,
+    empty: bool,
+}
+#[derive(Debug)]
+struct StyleAnchor {
+    ns: &'static str,
+    run_end: usize,
+    first_text: usize,
+    rpr: Option<RprAnchor>,
+    rpr_children: Vec<(usize, usize)>,
+    rpr_close: Option<usize>,
+    properties: [Option<Range<usize>>; 5],
+    blocked: [bool; 5],
+    valid: bool,
+}
+impl StyleAnchor {
+    fn patches(
+        &self,
+        source: &str,
+        overrides: &StyleOverrides,
+    ) -> Result<Vec<(Range<usize>, String)>> {
+        if !self.valid {
+            return Err("Cấu trúc run không hỗ trợ định dạng an toàn".into());
+        }
+        let mut patches = vec![];
+        let mut missing = vec![];
+        for (i, v) in overrides.iter().enumerate() {
+            if let Some(edit) = v {
+                if self.blocked[i] || edit.kind().index() != i {
+                    return Err("Thuộc tính định dạng phức tạp; giữ nguyên".into());
+                }
+                let xml = edit.xml(self.ns);
+                if let Some(range) = &self.properties[i] {
+                    patches.push((range.clone(), xml));
+                } else {
+                    missing.push((edit.kind().rank(), xml));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            missing.sort_by_key(|(rank, _)| *rank);
+            let insert = missing
+                .iter()
+                .map(|(_, xml)| xml.as_str())
+                .collect::<String>();
+            if let Some(rpr) = &self.rpr {
+                if rpr.empty {
+                    let tag = source
+                        .get(rpr.opening.clone())
+                        .ok_or("Thẻ rPr không hợp lệ")?;
+                    let start = tag.strip_suffix("/>").ok_or("Thẻ rPr rỗng không hợp lệ")?;
+                    patches.push((
+                        rpr.opening.clone(),
+                        format!("{start}>{insert}</{}>", rpr.name),
+                    ));
+                } else {
+                    let close = self.rpr_close.ok_or("Thẻ rPr chưa đóng")?;
+                    let mut inserts = std::collections::BTreeMap::<usize, String>::new();
+                    for (rank, xml) in missing {
+                        let pos = self
+                            .rpr_children
+                            .iter()
+                            .find(|(r, _)| *r > rank)
+                            .map_or(close, |(_, pos)| *pos);
+                        inserts.entry(pos).or_default().push_str(&xml);
+                    }
+                    patches.extend(inserts.into_iter().map(|(pos, value)| (pos..pos, value)));
+                }
+            } else {
+                patches.push((
+                    self.run_end..self.run_end,
+                    format!(r#"<dtw:rPr xmlns:dtw="{}">{insert}</dtw:rPr>"#, self.ns),
+                ));
+            }
+        }
+        Ok(patches)
+    }
+}
 #[derive(Debug)]
 pub struct Run {
     tag: Range<usize>,
@@ -181,6 +395,9 @@ pub struct Run {
     original: String,
     pub text: String,
     pub style: DirectStyle,
+    original_style: DirectStyle,
+    overrides: StyleOverrides,
+    style_anchor: Option<StyleAnchor>,
     space: Option<String>,
 }
 #[derive(Debug)]
@@ -378,6 +595,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
     let mut structural_nodes = 0usize;
     let mut active_text: Option<TextSpan> = None;
     let mut run_style = DirectStyle::default();
+    let mut style_anchor: Option<StyleAnchor> = None;
     let mut math_text: Option<(usize, usize, usize)> = None;
     let mut field_depth = 0usize;
     let mut ambiguous_field = false;
@@ -390,6 +608,15 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
             return Err("Tiền tố XML Word chưa khai báo".into());
         }
         let word = is_word(&ns);
+        let word_ns = match &ns {
+            ResolveResult::Bound(n) if n.as_ref() == W_STRICT => {
+                Some(std::str::from_utf8(W_STRICT).unwrap())
+            }
+            ResolveResult::Bound(n) if n.as_ref() == W_NS => {
+                Some(std::str::from_utf8(W_NS).unwrap())
+            }
+            _ => None,
+        };
         let math = matches!(ns,ResolveResult::Bound(n) if n.as_ref()==b"http://schemas.openxmlformats.org/officeDocument/2006/math"||n.as_ref()==b"http://purl.oclc.org/ooxml/officeDocument/math");
         let empty = matches!(&event, Event::Empty(_));
         let end = r.buffer_position() as usize;
@@ -403,6 +630,58 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                 };
                 if key == "r" && path.last().is_some_and(|v| v == "p") {
                     run_style = DirectStyle::default();
+                    style_anchor = if !empty {
+                        stack.last().map(|&p| StyleAnchor {
+                            ns: word_ns.expect("Word run namespace"),
+                            run_end: end,
+                            first_text: paragraphs[p].runs.len(),
+                            rpr: None,
+                            rpr_children: vec![],
+                            rpr_close: None,
+                            properties: std::array::from_fn(|_| None),
+                            blocked: [false; 5],
+                            valid: true,
+                        })
+                    } else {
+                        None
+                    };
+                }
+                if key == "rPr"
+                    && path.len() >= 2
+                    && path[path.len() - 1] == "r"
+                    && path[path.len() - 2] == "p"
+                {
+                    if let Some(anchor) = style_anchor.as_mut() {
+                        if anchor.rpr.is_some()
+                            || word_ns != Some(anchor.ns)
+                            || stack
+                                .last()
+                                .is_some_and(|&p| paragraphs[p].runs.len() != anchor.first_text)
+                        {
+                            anchor.valid = false;
+                        } else {
+                            anchor.rpr = Some(RprAnchor {
+                                opening: start..end,
+                                name: String::from_utf8_lossy(e.name().as_ref()).into_owned(),
+                                empty,
+                            });
+                        }
+                    }
+                }
+                if path.len() >= 3
+                    && path[path.len() - 1] == "rPr"
+                    && path[path.len() - 2] == "r"
+                    && path[path.len() - 3] == "p"
+                {
+                    if let Some(anchor) = style_anchor.as_mut() {
+                        if anchor.rpr_children.len() < 256 {
+                            anchor
+                                .rpr_children
+                                .push((if word { rpr_rank(&local) } else { usize::MAX }, start));
+                        } else {
+                            anchor.valid = false;
+                        }
+                    }
                 }
                 if word
                     && path.len() >= 3
@@ -410,6 +689,32 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                     && path[path.len() - 2] == "r"
                     && path[path.len() - 3] == "p"
                 {
+                    if let (Some(anchor), Some(kind)) =
+                        (style_anchor.as_mut(), StyleKind::from_name(&local))
+                    {
+                        let i = kind.index();
+                        // Only replace an empty, unambiguous property with no
+                        // additional attributes. All other rPr bytes remain.
+                        let simple_attrs = e.attributes().all(|a| {
+                            a.is_ok_and(|a| {
+                                let key=a.key.as_ref();
+                                // Namespace declarations on this empty leaf
+                                // have no scope outside it and may be replaced.
+                                if key==b"xmlns"||key.starts_with(b"xmlns:"){return true;}
+                                let (ans, local) = r.resolve_attribute(a.key);
+                                matches!(&ans,ResolveResult::Bound(n) if n.as_ref()==anchor.ns.as_bytes()) && local.as_ref() == b"val"
+                            })
+                        });
+                        if !empty
+                            || !simple_attrs
+                            || anchor.properties[i].is_some()
+                            || word_ns != Some(anchor.ns)
+                        {
+                            anchor.blocked[i] = true;
+                        } else {
+                            anchor.properties[i] = Some(start..end);
+                        }
+                    }
                     let enabled = |value: Option<String>| {
                         !value
                             .as_deref()
@@ -770,11 +1075,33 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     original: decoded.clone(),
                                     text: decoded,
                                     style: t.style,
+                                    original_style: t.style,
+                                    overrides: [None; 5],
+                                    style_anchor: None,
                                     space: t.space,
                                 });
                                 if p.runs.len() > 128 {
                                     p.protected = true;
                                 }
+                            }
+                        }
+                    }
+                    "rPr"
+                        if path.len() >= 2
+                            && path[path.len() - 1] == "r"
+                            && path[path.len() - 2] == "p" =>
+                    {
+                        if let Some(anchor) = style_anchor.as_mut() {
+                            anchor.rpr_close = Some(start);
+                        }
+                    }
+                    "r" if path.last().is_some_and(|v| v == "p") => {
+                        if let (Some(&p), Some(anchor)) = (stack.last(), style_anchor.take()) {
+                            // Multiple w:t nodes in one physical run share rPr;
+                            // do not change only one node's apparent format.
+                            if anchor.valid && paragraphs[p].runs.len() == anchor.first_text + 1 {
+                                let index = anchor.first_text;
+                                paragraphs[p].runs[index].style_anchor = Some(anchor);
                             }
                         }
                     }
@@ -824,11 +1151,21 @@ impl Part {
         let mut patches: Vec<(Range<usize>, String)> = vec![];
         for p in &self.paragraphs {
             for r in &p.runs {
-                if r.text == r.original {
+                if r.text == r.original && r.overrides.iter().all(Option::is_none) {
                     continue;
                 }
                 if locked || !p.editable() {
                     return Err("Đoạn phức tạp hoặc được bảo vệ không thể thay đổi".into());
+                }
+                if r.overrides.iter().any(Option::is_some) {
+                    let anchor = r
+                        .style_anchor
+                        .as_ref()
+                        .ok_or("Run định dạng không có vùng XML an toàn")?;
+                    patches.extend(anchor.patches(&self.original, &r.overrides)?);
+                }
+                if r.text == r.original {
+                    continue;
                 }
                 if !r.text.chars().all(xml_char) {
                     return Err(
@@ -861,7 +1198,7 @@ impl Part {
         if patches.is_empty() {
             return Ok(None);
         }
-        patches.sort_by_key(|(span, _)| span.start);
+        patches.sort_by_key(|(span, _)| (span.start, span.end));
         let mut out = String::new();
         let mut pos = 0;
         for (span, value) in patches {
@@ -890,6 +1227,7 @@ struct TextChange {
     run: usize,
     before: String,
     after: String,
+    styles: Option<(StyleOverrides, StyleOverrides)>,
 }
 impl TextChange {
     fn size(&self) -> usize {
@@ -906,6 +1244,7 @@ pub struct WordDoc {
     pub table_page: usize,
     pub show_sections: bool,
     pub show_runs: bool,
+    pub format_target: Option<(usize, usize, Range<usize>, bool)>,
     section_parts: HashMap<String, usize>,
     pub query: String,
     pub replacement: String,
@@ -1020,6 +1359,7 @@ impl WordDoc {
             table_page: 0,
             show_sections: false,
             show_runs: false,
+            format_target: None,
             section_parts,
             query: String::new(),
             replacement: String::new(),
@@ -1072,15 +1412,24 @@ impl WordDoc {
             run,
             before: r.text.clone(),
             after,
+            styles: None,
         }))
     }
     fn apply_changes(&mut self, changes: &[TextChange], forward: bool) {
         for c in changes {
-            self.parts[c.part].paragraphs[c.paragraph].runs[c.run].text = if forward {
+            let run = &mut self.parts[c.part].paragraphs[c.paragraph].runs[c.run];
+            run.text = if forward {
                 c.after.clone()
             } else {
                 c.before.clone()
             };
+            if let Some((before, after)) = c.styles {
+                run.overrides = if forward { after } else { before };
+                run.style = run.original_style;
+                for edit in run.overrides.iter().flatten() {
+                    edit.apply(&mut run.style);
+                }
+            }
         }
     }
     fn push_history(stack: &mut Vec<Vec<TextChange>>, changes: Vec<TextChange>) {
@@ -1138,6 +1487,93 @@ impl WordDoc {
         self.redo.clear();
         Ok(true)
     }
+    pub fn style_runs(
+        &self,
+        part: usize,
+        paragraph: usize,
+        range: Range<usize>,
+        kind: StyleKind,
+    ) -> Result<Vec<usize>> {
+        if self.locked_reason.is_some() {
+            return Err("Tài liệu được bảo vệ".into());
+        }
+        let p = self
+            .parts
+            .get(part)
+            .and_then(|p| p.paragraphs.get(paragraph))
+            .ok_or("Không còn đoạn")?;
+        if !p.continuous_editable() || range.is_empty() {
+            return Err("Chọn chữ trong đoạn có thể sửa".into());
+        }
+        let mut offset = 0;
+        let mut selected = vec![];
+        for (i, run) in p.runs.iter().enumerate() {
+            let end = offset + run.text.chars().count();
+            if offset < end && offset < range.end && range.start < end {
+                if range.start > offset || range.end < end {
+                    return Err("Chọn trọn các mảnh định dạng; chưa tách run một phần".into());
+                }
+                if run
+                    .style_anchor
+                    .as_ref()
+                    .is_none_or(|a| a.blocked[kind.index()])
+                {
+                    return Err("Run/thuộc tính phức tạp; không thay đổi dữ liệu".into());
+                }
+                selected.push(i);
+            }
+            offset = end;
+        }
+        if selected.is_empty() || range.end > offset {
+            return Err("Vùng chọn không hợp lệ".into());
+        }
+        Ok(selected)
+    }
+    pub fn format_range(
+        &mut self,
+        part: usize,
+        paragraph: usize,
+        range: Range<usize>,
+        edit: StyleEdit,
+    ) -> Result<bool> {
+        if matches!(edit,StyleEdit::Size(n) if !(16..=144).contains(&n)) {
+            return Err("Cỡ chữ ngoài khoảng 8–72 pt".into());
+        }
+        let selected = self.style_runs(part, paragraph, range, edit.kind())?;
+        let p = &self.parts[part].paragraphs[paragraph];
+        let mut changes = vec![];
+        for i in selected {
+            let run = &p.runs[i];
+            let anchor = run.style_anchor.as_ref().unwrap();
+            let mut after = run.overrides;
+            let k = edit.kind().index();
+            // Restoring a property that was explicit in the original retains
+            // its exact source XML. Absent properties require explicit off.
+            after[k] = if anchor.properties[k].is_some() && edit.matches(run.original_style) {
+                None
+            } else {
+                Some(edit)
+            };
+            if after != run.overrides {
+                anchor.patches(&self.parts[part].original, &after)?;
+                changes.push(TextChange {
+                    part,
+                    paragraph,
+                    run: i,
+                    before: run.text.clone(),
+                    after: run.text.clone(),
+                    styles: Some((run.overrides, after)),
+                });
+            }
+        }
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        self.apply_changes(&changes, true);
+        Self::push_history(&mut self.undo, changes);
+        self.redo.clear();
+        Ok(true)
+    }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -1149,6 +1585,7 @@ impl WordDoc {
             return false;
         };
         self.apply_changes(&edits, false);
+        self.format_target = None;
         Self::push_history(&mut self.redo, edits);
         true
     }
@@ -1157,6 +1594,7 @@ impl WordDoc {
             return false;
         };
         self.apply_changes(&edits, true);
+        self.format_target = None;
         Self::push_history(&mut self.undo, edits);
         true
     }
@@ -1437,6 +1875,316 @@ mod tests {
             .iter_mut()
             .find(|p| p.plain() == text)
             .unwrap()
+    }
+    #[test]
+    fn direct_format_whole_runs_preserves_other_xml_and_undo_with_text() {
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let first = "Tiêu đề".chars().count();
+        let len = w.parts[0].paragraphs[0].plain().chars().count();
+        assert!(
+            !w.format_range(0, 0, 0..first, StyleEdit::Bold(true))
+                .unwrap()
+        );
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(
+            w.format_range(0, 0, 0..len, StyleEdit::Underline(true))
+                .unwrap()
+        );
+        assert!(
+            w.format_range(0, 0, 0..first, StyleEdit::Bold(false))
+                .unwrap()
+        );
+        assert!(
+            w.format_range(0, 0, first..len, StyleEdit::Size(36))
+                .unwrap()
+        );
+        assert!(
+            w.format_range(0, 0, first..len, StyleEdit::Color([0x12, 0x34, 0x56]))
+                .unwrap()
+        );
+        assert!(w.edit_run(0, 0, 0, "Tiêu đề mới".into()).unwrap());
+        let saved = save(&w).unwrap();
+        let actual = member(&saved, MAIN);
+        let expected = DOC
+            .replace(
+                "<q:rPr><q:b/></q:rPr>",
+                &format!(
+                    "<q:rPr>{}{}</q:rPr>",
+                    StyleEdit::Bold(false).xml(std::str::from_utf8(W_NS).unwrap()),
+                    StyleEdit::Underline(true).xml(std::str::from_utf8(W_NS).unwrap())
+                ),
+            )
+            .replace(
+                "<q:rPr><q:i/></q:rPr>",
+                &format!(
+                    "<q:rPr><q:i/>{}{}{}</q:rPr>",
+                    StyleEdit::Color([0x12, 0x34, 0x56]).xml(std::str::from_utf8(W_NS).unwrap()),
+                    StyleEdit::Size(36).xml(std::str::from_utf8(W_NS).unwrap()),
+                    StyleEdit::Underline(true).xml(std::str::from_utf8(W_NS).unwrap())
+                ),
+            )
+            .replace("<q:t>Tiêu đề</q:t>", "<q:t>Tiêu đề mới</q:t>");
+        assert_eq!(actual, expected);
+        let mut reopened = WordDoc::open(saved.clone()).unwrap();
+        let runs = &reopened.parts[0].paragraphs[0].runs;
+        assert!(!runs[0].style.bold && runs[0].style.underline);
+        assert!(runs[1].style.italic && runs[1].style.underline);
+        assert_eq!(runs[1].style.half_points, Some(36));
+        assert_eq!(runs[1].style.color, Some([0x12, 0x34, 0x56]));
+        // A property generated with a local namespace can be formatted again.
+        assert!(
+            reopened
+                .format_range(
+                    0,
+                    0,
+                    0.."Tiêu đề mới".chars().count(),
+                    StyleEdit::Bold(true)
+                )
+                .unwrap()
+        );
+        assert!(
+            WordDoc::open(save(&reopened).unwrap()).unwrap().parts[0].paragraphs[0].runs[0]
+                .style
+                .bold
+        );
+        let archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        for name in archive
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .filter(|n| n != MAIN)
+        {
+            assert_eq!(member(&bytes, &name), member(&saved, &name));
+        }
+        for _ in 0..5 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(&w).unwrap(), bytes);
+        for _ in 0..5 {
+            assert!(w.redo());
+        }
+        assert_eq!(member(&save(&w).unwrap(), MAIN), actual);
+    }
+    #[test]
+    fn style_format_absent_and_empty_rpr_strict_and_default_namespaces() {
+        let doc = r#"<document xmlns="http://purl.oclc.org/ooxml/wordprocessingml/main"><body><p><r><t>Alpha</t></r><r><rPr/><t>Beta</t></r></p><sectPr/></body></document>"#;
+        let bytes = fixture(doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.format_range(0, 0, 0..9, StyleEdit::Bold(true)).unwrap());
+        assert!(w.edit_run(0, 0, 0, " Alpha ".into()).unwrap());
+        let saved = save(&w).unwrap();
+        let b = StyleEdit::Bold(true).xml(std::str::from_utf8(W_STRICT).unwrap());
+        let expected=doc.replace("<r><t>Alpha</t>",&format!(r#"<r><dtw:rPr xmlns:dtw="{}">{b}</dtw:rPr><t xml:space="preserve"> Alpha </t>"#,std::str::from_utf8(W_STRICT).unwrap())).replace("<rPr/>",&format!("<rPr>{b}</rPr>"));
+        assert_eq!(member(&saved, MAIN), expected);
+        let reopened = WordDoc::open(saved).unwrap();
+        assert!(
+            reopened.parts[0].paragraphs[0]
+                .runs
+                .iter()
+                .all(|r| r.style.bold)
+        );
+        assert_eq!(reopened.parts[0].paragraphs[0].plain(), " Alpha Beta");
+    }
+    #[test]
+    fn style_rejects_partial_multi_text_and_unknown_property_without_mutation() {
+        let body = DOC.replace(
+            "<q:b/>",
+            r#"<q:b/><q:color q:val="FF0000" q:themeColor="accent1"/>"#,
+        );
+        let bytes = fixture(&body, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.format_range(0, 0, 1..3, StyleEdit::Bold(false)).is_err());
+        assert!(
+            w.format_range(
+                0,
+                0,
+                0.."Tiêu đề".chars().count(),
+                StyleEdit::Color([0, 0, 0])
+            )
+            .is_err()
+        );
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(!w.can_undo());
+        let multi = body.replace("<q:t>Tiêu đề</q:t>", "<q:t>Tiêu </q:t><q:t>đề</q:t>");
+        let bytes = fixture(&multi, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(
+            w.format_range(0, 0, 0.."Tiêu ".chars().count(), StyleEdit::Italic(true))
+                .is_err()
+        );
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(!w.can_undo());
+        let lock = w.parts[0]
+            .paragraphs
+            .iter()
+            .position(|p| p.has_equation)
+            .unwrap();
+        assert!(
+            w.format_range(0, lock, 0..2, StyleEdit::Bold(true))
+                .is_err()
+        );
+    }
+    #[test]
+    fn imported_format_gui_select_runs_click_ribbon_save_and_reopen() {
+        use crate::composer::{Format, Target};
+        use eframe::egui::{
+            self, Event, Id, Modifiers, PointerButton, RawInput, Rect, TextEdit,
+            text::{CCursor, CCursorRange},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.docx");
+        let copy = dir.path().join("formatted.docx");
+        let mut doc = crate::document::Document::new(51, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.edit_text(c.active, "ABCDEFGHIJKL".into());
+        for (range, format) in [
+            (
+                0..4,
+                Format {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                4..8,
+                Format {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                8..12,
+                Format {
+                    underline: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            c.selection = Some(range);
+            c.apply_ribbon(Format::default(), format, false);
+        }
+        c.selection = None;
+        c.select_header();
+        c.edit_text(c.active, "Đầu trang nguyên".into());
+        c.active = Target::Paragraph(0);
+        c.insert_table(2, 2);
+        c.edit_text(Target::Cell(1, 0), "Bảng nguyên".into());
+        doc.save(&source).unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let mut doc = crate::document::Document::open(52, &source).unwrap();
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 850.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 1., true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        let click = |doc: &mut crate::document::Document, key: Id| {
+            render(doc, RawInput::default());
+            render(doc, RawInput::default());
+            let pos = ctx.data(|d| d.get_temp::<Rect>(key)).unwrap().center();
+            render(
+                doc,
+                RawInput {
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+            );
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    RawInput {
+                        events: vec![Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let select = |doc: &mut crate::document::Document, start, end| {
+            click(
+                doc,
+                Id::new(("word-paragraph-rect", 52u64, 0usize, 0usize, false)),
+            );
+            let widget = Id::new(("word-paragraph", 52u64, 0usize, 0usize, false));
+            ctx.memory_mut(|m| m.request_focus(widget));
+            let mut state = TextEdit::load_state(&ctx, widget).unwrap();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(start),
+                CCursor::new(end),
+            )));
+            state.store(&ctx, widget);
+            render(doc, RawInput::default());
+        };
+        select(&mut doc, 1, 3);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert!(w.style_runs(0, 0, 1..3, StyleKind::Bold).is_err());
+        click(&mut doc, Id::new(("word-format-expand", 52u64)));
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(w.format_target, Some((0, 0, 0..4, false)));
+        assert!(!doc.dirty);
+        select(&mut doc, 0, 8);
+        click(&mut doc, Id::new(("word-format", 52u64, "B")));
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(
+            w.parts[0].paragraphs[0].runs[0].style.bold
+                && w.parts[0].paragraphs[0].runs[1].style.bold
+        );
+        select(&mut doc, 8, 12);
+        click(&mut doc, Id::new(("word-format", 52u64, "U")));
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(!w.parts[0].paragraphs[0].runs[2].style.underline);
+        assert!(w.format_range(0, 0, 8..12, StyleEdit::Size(36)).unwrap());
+        assert!(
+            w.format_range(0, 0, 8..12, StyleEdit::Color([192, 0, 0]))
+                .unwrap()
+        );
+        doc.save(&copy).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        for _ in 0..4 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(w).unwrap(), bytes);
+        for _ in 0..4 {
+            assert!(w.redo());
+        }
+        let crate::document::Content::Word(w) =
+            crate::document::Document::open(53, &copy).unwrap().content
+        else {
+            panic!()
+        };
+        assert_eq!(w.parts[0].paragraphs[0].plain(), "ABCDEFGHIJKL");
+        let r = &w.parts[0].paragraphs[0].runs;
+        assert!(r[0].style.bold && r[1].style.bold && r[1].style.italic);
+        assert!(!r[2].style.underline);
+        assert_eq!(r[2].style.half_points, Some(36));
+        assert_eq!(r[2].style.color, Some([192, 0, 0]));
+        if let Some(dest) = std::env::var_os("DT_FORMAT_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            std::fs::copy(&source, dest.join("source.docx")).unwrap();
+            std::fs::copy(&copy, dest.join("formatted.docx")).unwrap();
+        }
     }
     #[test]
     fn continuous_paragraph_edit_maps_selection_to_original_runs_and_history() {

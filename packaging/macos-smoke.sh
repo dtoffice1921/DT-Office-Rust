@@ -187,3 +187,8 @@ DT_IMPORTED_SMOKE_DIR="$work/imported-paragraph" cargo +stable test --locked --m
 python3 packaging/imported-paragraph-check.py "$work/imported-paragraph"
 run_case imported_paragraph_before "$work/imported-paragraph/source.docx"
 run_case imported_paragraph_after "$work/imported-paragraph/edited.docx"
+mkdir -p "$work/imported-format"
+DT_FORMAT_SMOKE_DIR="$work/imported-format" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::imported_format_gui_select_runs_click_ribbon_save_and_reopen -- --nocapture
+python3 packaging/imported-format-check.py "$work/imported-format"
+run_case imported_format_before "$work/imported-format/source.docx"
+run_case imported_format_after "$work/imported-format/formatted.docx"
