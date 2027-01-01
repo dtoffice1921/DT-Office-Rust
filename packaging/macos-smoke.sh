@@ -162,3 +162,8 @@ DT_RECT_TABLE_SMOKE_OUTPUT="$work/rectangle.docx" cargo +stable test --locked --
 python3 packaging/rect-table-docx-check.py "$work/rectangle.docx"
 run_case rect_table_saved "$work/rectangle.docx" --word-table-view
 run_case rect_table_composer --rect-table-docx-preview
+mkdir -p "$work/first-page"
+DT_FIRST_PAGE_SMOKE_DIR="$work/first-page" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::different_first_page_gui_save_reopen_and_restore_hidden_parts -- --nocapture
+python3 packaging/first-page-docx-check.py "$work/first-page"
+run_case first_page_saved "$work/first-page/first-page.docx" --word-section-view
+run_case first_page_composer --first-page-preview

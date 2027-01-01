@@ -406,6 +406,8 @@ pub enum Target {
     PageBreak(usize),
     Header,
     Footer,
+    FirstHeader,
+    FirstFooter,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Paper {
@@ -428,6 +430,11 @@ pub struct State {
     pub header: Option<Para>,
     pub footer: Option<Para>,
     pub page_number: bool,
+    pub different_first: bool,
+    pub first_header: Option<Para>,
+    pub first_footer: Option<Para>,
+    pub first_page_number: bool,
+    pub page_start: u32,
     pub paper: Paper,
     pub landscape: bool,
     pub margin: u32,
@@ -439,6 +446,11 @@ impl Default for State {
             header: None,
             footer: None,
             page_number: false,
+            different_first: false,
+            first_header: None,
+            first_footer: None,
+            first_page_number: false,
+            page_start: 1,
             paper: Paper::A4,
             landscape: false,
             margin: 1440,
@@ -459,6 +471,8 @@ impl State {
             Target::Equation(_) | Target::Picture(_) | Target::PageBreak(_) => None,
             Target::Header => self.header.as_ref(),
             Target::Footer => self.footer.as_ref(),
+            Target::FirstHeader => self.first_header.as_ref(),
+            Target::FirstFooter => self.first_footer.as_ref(),
         }
     }
     pub fn para_mut(&mut self, target: Target) -> Option<&mut Para> {
@@ -474,10 +488,15 @@ impl State {
             Target::Equation(_) | Target::Picture(_) | Target::PageBreak(_) => None,
             Target::Header => self.header.as_mut(),
             Target::Footer => self.footer.as_mut(),
+            Target::FirstHeader => self.first_header.as_mut(),
+            Target::FirstFooter => self.first_footer.as_mut(),
         }
     }
     pub fn targets(&self) -> Vec<Target> {
         let mut out = vec![];
+        if self.first_header.is_some() {
+            out.push(Target::FirstHeader);
+        }
         if self.header.is_some() {
             out.push(Target::Header);
         }
@@ -493,13 +512,46 @@ impl State {
         if self.footer.is_some() {
             out.push(Target::Footer);
         }
+        if self.first_footer.is_some() {
+            out.push(Target::FirstFooter);
+        }
         out
+    }
+    pub fn header_for_page(&self, page: usize) -> Target {
+        if page == 0 && self.different_first {
+            Target::FirstHeader
+        } else {
+            Target::Header
+        }
+    }
+    pub fn footer_for_page(&self, page: usize) -> Target {
+        if page == 0 && self.different_first {
+            Target::FirstFooter
+        } else {
+            Target::Footer
+        }
+    }
+    pub fn page_number_for(&self, page: usize) -> Option<u32> {
+        let show = if page == 0 && self.different_first {
+            self.first_page_number
+        } else {
+            self.page_number
+        };
+        show.then(|| self.page_start.saturating_add(page as u32))
+    }
+    fn ensure_first(&mut self) {
+        self.different_first = true;
+        self.first_header.get_or_insert_with(Para::default);
+        self.first_footer.get_or_insert_with(Para::default);
     }
     fn valid_target(&self, target: Target) -> bool {
         match target {
             Target::Equation(i) => matches!(self.blocks.get(i), Some(Block::Equation(_))),
             Target::Picture(i) => matches!(self.blocks.get(i), Some(Block::Picture(_))),
             Target::PageBreak(i) => matches!(self.blocks.get(i), Some(Block::PageBreak)),
+            Target::FirstHeader | Target::FirstFooter => {
+                self.different_first && self.para(target).is_some()
+            }
             _ => self.para(target).is_some(),
         }
     }
@@ -617,7 +669,7 @@ impl Composer {
                 .state
                 .targets()
                 .into_iter()
-                .next()
+                .find(|&t| self.state.valid_target(t))
                 .unwrap_or(Target::Paragraph(0));
         }
     }
@@ -1070,6 +1122,41 @@ impl Composer {
             }
         })
     }
+    pub fn toggle_different_first(&mut self) -> bool {
+        let changed = self.change(|s| {
+            if s.different_first {
+                s.different_first = false;
+            } else {
+                s.ensure_first();
+            }
+        });
+        self.selection = None;
+        changed
+    }
+    pub fn select_first_header(&mut self) -> bool {
+        let changed = self.change(|s| s.ensure_first());
+        self.active = Target::FirstHeader;
+        self.selection = None;
+        changed
+    }
+    pub fn select_first_footer(&mut self) -> bool {
+        let changed = self.change(|s| s.ensure_first());
+        self.active = Target::FirstFooter;
+        self.selection = None;
+        changed
+    }
+    pub fn toggle_first_page_number(&mut self) -> bool {
+        self.change(|s| {
+            s.ensure_first();
+            s.first_page_number = !s.first_page_number;
+        })
+    }
+    pub fn set_page_start(&mut self, n: u32) -> bool {
+        if n > 999999 {
+            return false;
+        }
+        self.change(|s| s.page_start = n)
+    }
     pub fn body_text(&self) -> String {
         self.state
             .blocks
@@ -1096,6 +1183,9 @@ impl Composer {
     }
     pub fn save(&self, out: &mut File) -> Result<()> {
         let s = &self.state;
+        if s.page_start > 999999 {
+            return Err("Số trang bắt đầu vượt giới hạn Alpha.".into());
+        }
         if s.mem() > MAX_BYTES
             || s.media_mem() > crate::picture::MAX_MEDIA_BYTES
             || s.blocks.is_empty()
@@ -1130,17 +1220,33 @@ impl Composer {
         }
         let mut section = String::from("<w:sectPr>");
         let mut changes = HashMap::new();
-        for (kind, para, extra) in [
-            ("header", s.header.as_ref(), false),
-            ("footer", s.footer.as_ref(), s.page_number),
+        // First-page references remain in the file even when titlePg is
+        // turned off. They are inactive, not discarded; Word can re-enable.
+        for (kind, variant, number, para, extra) in [
+            ("header", "default", 1, s.header.as_ref(), false),
+            ("header", "first", 2, s.first_header.as_ref(), false),
+            ("footer", "default", 1, s.footer.as_ref(), s.page_number),
+            (
+                "footer",
+                "first",
+                2,
+                s.first_footer.as_ref(),
+                s.first_page_number,
+            ),
         ] {
             if para.is_none() && !extra {
                 continue;
             }
-            let id = if kind == "header" {
-                "rIdHeader"
+            let id = if number == 1 {
+                if kind == "header" {
+                    "rIdHeader"
+                } else {
+                    "rIdFooter"
+                }
+            } else if kind == "header" {
+                "rIdFirstHeader"
             } else {
-                "rIdFooter"
+                "rIdFirstFooter"
             };
             let root = if kind == "header" { "hdr" } else { "ftr" };
             let mut content = match para {
@@ -1148,18 +1254,23 @@ impl Composer {
                 None => "<w:p/>".into(),
             };
             if extra {
-                content.push_str(r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>"#);
+                let cached = s.page_start + u32::from(number == 1 && s.different_first);
+                content.push_str(&format!(r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:fldSimple w:instr=" PAGE " w:dirty="true"><w:r><w:t>{cached}</w:t></w:r></w:fldSimple></w:p>"#));
             }
             section.push_str(&format!(
-                r#"<w:{kind}Reference w:type="default" r:id="{id}"/>"#
+                r#"<w:{kind}Reference w:type="{variant}" r:id="{id}"/>"#
             ));
-            rels.push_str(&format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{kind}1.xml"/>"#));
-            types.push_str(&format!(r#"<Override PartName="/word/{kind}1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/>"#));
-            changes.insert(format!("word/{kind}1.xml"),format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{root} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{content}</w:{root}>"#));
+            rels.push_str(&format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{kind}{number}.xml"/>"#));
+            types.push_str(&format!(r#"<Override PartName="/word/{kind}{number}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/>"#));
+            changes.insert(format!("word/{kind}{number}.xml"),format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{root} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{content}</w:{root}>"#));
         }
         let orientation = if s.landscape { "landscape" } else { "portrait" };
         let m = s.margin;
-        section.push_str(&format!(r#"<w:pgSz w:w="{w}" w:h="{h}" w:orient="{orientation}"/><w:pgMar w:top="{m}" w:right="{m}" w:bottom="{m}" w:left="{m}" w:header="360" w:footer="360" w:gutter="0"/></w:sectPr>"#));
+        section.push_str(&format!(r#"<w:pgSz w:w="{w}" w:h="{h}" w:orient="{orientation}"/><w:pgMar w:top="{m}" w:right="{m}" w:bottom="{m}" w:left="{m}" w:header="360" w:footer="360" w:gutter="0"/><w:pgNumType w:start="{}"/>"#,s.page_start));
+        if s.different_first {
+            section.push_str("<w:titlePg/>");
+        }
+        section.push_str("</w:sectPr>");
         let bytes = include_bytes!("../assets/blank.docx");
         let mut z = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         let mut doc = ooxml::read(&mut z, "word/document.xml")?;
@@ -1773,6 +1884,240 @@ mod tests {
         assert_eq!(pages[2].manual_start, Some(2));
         assert_eq!(pages[3].manual_start, Some(3));
         assert_eq!(pages[3].blocks, vec![4]);
+    }
+    #[test]
+    fn different_first_page_gui_save_reopen_and_restore_hidden_parts() {
+        use eframe::egui::{self, Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first-page.docx");
+        let hidden = dir.path().join("first-disabled.docx");
+        let unnumbered = dir.path().join("first-unnumbered.docx");
+        let mut doc = crate::document::Document::new(18, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.change(|s| {
+            s.paper = Paper::A5;
+            s.landscape = true;
+        });
+        c.select_header();
+        c.edit_text(Target::Header, "Đầu thường".into());
+        c.select_footer();
+        c.edit_text(Target::Footer, "Chân thường".into());
+        c.toggle_page_number();
+        c.active = Target::Paragraph(0);
+        c.edit_text(c.active, "Trang đầu".into());
+        c.insert_page_break();
+        c.edit_text(c.active, "Trang tiếp".into());
+        c.ribbon = 1;
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024., 768.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 0.35, true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        let click = |doc: &mut crate::document::Document, key: Id| {
+            render(doc, RawInput::default());
+            render(doc, RawInput::default());
+            let pos = ctx.data(|d| d.get_temp::<Rect>(key)).unwrap().center();
+            render(
+                doc,
+                RawInput {
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+            );
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    RawInput {
+                        events: vec![Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let button = |doc: &mut crate::document::Document, action: &str| {
+            click(doc, Id::new(("hf-action", 18u64, action)))
+        };
+        button(&mut doc, "first");
+        button(&mut doc, "header");
+        click(
+            &mut doc,
+            Id::new(("compose-rect", 18u64, Target::FirstHeader)),
+        );
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::Text("Đầu trang riêng".into())],
+                ..Default::default()
+            },
+        );
+        button(&mut doc, "footer");
+        click(
+            &mut doc,
+            Id::new(("compose-rect", 18u64, Target::FirstFooter)),
+        );
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::Text("Chân trang riêng".into())],
+                ..Default::default()
+            },
+        );
+        button(&mut doc, "plus");
+        button(&mut doc, "plus");
+        {
+            let crate::document::Content::Composer(c) = &doc.content else {
+                panic!()
+            };
+            assert_eq!(c.state.page_start, 3);
+            assert_eq!(c.state.header_for_page(0), Target::FirstHeader);
+            assert_eq!(c.state.header_for_page(1), Target::Header);
+            assert_eq!(c.state.footer_for_page(0), Target::FirstFooter);
+            assert_eq!(c.state.footer_for_page(1), Target::Footer);
+            assert_eq!(
+                c.state.first_header.as_ref().unwrap().text,
+                "Đầu trang riêng"
+            );
+            assert_eq!(
+                c.state.first_footer.as_ref().unwrap().text,
+                "Chân trang riêng"
+            );
+            assert_eq!(c.state.header.as_ref().unwrap().text, "Đầu thường");
+            assert_eq!(c.state.footer.as_ref().unwrap().text, "Chân thường");
+            assert_eq!(c.state.page_number_for(0), None);
+            assert_eq!(c.state.page_number_for(1), Some(4));
+            assert_eq!(c.state.page_number_for(2), Some(5));
+        }
+        doc.save(&unnumbered).unwrap();
+        button(&mut doc, "number");
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.page_number_for(0), Some(3));
+        let enabled = c.state.clone();
+        doc.save(&path).unwrap();
+        button(&mut doc, "first");
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert!(!c.state.different_first);
+        assert_eq!(c.state.page_number_for(0), Some(3));
+        assert_eq!(
+            c.state.first_header.as_ref().unwrap().text,
+            "Đầu trang riêng"
+        );
+        doc.save(&hidden).unwrap();
+        button(&mut doc, "first");
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state, enabled);
+        assert!(c.undo());
+        assert!(!c.state.different_first);
+        assert!(c.redo());
+        assert_eq!(c.state, enabled);
+        for (p, first, first_number) in [
+            (&path, true, true),
+            (&hidden, false, true),
+            (&unnumbered, true, false),
+        ] {
+            let mut z = ZipArchive::new(File::open(p).unwrap()).unwrap();
+            let xml = ooxml::read(&mut z, "word/document.xml").unwrap();
+            assert_eq!(xml.contains("<w:titlePg/>"), first);
+            assert!(xml.contains(r#"<w:pgNumType w:start="3"/>"#));
+            assert!(xml.contains(r#"w:type="first" r:id="rIdFirstHeader""#));
+            assert!(xml.contains(r#"w:type="first" r:id="rIdFirstFooter""#));
+            assert!(
+                ooxml::read(&mut z, "word/header1.xml")
+                    .unwrap()
+                    .contains("Đầu thường")
+            );
+            assert!(
+                ooxml::read(&mut z, "word/header2.xml")
+                    .unwrap()
+                    .contains("Đầu trang riêng")
+            );
+            assert!(
+                ooxml::read(&mut z, "word/footer2.xml")
+                    .unwrap()
+                    .contains("Chân trang riêng")
+            );
+            let first_footer = ooxml::read(&mut z, "word/footer2.xml").unwrap();
+            assert_eq!(first_footer.contains("<w:fldSimple"), first_number);
+            assert_eq!(first_footer.contains(r#"<w:t>3</w:t>"#), first_number);
+            drop(z);
+            let crate::document::Content::Word(mut w) =
+                crate::document::Document::open(19, p).unwrap().content
+            else {
+                panic!()
+            };
+            assert_eq!(w.parts.len(), 5);
+            let sec = &w.parts[0].sections[0];
+            assert_eq!(sec.first_page, first);
+            assert_eq!(sec.page_start, Some(3));
+            assert_eq!(sec.references.len(), 4);
+            for (kind, _, rid) in &sec.references {
+                assert!(w.section_part(kind, rid).is_some());
+            }
+            if p == &path {
+                let original = std::fs::read(p).unwrap();
+                let part = w.section_part("headerReference", "rIdFirstHeader").unwrap();
+                assert!(
+                    w.edit_run(part, 0, 0, "Đầu trang riêng sửa".into())
+                        .unwrap()
+                );
+                let copy = dir.path().join("copy-edited.docx");
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&copy)
+                    .unwrap();
+                w.save(&mut file).unwrap();
+                let mut before = ZipArchive::new(Cursor::new(&original)).unwrap();
+                let mut after = ZipArchive::new(File::open(&copy).unwrap()).unwrap();
+                let names: Vec<_> = before
+                    .file_names()
+                    .map(|n| n.unwrap().into_owned())
+                    .collect();
+                assert_eq!(before.len(), after.len());
+                for name in names {
+                    let mut b = vec![];
+                    let mut a = vec![];
+                    before.by_name(&name).unwrap().read_to_end(&mut b).unwrap();
+                    after.by_name(&name).unwrap().read_to_end(&mut a).unwrap();
+                    if name == "word/header2.xml" {
+                        assert_eq!(
+                            String::from_utf8(a).unwrap(),
+                            String::from_utf8(b)
+                                .unwrap()
+                                .replace("Đầu trang riêng", "Đầu trang riêng sửa")
+                        );
+                    } else {
+                        assert_eq!(a, b, "{name}");
+                    }
+                }
+                assert_eq!(std::fs::read(p).unwrap(), original);
+            }
+        }
+        if let Some(dest) = std::env::var_os("DT_FIRST_PAGE_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            std::fs::copy(&path, dest.join("first-page.docx")).unwrap();
+            std::fs::copy(&hidden, dest.join("first-disabled.docx")).unwrap();
+            std::fs::copy(&unnumbered, dest.join("first-unnumbered.docx")).unwrap();
+        }
     }
     #[test]
     fn page_break_gui_two_pages_shared_header_footer_and_save() {

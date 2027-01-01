@@ -233,6 +233,7 @@ pub struct SectionLayout {
     pub orientation: Option<String>,
     pub break_type: Option<String>,
     pub first_page: bool,
+    pub page_start: Option<u32>,
     pub references: Vec<(String, String, String)>,
 }
 fn positive(e: &BytesStart<'_>, name: &[u8], max: u32) -> Result<Option<u32>> {
@@ -395,6 +396,10 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                 }
                             }
                             "type" => section.break_type = local_attr(&e, b"val")?,
+                            "pgNumType" => {
+                                section.page_start =
+                                    local_attr(&e, b"start")?.and_then(|v| v.parse().ok());
+                            }
                             "titlePg" => {
                                 section.first_page = !matches!(
                                     local_attr(&e, b"val")?.as_deref(),

@@ -445,6 +445,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                         if let Some(o)=&s.orientation{ui.label(o);}
                         if let Some(n)=s.end_paragraph{ui.label(format!("Kết thúc đoạn {}",n+1));}
                         if s.first_page{ui.label("Trang đầu khác");}
+                        if let Some(n)=s.page_start{ui.label(format!("Số trang bắt đầu: {n}"));}
                         if let Some(t)=&s.break_type{ui.label(format!("Ngắt: {t}"));}
                     });
                     let margins=s.margins.iter().map(|v|v.map(|n|format!("{:.2}",n as f32/1440.*2.54)).unwrap_or_else(||"—".into())).collect::<Vec<_>>().join(" / ");
@@ -722,7 +723,7 @@ fn composer_view(
             let redo=ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z));
             if redo{*dirty|=doc.redo();}else if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z)){*dirty|=doc.undo();}
             ui.separator();
-            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Equation(n)=>format!("Công thức {}",n+1),Target::Picture(n)=>format!("Ảnh {}",n+1),Target::PageBreak(n)=>format!("Ngắt trang {}",n+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang".into()};
+            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Equation(n)=>format!("Công thức {}",n+1),Target::Picture(n)=>format!("Ảnh {}",n+1),Target::PageBreak(n)=>format!("Ngắt trang {}",n+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang thường".into(),Target::FirstHeader=>"Đầu trang đầu".into(),Target::FirstFooter=>"Chân trang đầu".into()};
             ui.weak(format!("Đang định dạng: {active}"));
         });
         ui.separator();
@@ -779,7 +780,32 @@ fn composer_view(
                     ui.separator();
                     if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)|Target::Equation(_)|Target::Picture(_)|Target::PageBreak(_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn, bảng, ảnh, công thức hoặc ngắt trang đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
                 });
-                ui.weak("Chèn thật vào DOCX: bảng, ảnh, Equation, ngắt trang, đầu/chân trang và PAGE.");
+                ui.horizontal_wrapped(|ui|{
+                    let first=ui.add(Button::new("Trang đầu khác").selected(doc.state.different_first));
+                    #[cfg(test)]
+                    ctx.data_mut(|d|d.insert_temp(Id::new(("hf-action",id,"first")),first.rect));
+                    if first.clicked(){*dirty|=doc.toggle_different_first();}
+                    let h=ui.add_enabled(doc.state.different_first,Button::new("Đầu trang đầu"));
+                    #[cfg(test)]
+                    ctx.data_mut(|d|d.insert_temp(Id::new(("hf-action",id,"header")),h.rect));
+                    if h.clicked(){*dirty|=doc.select_first_header();}
+                    let f=ui.add_enabled(doc.state.different_first,Button::new("Chân trang đầu"));
+                    #[cfg(test)]
+                    ctx.data_mut(|d|d.insert_temp(Id::new(("hf-action",id,"footer")),f.rect));
+                    if f.clicked(){*dirty|=doc.select_first_footer();}
+                    let num=ui.add_enabled(doc.state.different_first,Button::new("Số trang đầu").selected(doc.state.first_page_number));
+                    #[cfg(test)]
+                    ctx.data_mut(|d|d.insert_temp(Id::new(("hf-action",id,"number")),num.rect));
+                    if num.clicked(){*dirty|=doc.toggle_first_page_number();}
+                    ui.separator();ui.label("Bắt đầu từ:");
+                    let mut start=doc.state.page_start;
+                    if ui.add(DragValue::new(&mut start).range(0..=999999)).changed(){*dirty|=doc.set_page_start(start);}
+                    let plus=ui.button("+1");
+                    #[cfg(test)]
+                    ctx.data_mut(|d|d.insert_temp(Id::new(("hf-action",id,"plus")),plus.rect));
+                    if plus.clicked(){*dirty|=doc.set_page_start(doc.state.page_start.saturating_add(1));}
+                });
+                ui.weak(if doc.state.different_first {"Trang đầu dùng đầu/chân riêng; các trang sau dùng bản thường. PAGE tự cập nhật."}else if doc.state.first_header.is_some()||doc.state.first_footer.is_some(){"Đầu/chân riêng được giữ trong DOCX nhưng đang ẩn; bật Trang đầu khác để hiện lại."}else{"Chèn thật vào DOCX: bảng, ảnh, Equation, ngắt trang, đầu/chân trang và PAGE."});
             }
             _ => {
                 let mut paper=doc.state.paper;let mut landscape=doc.state.landscape;let mut margin=doc.state.margin;
@@ -853,6 +879,13 @@ fn composer_view(
             ui.weak(format!("{} trang xem trước · {:.1} × {:.1} cm · lề {:.2} cm",plan.len(),tw as f32*2.54/1440.,th as f32*2.54/1440.,doc.state.margin as f32*2.54/1440.));
             ui.weak("Ngắt tự động giữa các khối chỉ là ước lượng; Word phân trang lại.");
         });
+        if plan.len()==1 && doc.state.different_first && matches!(doc.active,Target::Header|Target::Footer) {
+            ui.group(|ui|{
+                ui.label(if doc.active==Target::Header{"Đầu trang thường (từ trang 2)"}else{"Chân trang thường (từ trang 2)"});
+                let target=doc.active;let width=ui.available_width().min(650.);
+                edit_composer_para(ui,doc,target,id,zoom,width,dirty);
+            });
+        }
         ScrollArea::both().id_salt(("composer",id)).show(ui,|ui|{
             ui.vertical_centered(|ui|{
                 ui.add_space(6.);
@@ -876,11 +909,11 @@ fn composer_view(
                                 ui.vertical(|ui|{
                                     ui.set_min_width(content_w);ui.set_max_width(content_w);
                                     let top=ui.cursor().min.y;
-                                    // Shared header/footer content is intentionally repeated on every preview page.
-                                    if doc.state.header.is_some(){
+                                    let header=doc.state.header_for_page(page_no);
+                                    if doc.state.para(header).is_some(){
                                         ui.add_space((360.0*scale).min(margin*0.45));
-                                        ui.label(RichText::new("ĐẦU TRANG").size((10.*zoom).max(6.)).color(Color32::DARK_GRAY));
-                                        edit_composer_para_instance(ui,doc,Target::Header,id,zoom,content_w,dirty,Some(page_no));
+                                        ui.label(RichText::new(if header==Target::FirstHeader{"ĐẦU TRANG ĐẦU"}else{"ĐẦU TRANG"}).size((10.*zoom).max(6.)).color(Color32::DARK_GRAY));
+                                        edit_composer_para_instance(ui,doc,header,id,zoom,content_w,dirty,Some(page_no));
                                     }
                                     let used=ui.cursor().min.y-top;ui.add_space((margin-used).max(0.));
                                     let body_top=ui.cursor().min.y;
@@ -893,11 +926,12 @@ fn composer_view(
                                     let used=ui.cursor().min.y-body_top;
                                     if used>body_h+1.{ui.weak("Khối vượt vùng nội dung; không cắt mất khi xem.");}
                                     ui.add_space((body_h-used).max(0.));
-                                    if doc.state.footer.is_some(){
-                                        ui.label(RichText::new("CHÂN TRANG").size((10.*zoom).max(6.)).color(Color32::DARK_GRAY));
-                                        edit_composer_para_instance(ui,doc,Target::Footer,id,zoom,content_w,dirty,Some(page_no));
+                                    let footer=doc.state.footer_for_page(page_no);
+                                    if doc.state.para(footer).is_some(){
+                                        ui.label(RichText::new(if footer==Target::FirstFooter{"CHÂN TRANG ĐẦU"}else{"CHÂN TRANG"}).size((10.*zoom).max(6.)).color(Color32::DARK_GRAY));
+                                        edit_composer_para_instance(ui,doc,footer,id,zoom,content_w,dirty,Some(page_no));
                                     }
-                                    if doc.state.page_number{ui.vertical_centered(|ui|{ui.label(RichText::new(format!("{}",page_no+1)).size((12.*zoom).max(7.)));});}
+                                    if let Some(n)=doc.state.page_number_for(page_no){ui.vertical_centered(|ui|{ui.label(RichText::new(n.to_string()).size((12.*zoom).max(7.)));});}
                                     let used=ui.cursor().min.y-top;ui.add_space((page_h-used).max(0.));
                                 });
                                 ui.add_space(margin);

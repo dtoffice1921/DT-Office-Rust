@@ -190,6 +190,35 @@ impl Office {
                         d.dirty = true;
                     }
                 }
+            } else if path == "--first-page-preview" {
+                o.new("docx");
+                o.zoom = 0.35;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        use composer::Target;
+                        c.change(|s| {
+                            s.paper = composer::Paper::A5;
+                            s.landscape = true;
+                        });
+                        c.select_header();
+                        c.edit_text(Target::Header, "Đầu trang thường".into());
+                        c.select_footer();
+                        c.edit_text(Target::Footer, "Chân trang thường".into());
+                        c.toggle_page_number();
+                        c.select_first_header();
+                        c.edit_text(Target::FirstHeader, "Đầu trang riêng".into());
+                        c.select_first_footer();
+                        c.edit_text(Target::FirstFooter, "Chân trang riêng".into());
+                        c.toggle_first_page_number();
+                        c.set_page_start(3);
+                        c.active = Target::Paragraph(0);
+                        c.edit_text(c.active, "Trang đầu nội dung".into());
+                        c.insert_page_break();
+                        c.edit_text(c.active, "Trang sau nội dung".into());
+                        c.ribbon = 1;
+                        d.dirty = true;
+                    }
+                }
             } else if path == "--paged-docx-preview" {
                 o.new("docx");
                 o.zoom = 0.45;
@@ -247,6 +276,12 @@ impl Office {
                         c.apply_ribbon(before, after, false);
                         c.selection = None;
                         d.dirty = true;
+                    }
+                }
+            } else if path == "--word-section-view" {
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        w.show_sections = true;
                     }
                 }
             } else if path == "--word-table-view" {
@@ -834,7 +869,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α12");
+                        ui.weak("DT Office   /   Rust 2.0 α13");
                     });
                 });
             });
