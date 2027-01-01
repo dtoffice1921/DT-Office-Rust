@@ -926,7 +926,134 @@ fn word_paper_hf(ui: &mut Ui, word: &crate::word::WordDoc, part: usize, number: 
 }
 // Display the real logical grid and edit through the same lossless run model.
 // Vertical merges are marked, not visually fused across rows; nested tables
-// have independently navigable grids. The original table XML is never rebuilt.
+// have independently navigable grids. Ordinary table operations patch only the exact XML target.
+fn word_table_tools(
+    ui: &mut Ui,
+    word: &mut crate::word::WordDoc,
+    id: u64,
+    part: usize,
+    table: usize,
+    dirty: &mut bool,
+) {
+    let layout = &word.parts[part].tables[table];
+    let rows = layout.rows.len();
+    let cols = layout.widths.len();
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let ordinary = part == 0
+        && layout.parent.is_none()
+        && (1..=64).contains(&cols)
+        && (1..=256).contains(&rows)
+        && !word.parts[part]
+            .tables
+            .iter()
+            .any(|t| t.parent.is_some_and(|(p, _, _)| p == table))
+        && layout.rows.iter().all(|r| {
+            r.before == 0
+                && r.after == 0
+                && r.cells.len() == cols
+                && r.cells.iter().all(|c| c.span == 1 && c.vertical.is_none())
+        });
+    if !ordinary {
+        ui.weak("Không đổi cấu trúc bảng gộp, lồng hoặc lệch lưới; chỉ sửa chữ an toàn.");
+        return;
+    }
+    let key = Id::new(("word-table-structure", id, part, table));
+    let (mut row, mut col) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(usize, usize)>(key))
+        .unwrap_or((0, 0));
+    row = row.min(rows - 1);
+    col = col.min(cols - 1);
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Cấu trúc bảng thường:");
+        ui.label("Hàng");
+        let r = ui.add(
+            DragValue::new(&mut row)
+                .range(0..=rows - 1)
+                .custom_formatter(|n, _| format!("{}", n as usize + 1))
+                .custom_parser(|s| {
+                    s.parse::<usize>()
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .map(|n| n as f64)
+                }),
+        );
+        if r.changed() {
+            word.table_page = row / 12;
+        }
+        for (label, operation) in [
+            ("Chèn trên", Some(false)),
+            ("Chèn dưới", Some(true)),
+            ("Xóa hàng trống", None),
+        ] {
+            let b = ui.add_enabled(word.locked_reason.is_none(), Button::new(label));
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(Id::new(("word-table-row-action", id, label)), b.rect));
+            if b.clicked() {
+                action = Some((operation, None));
+            }
+        }
+        ui.separator();
+        ui.label("Cột");
+        ui.add(
+            DragValue::new(&mut col)
+                .range(0..=cols - 1)
+                .custom_formatter(|n, _| format!("{}", n as usize + 1))
+                .custom_parser(|s| {
+                    s.parse::<usize>()
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .map(|n| n as f64)
+                }),
+        );
+        ui.label(format!(
+            "{:.2} cm",
+            word.parts[part].tables[table].widths[col] as f32 / 567.
+        ));
+        for (label, delta) in [("− 0,5 cm", -280), ("+ 0,5 cm", 280)] {
+            let b = ui.add_enabled(cols > 1 && word.locked_reason.is_none(), Button::new(label));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(Id::new(("word-table-width-action", id, label)), b.rect)
+            });
+            if b.clicked() {
+                action = Some((None, Some(delta)));
+            }
+        }
+    });
+    ui.weak("Chèn theo định dạng hàng mẫu, chỉ xóa hàng trống; đổi độ rộng lấy/bù cột kế bên, tổng giữ nguyên. Bảng gộp/lồng/phức tạp được bảo vệ.");
+    if let Some((operation, delta)) = action {
+        let result = if let Some(d) = delta {
+            word.resize_table_column(part, table, col, d)
+        } else {
+            word.edit_table_row(part, table, row, operation)
+        };
+        match result {
+            Ok(changed) => {
+                *dirty |= changed;
+                word.tool_notice.clear();
+                if delta.is_none() {
+                    if operation == Some(true) {
+                        row += 1;
+                    }
+                    row = row.min(word.parts[part].tables[table].rows.len() - 1);
+                    word.table_page = row / 12;
+                }
+                ui.ctx().memory_mut(|m| {
+                    if let Some(f) = m.focused() {
+                        m.surrender_focus(f);
+                    }
+                });
+            }
+            Err(e) => word.tool_notice = e,
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(key, (row, col)));
+}
 fn word_table_view(
     ui: &mut Ui,
     word: &mut crate::word::WordDoc,
@@ -937,6 +1064,7 @@ fn word_table_view(
     dirty: &mut bool,
 ) {
     const ROWS: usize = 12;
+    word_table_tools(ui, word, id, part, table, dirty);
     let rows = word.parts[part].tables[table].rows.len();
     let pages = rows.div_ceil(ROWS).max(1);
     word.table_page = word.table_page.min(pages - 1);
@@ -968,7 +1096,7 @@ fn word_table_view(
             word.format_target = None;
         }
     });
-    ui.weak("Lưới ô gốc, sửa đoạn liên tục hoặc mảnh chữ. Gộp dọc được đánh dấu; bảng lồng mở riêng. Không đổi cấu trúc bảng.");
+    ui.weak("Lưới ô gốc, sửa đoạn liên tục hoặc mảnh chữ. Gộp dọc được đánh dấu; bảng lồng mở riêng. Chỉ đổi cấu trúc bảng thường qua công cụ trên.");
     let start = word.table_page * ROWS;
     let end = (start + ROWS).min(rows);
     let widths = word.parts[part].tables[table].widths.clone();

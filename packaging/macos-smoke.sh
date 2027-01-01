@@ -141,6 +141,9 @@ run_case exam_clipboard "$work/exam/clipboard-pasted.docx" --word-paper-exam-vie
 DT_WORD_MULTI_SMOKE_DIR="$work/exam" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::multiple_body_paragraphs_gui_click_selection_save -- --nocapture
 python3 packaging/exam-multi-check.py "$work/exam"
 run_case exam_multi "$work/exam/exam-multi.docx"
+DT_WORD_TABLE_STRUCTURE_SMOKE_DIR="$work/ordinary-table" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::ordinary_table_gui_insert_resize_type_save -- --nocapture
+python3 packaging/ordinary-table-check.py "$work/ordinary-table"
+run_case ordinary_table "$work/ordinary-table/table-edited.docx" --word-table-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
   cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture
