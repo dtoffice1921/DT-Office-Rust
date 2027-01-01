@@ -23,6 +23,7 @@ pub struct Grid {
     pub col: i32,
     pub input: String,
     pub pending: bool,
+    source: Option<crate::xlsx_preserve::ImportedWorkbook>,
 }
 impl Grid {
     pub fn open(data: Option<&[u8]>, csv: bool) -> Result<Self> {
@@ -50,6 +51,12 @@ impl Grid {
             raw = Model::new_empty("DT Sheets", "en", "UTC", "en")?
         }
         raw.evaluate();
+        let source = if !csv {
+            data.map(|bytes| crate::xlsx_preserve::ImportedWorkbook::new(bytes, &raw))
+                .transpose()?
+        } else {
+            None
+        };
         let model = UserModel::from_model(raw);
         let sheet = model
             .get_worksheets_properties()
@@ -64,7 +71,11 @@ impl Grid {
             col: 1,
             input,
             pending: false,
+            source,
         })
+    }
+    pub fn preserves_import(&self) -> bool {
+        self.source.is_some()
     }
     pub fn commit(&mut self) -> Result<()> {
         if self.pending {
@@ -91,6 +102,9 @@ impl Grid {
     fn write(&mut self, file: &mut fs::File, csv: bool) -> Result<()> {
         self.commit()?;
         if !csv {
+            if let Some(source) = &self.source {
+                return source.write(self.model.get_model(), file);
+            }
             save_xlsx_to_writer(self.model.get_model(), file).map_err(err)?;
             return Ok(());
         }
@@ -322,7 +336,8 @@ impl Document {
             .into_owned();
         self.dirty = false;
         // Imported Word always writes a new version; never replace even a previous copy.
-        self.copy_only = matches!(self.content, Content::Word(_));
+        self.copy_only = matches!(self.content, Content::Word(_))
+            || matches!(&self.content,Content::Grid(g) if g.preserves_import());
         Ok(())
     }
 }

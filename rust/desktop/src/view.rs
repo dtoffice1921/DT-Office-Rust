@@ -13,7 +13,11 @@ pub fn grid_tools(ui: &mut Ui, g: &mut Grid, dirty: &mut bool, ext: &str) -> Res
     let redo = ui
         .add_enabled(g.model.can_redo(), Button::new("Làm lại"))
         .clicked();
-    let add = ext != "csv" && ui.button("+ Trang tính").clicked();
+    let add = ext != "csv"
+        && ui
+            .add_enabled(!g.preserves_import(), Button::new("+ Trang tính"))
+            .on_disabled_hover_text("XLSX nhập: chưa đổi cấu trúc trang tính để giữ nguyên dữ liệu")
+            .clicked();
     if add || undo || redo {
         g.commit()?;
         if add {
@@ -30,6 +34,9 @@ pub fn grid_tools(ui: &mut Ui, g: &mut Grid, dirty: &mut bool, ext: &str) -> Res
     Ok(())
 }
 fn grid(ui: &mut Ui, g: &mut Grid, dirty: &mut bool) -> Result<(), String> {
+    if g.preserves_import() {
+        ui.weak("XLSX nhập · lưu bản sao bảo toàn cấu trúc. Hiện sửa giá trị ô thường và thêm ô trong vùng/hàng đã có; công thức/biểu đồ phụ thuộc chưa hỗ trợ lưu thay đổi.");
+    }
     let mut edit = None;
     let formula_id = ui.id().with("value");
     ui.horizontal(|ui| {
@@ -49,6 +56,9 @@ fn grid(ui: &mut Ui, g: &mut Grid, dirty: &mut bool) -> Result<(), String> {
                 .hint_text("Nhập dữ liệu hoặc công thức rồi nhấn Enter")
                 .desired_width(f32::INFINITY),
         );
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("grid-formula-test"), r.id));
         if r.changed() {
             g.pending = true;
             *dirty = true

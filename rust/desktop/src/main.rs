@@ -9,6 +9,7 @@ mod picker;
 mod picture;
 mod view;
 mod word;
+mod xlsx_preserve;
 use document::{Content, Document};
 use eframe::egui::{self, *};
 use picker::{Pick, Picker};
@@ -984,7 +985,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α25");
+                        ui.weak("DT Office   /   Rust 2.0 α26");
                     });
                 });
             });

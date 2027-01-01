@@ -117,6 +117,10 @@ run_case pdf "$work/sample.pdf"
 if [[ -f rust/dt-sheets/tests/data/ha-long.xlsx ]]; then
   cp rust/dt-sheets/tests/data/ha-long.xlsx "$work/sample.xlsx"
   run_case sheets "$work/sample.xlsx"
+  mkdir -p "$work/preserve-xlsx"
+  DT_XLSX_SMOKE_DIR="$work/preserve-xlsx" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace xlsx_preserve::tests::workbook_save_copy_keeps_chart_image_styles_hidden_and_merge -- --nocapture
+  python3 packaging/xlsx-preserve-check.py "$work/preserve-xlsx"
+  run_case sheets_preserve_edited "$work/preserve-xlsx/edited.xlsx"
 else
   echo "SMOKE: public XLSX fixture not found"
 fi
