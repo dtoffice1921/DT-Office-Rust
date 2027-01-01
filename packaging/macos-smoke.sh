@@ -158,3 +158,7 @@ DT_TABLE_SMOKE_OUTPUT="$work/table.docx" cargo +stable test --locked --manifest-
 python3 packaging/table-docx-check.py "$work/table.docx"
 run_case table_saved "$work/table.docx" --word-table-view
 run_case table_composer --table-docx-preview
+DT_RECT_TABLE_SMOKE_OUTPUT="$work/rectangle.docx" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::table_gui_rectangular_merge_save_reopen_and_split -- --nocapture
+python3 packaging/rect-table-docx-check.py "$work/rectangle.docx"
+run_case rect_table_saved "$work/rectangle.docx" --word-table-view
+run_case rect_table_composer --rect-table-docx-preview

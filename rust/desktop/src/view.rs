@@ -802,7 +802,8 @@ fn composer_view(
                     for (action,label) in crate::composer::TableAction::ALL {
                         let button=ui.button(label).on_hover_text(match action {
                             crate::composer::TableAction::DeleteRow|crate::composer::TableAction::DeleteCol=>"Chỉ xóa khi không còn nội dung; có thể hoàn tác.",
-                            crate::composer::TableAction::MergeRight=>"Gộp ngang; giữ từng đoạn chữ và định dạng.",
+                            crate::composer::TableAction::MergeRight=>"Gộp ngang hai ô cùng chiều cao; giữ chữ và định dạng.",
+                            crate::composer::TableAction::MergeDown=>"Gộp dọc hai ô cùng chiều rộng; giữ chữ và định dạng.",
                             crate::composer::TableAction::Split=>"Khôi phục các ô gốc và toàn bộ nội dung.",
                             _=>"Chèn hàng/cột cạnh ô đang chọn.",
                         });
@@ -864,7 +865,9 @@ fn composer_view(
                                 if ui.button("Bỏ ngắt trang").on_hover_text("Nối trang với trang trước; có thể hoàn tác").clicked(){remove_break=Some(i);}
                             }
                         });
-                        let page_response=Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0_f32,Color32::from_gray(210))).show(ui,|ui|{
+                        let paper_painter=ui.painter().clone();
+                        let paper_shape=paper_painter.add(egui::Shape::Noop);
+                        let page_response=Frame::new().stroke(Stroke::new(1.0_f32,Color32::from_gray(210))).show(ui,|ui|{
                             ui.set_min_width(page_w);ui.set_max_width(page_w);
                             ui.visuals_mut().override_text_color=Some(Color32::from_rgb(32,43,54));
                             ui.horizontal_top(|ui|{
@@ -900,6 +903,8 @@ fn composer_view(
                                 ui.add_space(margin);
                             });
                         });
+                        let visible=page_response.response.rect.intersect(paper_painter.clip_rect());
+                        if visible.is_positive(){paper_painter.set(paper_shape,egui::Shape::rect_filled(visible,0.,Color32::WHITE));}
                         #[cfg(test)]
                         ctx.data_mut(|d|d.insert_temp(Id::new(("page-rect",id,page_no)),page_response.response.rect));
                         #[cfg(not(test))]
@@ -942,9 +947,17 @@ fn estimate_block(b: &crate::composer::Block, width: f32, zoom: f32) -> f32 {
                     t.runs(r)
                         .iter()
                         .map(|&(c, n)| {
-                            t.cells[r * t.cols + c..r * t.cols + c + n]
-                                .iter()
-                                .map(|p| paragraph(p, width * n as f32 / t.cols as f32))
+                            let (top, left, h, w) = t.region(r, c);
+                            if r != top {
+                                return 20. * zoom;
+                            }
+                            (top..top + h)
+                                .map(|a| {
+                                    t.cells[a * t.cols + left..a * t.cols + left + w]
+                                        .iter()
+                                        .map(|p| paragraph(p, width * n as f32 / t.cols as f32))
+                                        .sum::<f32>()
+                                })
                                 .sum::<f32>()
                         })
                         .fold(0., f32::max)
@@ -985,41 +998,108 @@ fn edit_composer_block(
                     .small()
                     .color(Color32::DARK_GRAY),
             );
-            let runs: Vec<_> = (0..rows).map(|r| t.runs(r)).collect();
+            let runs: Vec<_> = (0..rows)
+                .map(|r| {
+                    t.runs(r)
+                        .into_iter()
+                        .map(|(c, _)| t.region(r, c))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
             let column_width = (width / cols as f32).max(50.);
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y=0.;
-                for (r, run) in runs.into_iter().enumerate() {
-                    let cells=ui.horizontal_top(|ui|{
-                        ui.spacing_mut().item_spacing.x=0.;
-                        ui.spacing_mut().item_spacing.y=4.;
-                        let mut cells=vec![];
-                        for (c,n) in run {
-                            let active=matches!(doc.active,Target::Cell(b,j) if b==i && j>=r*cols+c && j<r*cols+c+n);
-                            let cell_width=column_width*n as f32-8.;
-                            let rect=Frame::new().inner_margin(4).show(ui,|ui|{
-                                ui.set_min_width(cell_width);
-                                ui.set_max_width(cell_width);
-                                ui.vertical(|ui|{
-                                    if n>1 {ui.weak(format!("Gộp {} ô",n));}
-                                    for j in c..c+n {
-                                        edit_composer_para(ui,doc,Target::Cell(i,r*cols+j),id,zoom,cell_width,dirty);
-                                    }
-                                });
-                            }).response.rect;
-                            cells.push((rect,active));
+            let mut outlines: std::collections::HashMap<(usize, usize), Rect> =
+                std::collections::HashMap::new();
+            // Avoid a child scope extending to the scroll area's unbounded
+            // height. Reserve exact row geometry and draw merged outlines once.
+            let spacing = ui.spacing().item_spacing;
+            ui.spacing_mut().item_spacing.y = 0.;
+            for (r, run) in runs.into_iter().enumerate() {
+                let cells = ui
+                    .horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.;
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        let mut cells = vec![];
+                        for (top, c, h, n) in run {
+                            let cell_width = column_width * n as f32 - 8.;
+                            let rect = Frame::new()
+                                .inner_margin(4)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(cell_width);
+                                    ui.set_max_width(cell_width);
+                                    ui.vertical(|ui| {
+                                        ui.set_min_height((18. * zoom).max(12.));
+                                        if r == top {
+                                            if h > 1 || n > 1 {
+                                                ui.weak(format!("Gộp {} × {}", h, n));
+                                            }
+                                            for a in top..top + h {
+                                                for j in c..c + n {
+                                                    edit_composer_para(
+                                                        ui,
+                                                        doc,
+                                                        Target::Cell(i, a * cols + j),
+                                                        id,
+                                                        zoom,
+                                                        cell_width,
+                                                        dirty,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            // Continuations are part of the anchor,
+                                            // with no duplicate or hidden editor.
+                                            ui.weak("↕");
+                                        }
+                                    });
+                                })
+                                .response
+                                .rect;
+                            cells.push((rect, (top, c)));
                         }
                         cells
-                    }).inner;
-                    // Match the tallest cell in each row, so merged content
-                    // does not leave holes in neighboring cell boundaries.
-                    let bottom=cells.iter().map(|(rect,_)|rect.bottom()).fold(0.,f32::max);
-                    for (mut rect,active) in cells {
-                        rect.max.y=bottom;
-                        ui.painter().rect_stroke(rect,0.,Stroke::new(1.0_f32,if active{BLUE}else{Color32::GRAY}),egui::StrokeKind::Inside);
-                    }
+                    })
+                    .inner;
+                let bottom = cells
+                    .iter()
+                    .map(|(rect, _)| rect.bottom())
+                    .fold(0., f32::max);
+                for (mut rect, key) in cells {
+                    rect.max.y = bottom;
+                    outlines
+                        .entry(key)
+                        .and_modify(|old| *old = old.union(rect))
+                        .or_insert(rect);
                 }
-            });
+            }
+            ui.spacing_mut().item_spacing = spacing;
+            let selection = if let Target::Cell(b, j) = doc.active {
+                if b == i {
+                    let (r, c, _, _) = match &doc.state.blocks[i] {
+                        Block::Table(t) => t.region(j / cols, j % cols),
+                        _ => unreachable!(),
+                    };
+                    Some((r, c))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            for (key, rect) in outlines {
+                ui.painter().rect_stroke(
+                    rect,
+                    0.,
+                    Stroke::new(
+                        1.0_f32,
+                        if selection == Some(key) {
+                            BLUE
+                        } else {
+                            Color32::GRAY
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
             ui.add_space(6.);
         }
     }

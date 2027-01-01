@@ -136,6 +136,30 @@ impl Office {
                 o.startup_dialog = Some(false);
             } else if path == "--new-docx" {
                 o.new("docx");
+            } else if path == "--rect-table-docx-preview" {
+                o.new("docx");
+                o.zoom = 0.8;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        use composer::{TableAction, Target};
+                        c.edit_text(Target::Paragraph(0), "Bảng gộp dọc và ngang".into());
+                        c.insert_table(3, 3);
+                        for (j, text) in ["A1", "B1", "C1", "A2", "B2", "C2", "A3", "B3", "C3"]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            c.edit_text(Target::Cell(1, j), text.into());
+                        }
+                        c.active = Target::Cell(1, 0);
+                        let _ = c.table_edit(TableAction::MergeRight);
+                        c.active = Target::Cell(1, 3);
+                        let _ = c.table_edit(TableAction::MergeRight);
+                        c.active = Target::Cell(1, 0);
+                        let _ = c.table_edit(TableAction::MergeDown);
+                        c.ribbon = 1;
+                        d.dirty = true;
+                    }
+                }
             } else if path == "--table-docx-preview" {
                 o.new("docx");
                 o.zoom = 0.85;
@@ -810,7 +834,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α11");
+                        ui.weak("DT Office   /   Rust 2.0 α12");
                     });
                 });
             });
