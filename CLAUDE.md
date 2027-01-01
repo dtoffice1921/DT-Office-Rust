@@ -31,6 +31,6 @@ Chạy test mục tiêu bằng `cargo test --locked --manifest-path rust/Cargo.t
 4. **Mỗi alpha mới cập nhật cả CLAUDE.md và HANDOFF.md**: cập nhật phần trạng thái ở đây; thêm mục phiên bản vào HANDOFF và link handoff chi tiết. Ghi CI đang chạy là đang chạy; ở lần cập nhật sau ghi kết luận, commit/run và tồn tại thật. Không xóa lịch sử hoặc đánh dấu hoàn thành trước khi CI xác minh.
 5. Ghi bước tiếp theo đủ cụ thể để Claude/Codex hoặc người phát triển tiếp tục không phải làm lại. Khi nghiệm thu xong toàn bộ, mới đề xuất bản ổn định.
 
-## Trạng thái tại Alpha 27 (1/1/2027)
-- Alpha26 đã qua CI 3 hệ điều hành 433 test; Alpha27 đã qua 437 test Linux, kiểm cache công thức số/logic/chữ giữa các sheet và ZIP bằng Python/openpyxl. CI Alpha27 chưa xác nhận tại thời điểm tạo commit.
-- Việc tiếp theo: trở lại Docs, kiểm tài liệu tổng hợp phức tạp (textbox/AlternateContent, OMML, bảng gộp, section/first-page/PAGE, tệp XML lỗi), sau đó hoàn thiện thao tác chọn/copy/paste toàn văn bản, layout nhập và in/xuất. Xem chi tiết HANDOFF.
+## Trạng thái tại Alpha 28 (1/1/2027)
+- Alpha26 đã qua CI 3 hệ điều hành 433 test; Alpha27 đã qua 437 test Linux, kiểm cache công thức số/logic/chữ giữa các sheet và ZIP bằng Python/openpyxl. CI Alpha27 đã đạt trên macOS, Windows và Linux (437 test) sau lần chạy lại; ảnh Mac VM đã đối chiếu. Alpha28 tách hộp văn bản/AlternateContent khỏi thân bài/bảng và nhân bản toàn bộ DOCX nhập từ snapshot; 440 test Linux đạt, 0 lỗi; Python kiểm ZIP/XML và LibreOffice render 3 trang giữ bố cục ngoài đúng hai dòng sửa. Alpha28 chuyển sang CI tại commit này; chưa kiểm Word thật.
+- Việc tiếp theo: hoàn thiện Docs trên tài liệu tổng hợp phức tạp (textbox/AlternateContent, OMML, bảng gộp, section/first-page/PAGE, tệp XML lỗi), sau đó hoàn thiện thao tác chọn/copy/paste toàn văn bản, layout nhập và in/xuất. Xem chi tiết HANDOFF.

@@ -455,6 +455,9 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             }
         });
         let part_index=word.part_index;
+        if word.parts[part_index].paragraphs.iter().any(|p|p.embedded) {
+            ui.weak("Hộp văn bản và các biến thể Choice/Fallback chỉ đọc, tách khỏi đoạn thân bài và lưới bảng; không phải bố cục Word.");
+        }
         let table_count=word.parts[part_index].tables.len();
         ui.horizontal_wrapped(|ui|{
             if ui.selectable_label(word.table_view.is_none(),"Đoạn văn").clicked(){word.table_view=None;word.format_target=None;}

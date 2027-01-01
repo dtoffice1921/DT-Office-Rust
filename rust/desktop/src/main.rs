@@ -394,6 +394,8 @@ impl Office {
                         d.dirty = true;
                     }
                 }
+            } else if path == "--word-duplicate-view" {
+                o.duplicate_word();
             } else if path == "--word-section-view" {
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
                     if let Content::Word(w) = &mut d.content {
@@ -462,6 +464,19 @@ impl Office {
             Err(e) => self.notice = e,
         }
     }
+    fn duplicate_word(&mut self) {
+        let Some(i) = self.current else { return };
+        self.serial += 1;
+        match self.docs[i].duplicate_imported_word(self.serial) {
+            Ok(doc) => {
+                self.current = Some(self.docs.len());
+                self.docs.push(doc);
+                self.notice =
+                    "Đã nhân bản toàn bộ DOCX sang tab mới; tệp gốc không thay đổi".into();
+            }
+            Err(e) => self.notice = e,
+        }
+    }
     fn remember(&mut self, path: PathBuf) {
         if let Some(p) = path.parent() {
             self.directory = p.to_owned()
@@ -523,6 +538,10 @@ impl Office {
     fn export_pdf(&mut self) {
         let Some(i) = self.current else { return };
         let doc = &self.docs[i];
+        if let Some(error) = doc.pdf_export_limitation() {
+            self.notice = error.into();
+            return;
+        }
         if doc.ext == "pdf" {
             return;
         }
@@ -870,6 +889,13 @@ impl Office {
                             if ui.button("Lưu thành…").clicked() {
                                 self.save(true)
                             }
+                            if matches!(self.docs[i].content,Content::Word(_)) {
+                                let duplicate=ui.button("Nhân bản DOCX")
+                                    .on_hover_text("Tạo tab độc lập chứa toàn bộ DOCX và chỉnh sửa hiện tại; giữ cấu trúc và không thay tệp gốc.");
+                                #[cfg(test)]
+                                ctx.data_mut(|d|d.insert_temp(egui::Id::new("duplicate-word-button"),duplicate.rect));
+                                if duplicate.clicked(){self.duplicate_word();}
+                            }
                             if ui.button("Xuất PDF…")
                                 .on_hover_text("Xuất nội dung dạng chữ/bảng cơ bản; chưa giữ bố cục, hình ảnh và biểu đồ Office")
                                 .clicked() {
@@ -985,7 +1011,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α27");
+                        ui.weak("DT Office   /   Rust 2.0 α28");
                     });
                 });
             });
@@ -1018,4 +1044,126 @@ fn main() -> eframe::Result<()> {
         opts,
         Box::new(|cc| Ok(Box::new(Office::init(cc)))),
     )
+}
+
+#[cfg(test)]
+mod duplicate_docx_tests {
+    use super::*;
+    #[test]
+    fn toolbar_duplicates_entire_edited_docx_into_independent_tab() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exam.docx");
+        let original = include_bytes!("../tests/data/exam-synthetic.docx");
+        fs::write(&path, original).unwrap();
+        let mut source = Document::open(200, &path).unwrap();
+        let Content::Word(w) = &mut source.content else {
+            panic!()
+        };
+        let idx = w.parts[0]
+            .paragraphs
+            .iter()
+            .position(|p| p.plain().starts_with("DÒNG THÂN BÀI SAU HỘP"))
+            .unwrap();
+        w.edit_paragraph(0, idx, "Đã biên tập trước khi nhân bản".into(), None, None)
+            .unwrap();
+        source.dirty = true;
+        let mut app = Office {
+            docs: vec![source],
+            current: Some(0),
+            serial: 200,
+            night: false,
+            zoom: 1.,
+            picker: None,
+            startup_dialog: None,
+            startup_image: false,
+            exporting_pdf: false,
+            directory: dir.path().into(),
+            close: None,
+            quitting: false,
+            notice: String::new(),
+            art: None,
+            recent: vec![],
+            side: false,
+            focus: false,
+        };
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(
+            FontFamily::Name("strong".into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let render = |app: &mut Office, events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 850.))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| app.chrome(ctx));
+            assert!(!output.shapes.is_empty());
+        };
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        let pos = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("duplicate-word-button")))
+            .unwrap()
+            .center();
+        render(&mut app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render(
+                &mut app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.current, Some(1));
+        assert!(app.docs[0].dirty);
+        assert!(app.docs[1].dirty && app.docs[1].copy_only && app.docs[1].path.is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let Content::Word(w) = &app.docs[1].content else {
+            panic!()
+        };
+        assert!(w.body_text().contains("Đã biên tập trước khi nhân bản"));
+        assert_eq!(w.parts[0].tables.len(), 1);
+        assert_eq!(w.parts[0].sections.len(), 2);
+        assert!(w.parts[0].paragraphs.iter().any(|p| p.embedded));
+        assert!(!w.can_undo());
+        let copy = dir.path().join("copied.docx");
+        app.docs[1].save(&copy).unwrap();
+        let expected = dir.path().join("original-edited.docx");
+        app.docs[0].save(&expected).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), fs::read(&expected).unwrap());
+        let Content::Word(w) = &mut app.docs[1].content else {
+            panic!()
+        };
+        w.edit_paragraph(0, idx, "Chỉ sửa bản sao".into(), None, None)
+            .unwrap();
+        let Content::Word(w) = &app.docs[0].content else {
+            panic!()
+        };
+        assert!(
+            w.body_text().contains("Đã biên tập trước khi nhân bản")
+                && !w.body_text().contains("Chỉ sửa bản sao")
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let malformed = dir.path().join("malformed.docx");
+        fs::write(
+            &malformed,
+            include_bytes!("../tests/data/exam-synthetic-malformed.docx"),
+        )
+        .unwrap();
+        app.open(malformed.clone());
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.current, Some(1));
+        assert!(!app.notice.is_empty());
+        app.export_pdf();
+        assert!(app.picker.is_none() && app.notice.contains("không tạo PDF thiếu nội dung"));
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
 }

@@ -7,7 +7,7 @@ use ironcalc::{
 };
 use std::{
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -239,12 +239,53 @@ impl Document {
             dirty: false,
         })
     }
+    // An independent untitled tab containing the entire current DOCX
+    // package (including unsaved edits), not a plain-text clipboard copy.
+    // This uses the same verified lossless serializer as Save As.
+    pub fn duplicate_imported_word(&self, id: u64) -> Result<Self> {
+        let Content::Word(word) = &self.content else {
+            return Err("Nhân bản toàn bộ chỉ hỗ trợ DOCX nhập".into());
+        };
+        let mut tmp = tempfile::tempfile().map_err(err)?;
+        word.save(&mut tmp)?;
+        tmp.rewind().map_err(err)?;
+        let mut bytes = vec![];
+        tmp.take((64 << 20) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        if bytes.len() > (64 << 20) {
+            return Err("DOCX nhân bản vượt 64 MiB".into());
+        }
+        let content = Content::Word(Box::new(WordDoc::open(bytes)?));
+        let stem = self
+            .title
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(&self.title);
+        Ok(Self {
+            id,
+            path: None,
+            ext: "docx".into(),
+            title: format!("{stem} – Bản sao.docx"),
+            dirty: true,
+            content,
+            stamp: None,
+            copy_only: true,
+        })
+    }
+    pub fn pdf_export_limitation(&self) -> Option<&'static str> {
+        matches!(&self.content,Content::Word(w) if w.has_complex_embedded_content())
+            .then_some("Chưa thể xuất PDF đầy đủ DOCX có hình/vẽ, hộp văn bản hoặc Equation. Hãy lưu DOCX và dùng trình in tương thích; không tạo PDF thiếu nội dung.")
+    }
     pub fn export_pdf(&mut self, path: &Path) -> Result<()> {
         if extension(path) != "pdf" {
             return Err("Tên tệp phải kết thúc bằng .pdf".into());
         }
         if path.try_exists().map_err(err)? {
             return Err("Tệp PDF đã tồn tại. Hãy chọn tên mới.".into());
+        }
+        if let Some(error) = self.pdf_export_limitation() {
+            return Err(error.into());
         }
         let bytes = match &mut self.content {
             Content::Text { pages, .. } => pdf_export::text_pdf(pages, self.ext == "pptx")?,

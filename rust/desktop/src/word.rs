@@ -24,6 +24,7 @@ const PARAGRAPH_LIMIT: usize = 1024 * 1024;
 const SPLIT_PART_LIMIT: usize = 2 * 1024 * 1024;
 const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 const W_NS: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const MC_NS: &[u8] = b"http://schemas.openxmlformats.org/markup-compatibility/2006";
 const W_STRICT: &[u8] = b"http://purl.oclc.org/ooxml/wordprocessingml/main";
 fn err(e: impl ToString) -> String {
     e.to_string()
@@ -824,6 +825,9 @@ impl ParagraphPieces {
 #[derive(Debug)]
 pub struct Paragraph {
     pub location: String,
+    // Text inside drawings/text boxes or an AlternateContent branch is
+    // preserved and previewed separately; it is not ordinary body flow.
+    pub embedded: bool,
     pub alignment: Option<crate::composer::Align>,
     pub spacing: Option<Box<ParagraphSpacing>>,
     pub contextual_spacing: bool,
@@ -1056,6 +1060,39 @@ struct Table {
     cell: usize,
 }
 
+fn embedded_context(path: &[String]) -> bool {
+    path.iter().any(|key| {
+        matches!(
+            key.as_str(),
+            "drawing"
+                | "pict"
+                | "object"
+                | "txbxContent"
+                | "@mc:Choice"
+                | "@mc:Fallback"
+                | "@mc:AlternateContent"
+        )
+    })
+}
+fn embedded_location(path: &[String]) -> String {
+    let mut label = if path.iter().any(|key| key == "txbxContent") {
+        "Hộp văn bản · nội dung đối tượng".to_owned()
+    } else {
+        "Nội dung đối tượng/thay thế".to_owned()
+    };
+    if let Some(branch) = path
+        .iter()
+        .rev()
+        .find(|key| matches!(key.as_str(), "@mc:Choice" | "@mc:Fallback"))
+    {
+        label.push_str(if branch == "@mc:Choice" {
+            " · Choice"
+        } else {
+            " · Fallback (dự phòng)"
+        });
+    }
+    label
+}
 fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
     let mut r = NsReader::from_str(&source);
     let mut path: Vec<String> = vec![];
@@ -1091,6 +1128,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
             }
             _ => None,
         };
+        let mc = matches!(&ns,ResolveResult::Bound(n) if n.as_ref()==MC_NS);
         let math = matches!(ns,ResolveResult::Bound(n) if n.as_ref()==b"http://schemas.openxmlformats.org/officeDocument/2006/math"||n.as_ref()==b"http://purl.oclc.org/ooxml/officeDocument/math");
         let empty = matches!(&event, Event::Empty(_));
         let end = r.buffer_position() as usize;
@@ -1099,9 +1137,27 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 let key = if word {
                     local.clone()
+                } else if mc {
+                    format!("@mc:{local}")
                 } else {
                     format!("!{local}")
                 };
+                let embedded = embedded_context(&path);
+                // Validate attributes even inside objects we do not interpret.
+                for a in e.attributes() {
+                    let a = a.map_err(err)?;
+                    let (ans, _) = r.resolve_attribute(a.key);
+                    if matches!(ans, ResolveResult::Unknown(_)) {
+                        return Err("Tiền tố thuộc tính XML Word chưa khai báo".into());
+                    }
+                    let value = a.decode_and_unescape_value(r.decoder()).map_err(err)?;
+                    if !value
+                        .chars()
+                        .all(|c| xml_char(c) || matches!(c, '\n' | '\r' | '\t'))
+                    {
+                        return Err("Ký tự thuộc tính XML Word không hợp lệ".into());
+                    }
+                }
                 let preview_soft_break = word
                     && local == "br"
                     && empty
@@ -1655,7 +1711,13 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                 let parent = path.last().map(String::as_str);
                 let grand = path.iter().rev().nth(1).map(String::as_str);
                 let direct_section = key == "sectPr"
-                    && (parent == Some("body") || (parent == Some("pPr") && grand == Some("p")));
+                    && !embedded
+                    && (parent == Some("body")
+                        || (parent == Some("pPr")
+                            && grand == Some("p")
+                            && stack
+                                .last()
+                                .is_some_and(|&p| paragraphs[p].location.is_empty())));
                 if direct_section && section_depth.is_none() {
                     sections.push(SectionLayout {
                         end_paragraph: stack.last().copied(),
@@ -1708,7 +1770,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         }
                     }
                 }
-                if let Some(t) = tables.last() {
+                if let Some(t) = tables.last().filter(|_| !embedded) {
                     let layout = &mut layouts[t.number - 1];
                     match key.as_str() {
                         "gridCol" if parent == Some("tblGrid") && grand == Some("tbl") => {
@@ -1748,7 +1810,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                     }
                 }
                 match key.as_str() {
-                    "tbl" if !empty => {
+                    "tbl" if !empty && !embedded => {
                         let parent = tables.last().and_then(|t| {
                             (t.row > 0 && t.cell > 0).then(|| (t.number - 1, t.row - 1, t.cell - 1))
                         });
@@ -1762,14 +1824,14 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             ..Default::default()
                         });
                     }
-                    "tr" => {
+                    "tr" if !embedded => {
                         if let Some(t) = tables.last_mut() {
                             t.row += 1;
                             t.cell = 0;
                             layouts[t.number - 1].rows.push(RowLayout::default());
                         }
                     }
-                    "tc" => {
+                    "tc" if !embedded => {
                         if let Some(t) = tables.last_mut() {
                             t.cell += 1;
                             if let Some(row) = layouts[t.number - 1].rows.last_mut() {
@@ -1790,7 +1852,9 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                 "document" | "body" | "hdr" | "ftr" | "tbl" | "tr" | "tc"
                             )
                         });
-                        let location = if let Some(t) = tables.last() {
+                        let location = if embedded {
+                            embedded_location(&path)
+                        } else if let Some(t) = tables.last() {
                             format!(
                                 "Bảng {} · hàng {} · ô {} · cấp {}",
                                 t.number,
@@ -1802,7 +1866,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             String::new()
                         };
                         let i = paragraphs.len();
-                        if let Some(t) = tables.last() {
+                        if let Some(t) = tables.last().filter(|_| !embedded) {
                             if let Some(cell) = layouts[t.number - 1]
                                 .rows
                                 .last_mut()
@@ -1864,6 +1928,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         new_opening.push('>');
                         paragraphs.push(Paragraph {
                             location,
+                            embedded,
                             alignment: None,
                             spacing: None,
                             contextual_spacing: false,
@@ -1890,7 +1955,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                 has_identity,
                                 safe: split_safe,
                             },
-                            protected: !safe_ancestors || field_depth > 0 || empty,
+                            protected: embedded || !safe_ancestors || field_depth > 0 || empty,
                             runs: vec![],
                             equation_tokens: vec![],
                             has_equation: false,
@@ -2047,11 +2112,14 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         paragraphs[p].split_anchor.close = start;
                         paragraphs[p].split_anchor.range.end = end;
                     }
-                    "tbl" => {
+                    "tbl" if !embedded_context(&path) => {
                         tables.pop().ok_or("Bảng Word không hợp lệ")?;
                     }
                     _ => {}
                 }
+            }
+            Event::GeneralRef(_) if unescape(&source[start..end]).is_err() => {
+                return Err("Tham chiếu thực thể XML Word không hợp lệ".into());
             }
             Event::Text(_) | Event::GeneralRef(_)
                 if active_text.is_none() && !source[start..end].trim().is_empty() =>
@@ -2106,6 +2174,7 @@ fn xml_char(c: char) -> bool {
 }
 fn same_paragraph_structure(a: &Paragraph, b: &Paragraph) -> bool {
     a.location == b.location
+        && a.embedded == b.embedded
         && a.alignment == b.alignment
         && a.spacing == b.spacing
         && a.contextual_spacing == b.contextual_spacing
@@ -3749,10 +3818,18 @@ impl WordDoc {
         }
         Ok(count)
     }
+    pub fn has_complex_embedded_content(&self) -> bool {
+        self.parts.iter().any(|part| {
+            part.paragraphs
+                .iter()
+                .any(|p| p.embedded || p.has_picture || p.has_equation)
+        })
+    }
     pub fn body_text(&self) -> String {
         self.parts[0]
             .paragraphs
             .iter()
+            .filter(|p| !p.embedded)
             .map(Paragraph::plain)
             .collect::<Vec<_>>()
             .join("\n")
@@ -3772,7 +3849,9 @@ impl WordDoc {
                     return Err("Số đoạn Word thay đổi không mong muốn".into());
                 }
                 for (after, before) in checked.paragraphs.iter().zip(&part.paragraphs) {
-                    if after.alignment != before.alignment
+                    if after.embedded != before.embedded
+                        || after.location != before.location
+                        || after.alignment != before.alignment
                         || after.spacing != before.spacing
                         || after.contextual_spacing != before.contextual_spacing
                         || after.has_page_break != before.has_page_break
@@ -6664,6 +6743,246 @@ mod tests {
             member(&output, MAIN),
             body.replace("Đoạn tự do", "Đoạn tự do đổi")
         );
+    }
+    const EXAM: &[u8] = include_bytes!("../tests/data/exam-synthetic.docx");
+    const EXAM_BAD: &[u8] = include_bytes!("../tests/data/exam-synthetic-malformed.docx");
+    const EXAM_BODY: &str = "DÒNG THÂN BÀI SAU HỘP: CHỈNH SỬA AN TOÀN";
+    const EXAM_BODY_NEW: &str = "DÒNG THÂN BÀI SAU HỘP: ĐÃ CHỈNH SỬA";
+    const EXAM_HEADER: &str = "PHẦN B – ĐẦU TRANG ĐẦU RIÊNG";
+    const EXAM_HEADER_NEW: &str = "PHẦN B – ĐẦU TRANG ĐẦU ĐÃ SỬA";
+    fn exam_targets(w: &WordDoc) -> (usize, usize, usize) {
+        let body = &w.parts[0];
+        assert_eq!(
+            body.tables.len(),
+            1,
+            "object tables must not enter body grid"
+        );
+        assert_eq!(body.tables[0].rows.len(), 3);
+        assert_eq!(body.tables[0].rows[0].cells[0].span, 3);
+        let embedded = body
+            .paragraphs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.embedded)
+            .collect::<Vec<_>>();
+        assert_eq!(embedded.len(), 6);
+        assert!(
+            embedded
+                .iter()
+                .all(|(_, p)| !p.editable() && p.location.contains("Hộp văn bản"))
+        );
+        assert_eq!(
+            embedded
+                .iter()
+                .filter(|(_, p)| p.location.contains("Choice"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            embedded
+                .iter()
+                .filter(|(_, p)| p.location.contains("Fallback"))
+                .count(),
+            3
+        );
+        let grid = body.tables[0]
+            .rows
+            .iter()
+            .flat_map(|r| r.cells.iter())
+            .flat_map(|c| c.paragraphs.iter())
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(grid.iter().all(|&i| !body.paragraphs[i].embedded));
+        let cell = body
+            .paragraphs
+            .iter()
+            .position(|p| p.plain() == "DÒNG Ô BẢNG SAU HỘP")
+            .unwrap();
+        assert!(grid.contains(&cell) && body.paragraphs[cell].editable());
+        assert_eq!(body.sections.len(), 2);
+        assert!(body.sections[1].first_page);
+        assert_eq!(body.sections[1].page_start, Some(1));
+        assert!(
+            body.paragraphs
+                .iter()
+                .any(|p| p.has_equation && p.equation_tokens.iter().any(|t| t == "v="))
+        );
+        assert!(!w.body_text().contains("GHI CHÚ HỘP VĂN BẢN"));
+        assert!(!w.body_text().contains("BẢNG BÊN TRONG HỘP"));
+        let i = body
+            .paragraphs
+            .iter()
+            .position(|p| p.plain() == EXAM_BODY || p.plain() == EXAM_BODY_NEW)
+            .unwrap();
+        assert!(body.paragraphs[i].editable() && body.paragraphs[i].location.is_empty());
+        let rid = &body.sections[1]
+            .references
+            .iter()
+            .find(|(k, v, _)| k == "headerReference" && v == "first")
+            .unwrap()
+            .2;
+        let hp = w.section_part("headerReference", rid).unwrap();
+        let hi = w.parts[hp]
+            .paragraphs
+            .iter()
+            .position(|p| p.plain() == EXAM_HEADER || p.plain() == EXAM_HEADER_NEW)
+            .unwrap();
+        assert!(w.parts[hp].paragraphs[hi].editable());
+        (i, hp, hi)
+    }
+    #[test]
+    fn complex_exam_fixture_edit_header_body_and_undo_preserves_exact_package() {
+        use crate::document::{Content, Document as OfficeDocument};
+        use eframe::egui::{
+            self, Event, Id, Key, Modifiers, RawInput, Rect, TextEdit,
+            text::{CCursor, CCursorRange},
+        };
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("exam.docx");
+        fs::write(&source, EXAM).unwrap();
+        let mut doc = OfficeDocument::open(170, &source).unwrap();
+        let (body, hp, hi) = match &doc.content {
+            Content::Word(w) => exam_targets(w),
+            _ => panic!(),
+        };
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("strong".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let render = |doc: &mut OfficeDocument, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 1000.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 1., true).unwrap()
+            });
+            assert!(!out.shapes.is_empty());
+        };
+        for (part, idx, old, new) in [
+            (0, body, EXAM_BODY, EXAM_BODY_NEW),
+            (hp, hi, EXAM_HEADER, EXAM_HEADER_NEW),
+        ] {
+            let Content::Word(w) = &mut doc.content else {
+                panic!()
+            };
+            w.part_index = part;
+            w.page = idx / 30;
+            w.table_view = None;
+            render(&mut doc, vec![]);
+            let widget = Id::new(("word-paragraph", 170u64, part, idx, false));
+            let mut state = TextEdit::load_state(&ctx, widget).unwrap();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(old.chars().count()),
+            )));
+            state.store(&ctx, widget);
+            ctx.memory_mut(|m| m.request_focus(widget));
+            render(&mut doc, vec![]);
+            render(&mut doc, vec![Event::Text(new.into())]);
+            let Content::Word(w) = &doc.content else {
+                panic!()
+            };
+            assert_eq!(w.parts[part].paragraphs[idx].plain(), new);
+            assert!(ctx.memory(|m| m.has_focus(widget)));
+        }
+        assert!(doc.dirty);
+        let output = dir.path().join("exam-edited.docx");
+        doc.save(&output).unwrap();
+        assert!(!doc.dirty);
+        assert_eq!(fs::read(&source).unwrap(), EXAM);
+        let edited = fs::read(&output).unwrap();
+        let Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        let header = w.parts[hp].name.clone();
+        let mut a = ZipArchive::new(Cursor::new(EXAM)).unwrap();
+        let mut b = ZipArchive::new(Cursor::new(&edited)).unwrap();
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.comment(), b.comment());
+        for k in 0..a.len() {
+            let mut left = a.by_index(k).unwrap();
+            let mut right = b.by_index(k).unwrap();
+            let name = left.name().unwrap().into_owned();
+            assert_eq!(name, right.name().unwrap());
+            let mut l = vec![];
+            let mut r = vec![];
+            left.read_to_end(&mut l).unwrap();
+            right.read_to_end(&mut r).unwrap();
+            if name == MAIN {
+                assert_eq!(
+                    r,
+                    String::from_utf8(l)
+                        .unwrap()
+                        .replace(EXAM_BODY, EXAM_BODY_NEW)
+                        .as_bytes()
+                );
+            } else if name == header {
+                assert_eq!(
+                    r,
+                    String::from_utf8(l)
+                        .unwrap()
+                        .replace(EXAM_HEADER, EXAM_HEADER_NEW)
+                        .as_bytes()
+                );
+            } else {
+                assert_eq!(l, r, "{name}");
+            }
+        }
+        let mut reopened = OfficeDocument::open(171, &output).unwrap();
+        let Content::Word(w) = &reopened.content else {
+            panic!()
+        };
+        let (i, h, j) = exam_targets(w);
+        assert_eq!(w.parts[0].paragraphs[i].plain(), EXAM_BODY_NEW);
+        assert_eq!(w.parts[h].paragraphs[j].plain(), EXAM_HEADER_NEW);
+        let pdf = dir.path().join("incomplete.pdf");
+        assert!(reopened.export_pdf(&pdf).is_err());
+        assert!(!pdf.exists());
+        // Use the same Cmd/Ctrl-Z entrypoint as the editor, including after Save.
+        let key = |m| Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        };
+        render(&mut doc, vec![key(Modifiers::COMMAND)]);
+        render(&mut doc, vec![key(Modifiers::COMMAND)]);
+        let und = dir.path().join("exam-undo.docx");
+        doc.save(&und).unwrap();
+        assert_eq!(fs::read(&und).unwrap(), EXAM);
+        render(&mut doc, vec![key(Modifiers::COMMAND | Modifiers::SHIFT)]);
+        render(&mut doc, vec![key(Modifiers::COMMAND | Modifiers::SHIFT)]);
+        let red = dir.path().join("exam-redo.docx");
+        doc.save(&red).unwrap();
+        assert_eq!(fs::read(red).unwrap(), edited);
+        if let Some(out) = std::env::var_os("DT_EXAM_SMOKE_DIR") {
+            let out = std::path::PathBuf::from(out);
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("exam-source.docx"), EXAM).unwrap();
+            fs::write(out.join("exam-malformed.docx"), EXAM_BAD).unwrap();
+            fs::copy(&output, out.join("exam-edited.docx")).unwrap();
+            fs::copy(&und, out.join("exam-undo.docx")).unwrap();
+        }
+    }
+    #[test]
+    fn malformed_exam_textbox_rejected_before_any_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("malformed.docx");
+        std::fs::write(&path, EXAM_BAD).unwrap();
+        assert!(WordDoc::open(EXAM_BAD.to_vec()).is_err());
+        assert!(crate::document::Document::open(172, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), EXAM_BAD);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     #[test]
     fn repeatedly_save_reopen_and_revert_without_losing_other_parts() {
