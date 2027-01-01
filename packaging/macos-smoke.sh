@@ -197,3 +197,8 @@ DT_PARTIAL_FORMAT_SMOKE_DIR="$work/imported-partial-format" cargo +stable test -
 python3 packaging/imported-partial-format-check.py "$work/imported-partial-format"
 run_case imported_partial_before "$work/imported-partial-format/source.docx"
 run_case imported_partial_after "$work/imported-partial-format/partial.docx"
+mkdir -p "$work/imported-font"
+DT_FONT_SMOKE_DIR="$work/imported-font" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::imported_font_gui_cross_runs_save_and_reopen -- --nocapture
+python3 packaging/imported-font-align-check.py "$work/imported-font"
+run_case imported_font_after "$work/imported-font/font.docx"
+run_case imported_align_after "$work/imported-font/aligned.docx"

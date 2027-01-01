@@ -175,6 +175,8 @@ pub struct DirectStyle {
     pub underline: bool,
     pub half_points: Option<u16>,
     pub color: Option<[u8; 3]>,
+    // Some only when all four script faces are explicitly the same known font.
+    pub font: Option<usize>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StyleKind {
@@ -183,6 +185,7 @@ pub enum StyleKind {
     Underline,
     Size,
     Color,
+    Font,
 }
 impl StyleKind {
     fn index(self) -> usize {
@@ -192,6 +195,7 @@ impl StyleKind {
             Self::Underline => 2,
             Self::Size => 3,
             Self::Color => 4,
+            Self::Font => 5,
         }
     }
     fn rank(self) -> usize {
@@ -201,6 +205,7 @@ impl StyleKind {
             Self::Underline => rpr_rank("u"),
             Self::Size => rpr_rank("sz"),
             Self::Color => rpr_rank("color"),
+            Self::Font => rpr_rank("rFonts"),
         }
     }
     fn from_name(name: &str) -> Option<Self> {
@@ -210,6 +215,7 @@ impl StyleKind {
             "u" => Self::Underline,
             "sz" => Self::Size,
             "color" => Self::Color,
+            "rFonts" => Self::Font,
             _ => return None,
         })
     }
@@ -221,6 +227,7 @@ pub enum StyleEdit {
     Underline(bool),
     Size(u16),
     Color([u8; 3]),
+    Font(usize),
 }
 impl StyleEdit {
     pub fn kind(self) -> StyleKind {
@@ -230,6 +237,7 @@ impl StyleEdit {
             Self::Underline(_) => StyleKind::Underline,
             Self::Size(_) => StyleKind::Size,
             Self::Color(_) => StyleKind::Color,
+            Self::Font(_) => StyleKind::Font,
         }
     }
     fn apply(self, style: &mut DirectStyle) {
@@ -239,6 +247,7 @@ impl StyleEdit {
             Self::Underline(v) => style.underline = v,
             Self::Size(v) => style.half_points = Some(v),
             Self::Color(v) => style.color = Some(v),
+            Self::Font(v) => style.font = Some(v),
         }
     }
     fn matches(self, style: DirectStyle) -> bool {
@@ -253,6 +262,12 @@ impl StyleEdit {
             Self::Underline(v) => ("u", if v { "single" } else { "none" }.into()),
             Self::Size(v) => ("sz", v.to_string()),
             Self::Color([r, g, b]) => ("color", format!("{r:02X}{g:02X}{b:02X}")),
+            Self::Font(v) => {
+                let face = crate::composer::FONTS[v];
+                return format!(
+                    r#"<dtw:rFonts xmlns:dtw="{ns}" dtw:ascii="{face}" dtw:hAnsi="{face}" dtw:eastAsia="{face}" dtw:cs="{face}"/>"#
+                );
+            }
         };
         // The local prefix is bound to the actual run namespace. No reliance
         // on arbitrary document prefixes or default attribute namespaces.
@@ -308,7 +323,7 @@ fn rpr_rank(name: &str) -> usize {
     .position(|&v| v == name)
     .unwrap_or(usize::MAX)
 }
-type StyleOverrides = [Option<StyleEdit>; 5];
+type StyleOverrides = [Option<StyleEdit>; 6];
 #[derive(Debug)]
 struct RprAnchor {
     opening: Range<usize>,
@@ -325,8 +340,8 @@ struct StyleAnchor {
     rpr: Option<RprAnchor>,
     rpr_children: Vec<(usize, usize)>,
     rpr_close: Option<usize>,
-    properties: [Option<Range<usize>>; 5],
-    blocked: [bool; 5],
+    properties: [Option<Range<usize>>; 6],
+    blocked: [bool; 6],
     valid: bool,
 }
 impl StyleAnchor {
@@ -404,9 +419,102 @@ pub struct Run {
     style_anchor: Option<StyleAnchor>,
     space: Option<String>,
 }
+// Track only direct paragraph alignment; the rest of pPr is never rebuilt.
+#[derive(Debug)]
+struct AlignAnchor {
+    ns: &'static str,
+    p_end: usize,
+    ppr: Option<RprAnchor>,
+    before_successor: Option<usize>,
+    close: Option<usize>,
+    jc: Option<Range<usize>>,
+    blocked: bool,
+    seen_run: bool,
+}
+impl AlignAnchor {
+    fn patch(&self, source: &str, align: crate::composer::Align) -> Result<(Range<usize>, String)> {
+        use crate::composer::Align;
+        if self.blocked {
+            return Err("Thuộc tính đoạn phức tạp; giữ nguyên".into());
+        }
+        let val = match align {
+            Align::Left => "left",
+            Align::Center => "center",
+            Align::Right => "right",
+            Align::Justify => "both",
+        };
+        let ns = self.ns;
+        let jc = format!(r#"<dtw:jc xmlns:dtw="{ns}" dtw:val="{val}"/>"#);
+        if let Some(range) = &self.jc {
+            return Ok((range.clone(), jc));
+        }
+        if let Some(ppr) = &self.ppr {
+            if ppr.empty {
+                let tag = source
+                    .get(ppr.opening.clone())
+                    .and_then(|t| t.strip_suffix("/>"))
+                    .ok_or("Thẻ pPr không hợp lệ")?;
+                return Ok((ppr.opening.clone(), format!("{tag}>{jc}</{}>", ppr.name)));
+            }
+            let pos = self
+                .before_successor
+                .or(self.close)
+                .ok_or("Thẻ pPr chưa đóng")?;
+            return Ok((pos..pos, jc));
+        }
+        Ok((
+            self.p_end..self.p_end,
+            format!(r#"<dtw:pPr xmlns:dtw="{ns}">{jc}</dtw:pPr>"#),
+        ))
+    }
+}
+fn ppr_rank(name: &str) -> Option<usize> {
+    [
+        "pStyle",
+        "keepNext",
+        "keepLines",
+        "pageBreakBefore",
+        "framePr",
+        "widowControl",
+        "numPr",
+        "suppressLineNumbers",
+        "pBdr",
+        "shd",
+        "tabs",
+        "suppressAutoHyphens",
+        "kinsoku",
+        "wordWrap",
+        "overflowPunct",
+        "topLinePunct",
+        "autoSpaceDE",
+        "autoSpaceDN",
+        "bidi",
+        "adjustRightInd",
+        "snapToGrid",
+        "spacing",
+        "ind",
+        "contextualSpacing",
+        "mirrorIndents",
+        "suppressOverlap",
+        "jc",
+        "textDirection",
+        "textAlignment",
+        "textboxTightWrap",
+        "outlineLvl",
+        "divId",
+        "cnfStyle",
+        "rPr",
+        "sectPr",
+        "pPrChange",
+    ]
+    .iter()
+    .position(|&n| n == name)
+}
 #[derive(Debug)]
 pub struct Paragraph {
     pub location: String,
+    pub alignment: Option<crate::composer::Align>,
+    align_anchor: AlignAnchor,
     pub protected: bool,
     pub runs: Vec<Run>,
     pub equation_tokens: Vec<String>,
@@ -659,7 +767,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             rpr_children: vec![],
                             rpr_close: None,
                             properties: std::array::from_fn(|_| None),
-                            blocked: [false; 5],
+                            blocked: [false; 6],
                             valid: true,
                         })
                     } else {
@@ -755,6 +863,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         let i = kind.index();
                         // Only replace an empty, unambiguous property with no
                         // additional attributes. All other rPr bytes remain.
+                        let mut font_attrs = std::collections::HashSet::new();
                         let simple_attrs = e.attributes().all(|a| {
                             a.is_ok_and(|a| {
                                 let key=a.key.as_ref();
@@ -762,7 +871,13 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                 // have no scope outside it and may be replaced.
                                 if key==b"xmlns"||key.starts_with(b"xmlns:"){return true;}
                                 let (ans, local) = r.resolve_attribute(a.key);
-                                matches!(&ans,ResolveResult::Bound(n) if n.as_ref()==anchor.ns.as_bytes()) && local.as_ref() == b"val"
+                                if !matches!(&ans,ResolveResult::Bound(n) if n.as_ref()==anchor.ns.as_bytes()) {return false;}
+                                if kind == StyleKind::Font {
+                                    // User explicitly chooses all script faces, so theme selectors
+                                    // may be replaced. Hint and unknown attrs are not discarded.
+                                    matches!(local.as_ref(), b"ascii"|b"hAnsi"|b"eastAsia"|b"cs"|b"asciiTheme"|b"hAnsiTheme"|b"eastAsiaTheme"|b"cstheme")
+                                        && font_attrs.insert(local.as_ref().to_vec())
+                                } else { local.as_ref() == b"val" }
                             })
                         });
                         if !empty
@@ -788,6 +903,51 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             run_style.half_points = local_attr(&e, b"val")?
                                 .and_then(|v| v.parse::<u16>().ok())
                                 .filter(|v| (8..=288).contains(v))
+                        }
+                        "rFonts" => {
+                            // Do not treat partial script assignments or theme-driven fonts
+                            // as an explicit all-script match in the no-op/history checks.
+                            let mut faces = [None; 4];
+                            let mut explicit = true;
+                            for attr in e.attributes() {
+                                let a = attr.map_err(|e| e.to_string())?;
+                                if a.key.as_ref() == b"xmlns"
+                                    || a.key.as_ref().starts_with(b"xmlns:")
+                                {
+                                    continue;
+                                }
+                                let (ans, key) = r.resolve_attribute(a.key);
+                                if !matches!(&ans, ResolveResult::Bound(n) if Some(n.as_ref()) == word_ns.map(str::as_bytes))
+                                {
+                                    explicit = false;
+                                    continue;
+                                }
+                                let idx = match key.as_ref() {
+                                    b"ascii" => 0,
+                                    b"hAnsi" => 1,
+                                    b"eastAsia" => 2,
+                                    b"cs" => 3,
+                                    _ => {
+                                        explicit = false;
+                                        continue;
+                                    }
+                                };
+                                let val =
+                                    unescape(std::str::from_utf8(a.value.as_ref()).map_err(err)?)
+                                        .map_err(err)?;
+                                let face = crate::composer::FONTS
+                                    .iter()
+                                    .position(|name| *name == val.as_ref());
+                                if faces[idx].is_some() || face.is_none() {
+                                    explicit = false;
+                                }
+                                faces[idx] = face;
+                            }
+                            run_style.font = if explicit && faces.iter().all(|f| *f == faces[0]) {
+                                faces[0]
+                            } else {
+                                None
+                            };
                         }
                         "color" => {
                             run_style.color = local_attr(&e, b"val")?
@@ -816,6 +976,81 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             && !matches!(key.as_str(), "rPr" | "t"))
                     {
                         paragraphs[p].protected = true;
+                    }
+                }
+                if let Some(&p) = stack.last() {
+                    let parent = path.last().map(String::as_str);
+                    let grand = path.iter().rev().nth(1).map(String::as_str);
+                    let para = &mut paragraphs[p];
+                    let anchor = &mut para.align_anchor;
+                    if parent == Some("p") {
+                        if key == "r" {
+                            anchor.seen_run = true;
+                        }
+                        if key == "pPr" {
+                            if anchor.ppr.is_some() || anchor.seen_run || word_ns != Some(anchor.ns)
+                            {
+                                anchor.blocked = true;
+                            } else {
+                                anchor.ppr = Some(RprAnchor {
+                                    opening: start..end,
+                                    name: String::from_utf8_lossy(e.name().as_ref()).into_owned(),
+                                    empty,
+                                });
+                            }
+                        }
+                    }
+                    if parent == Some("pPr") && grand == Some("p") {
+                        let rank = ppr_rank(&local);
+                        if word_ns != Some(anchor.ns)
+                            || rank.is_none()
+                            || matches!(key.as_str(), "bidi" | "textDirection")
+                        {
+                            anchor.blocked = true;
+                        }
+                        if rank.is_some_and(|r| r > ppr_rank("jc").unwrap()) {
+                            anchor.before_successor.get_or_insert(start);
+                        }
+                        if key == "jc" {
+                            let mut value = None;
+                            let mut valid =
+                                empty && anchor.jc.is_none() && word_ns == Some(anchor.ns);
+                            for attr in e.attributes() {
+                                let attr = attr.map_err(err)?;
+                                let k = attr.key.as_ref();
+                                if k == b"xmlns" || k.starts_with(b"xmlns:") {
+                                    continue;
+                                }
+                                let (ans, local) = r.resolve_attribute(attr.key);
+                                if local.as_ref() != b"val"
+                                    || !matches!(&ans,ResolveResult::Bound(n) if n.as_ref()==anchor.ns.as_bytes())
+                                    || value.is_some()
+                                {
+                                    valid = false;
+                                    continue;
+                                }
+                                value = Some(
+                                    unescape(
+                                        std::str::from_utf8(attr.value.as_ref()).map_err(err)?,
+                                    )
+                                    .map_err(err)?
+                                    .into_owned(),
+                                );
+                            }
+                            use crate::composer::Align;
+                            para.alignment = match value.as_deref() {
+                                Some("left") => Some(Align::Left),
+                                Some("center") => Some(Align::Center),
+                                Some("right") => Some(Align::Right),
+                                Some("both") => Some(Align::Justify),
+                                _ => None,
+                            };
+                            if !valid || value.is_none() {
+                                anchor.blocked = true;
+                            } else {
+                                anchor.jc = Some(start..end);
+                            }
+                        }
                     }
                 }
                 if word && local == "br" && local_attr(&e, b"type")?.as_deref() == Some("page") {
@@ -1033,6 +1268,17 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         }
                         paragraphs.push(Paragraph {
                             location,
+                            alignment: None,
+                            align_anchor: AlignAnchor {
+                                ns: word_ns.expect("Word paragraph namespace"),
+                                p_end: end,
+                                ppr: None,
+                                before_successor: None,
+                                close: None,
+                                jc: None,
+                                blocked: empty,
+                                seen_run: false,
+                            },
                             protected: !safe_ancestors || field_depth > 0 || empty,
                             runs: vec![],
                             equation_tokens: vec![],
@@ -1148,7 +1394,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     text: decoded,
                                     style: t.style,
                                     original_style: t.style,
-                                    overrides: [None; 5],
+                                    overrides: [None; 6],
                                     style_anchor: None,
                                     space: t.space,
                                 });
@@ -1156,6 +1402,11 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     p.protected = true;
                                 }
                             }
+                        }
+                    }
+                    "pPr" if path.last().is_some_and(|v| v == "p") => {
+                        if let Some(&p) = stack.last() {
+                            paragraphs[p].align_anchor.close = Some(start);
                         }
                     }
                     "rPr"
@@ -1236,6 +1487,7 @@ fn xml_char(c: char) -> bool {
 }
 fn same_paragraph_structure(a: &Paragraph, b: &Paragraph) -> bool {
     a.location == b.location
+        && a.alignment == b.alignment
         && a.protected == b.protected
         && a.equation_tokens == b.equation_tokens
         && a.has_equation == b.has_equation
@@ -1375,7 +1627,8 @@ impl Part {
                     .iter()
                     .map(|p| {
                         p.location.len()
-                            + 128
+                            + 320
+                            + p.align_anchor.ppr.as_ref().map_or(0, |a| a.name.len())
                             + p.runs
                                 .iter()
                                 .map(|r| {
@@ -1748,6 +2001,9 @@ impl WordDoc {
         if matches!(edit,StyleEdit::Size(n) if !(16..=144).contains(&n)) {
             return Err("Cỡ chữ ngoài khoảng 8–72 pt".into());
         }
+        if matches!(edit, StyleEdit::Font(n) if n >= crate::composer::FONTS.len()) {
+            return Err("Phông chữ không hợp lệ".into());
+        }
         let selected = self.style_runs(part, paragraph, range.clone(), edit.kind())?;
         let p = &self.parts[part].paragraphs[paragraph];
         let mut offset = 0;
@@ -1970,6 +2226,60 @@ impl WordDoc {
         self.redo.clear();
         Ok(true)
     }
+    pub fn can_align(&self, part: usize, paragraph: usize) -> Result<()> {
+        if self.locked_reason.is_some() {
+            return Err("Tài liệu được bảo vệ".into());
+        }
+        let part = self.parts.get(part).ok_or("Không còn phần Word")?;
+        let p = part.paragraphs.get(paragraph).ok_or("Không còn đoạn")?;
+        if !p.continuous_editable()
+            || p.align_anchor.blocked
+            || part.original.len() > SPLIT_PART_LIMIT
+            || part.snapshot_size() > SNAPSHOT_LIMIT
+        {
+            return Err("Đoạn phức tạp hoặc phần quá lớn; không đổi căn đoạn".into());
+        }
+        Ok(())
+    }
+    pub fn align_paragraph(
+        &mut self,
+        part: usize,
+        paragraph: usize,
+        align: crate::composer::Align,
+    ) -> Result<bool> {
+        self.can_align(part, paragraph)?;
+        let old = &self.parts[part];
+        if old.paragraphs[paragraph].alignment == Some(align) {
+            return Ok(false);
+        }
+        let source = old.patched(false)?.unwrap_or_else(|| old.original.clone());
+        if source.len() > SPLIT_PART_LIMIT {
+            return Err("Phần Word quá lớn".into());
+        }
+        let mut base = parse_part(old.name.clone(), old.kind, source)?;
+        if !same_part_content(old, &base) {
+            return Err("Nội dung trước căn đoạn không khớp".into());
+        }
+        let (range, value) = base.paragraphs[paragraph]
+            .align_anchor
+            .patch(&base.original, align)?;
+        let mut source = base.original.clone();
+        source.replace_range(range, &value);
+        if source.len() > SPLIT_PART_LIMIT {
+            return Err("Phần Word sau sửa quá lớn".into());
+        }
+        let mut next = parse_part(old.name.clone(), old.kind, source)?;
+        base.paragraphs[paragraph].alignment = Some(align);
+        if !same_part_content(&base, &next) || next.snapshot_size() > SNAPSHOT_LIMIT {
+            return Err("Nội dung sau căn đoạn không khớp".into());
+        }
+        next.title = old.title.clone();
+        next.baseline_modified = true;
+        let other = Box::new(std::mem::replace(&mut self.parts[part], next));
+        Self::push_history(&mut self.undo, History::Part { index: part, other });
+        self.redo.clear();
+        Ok(true)
+    }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -2100,7 +2410,8 @@ impl WordDoc {
                     return Err("Số đoạn Word thay đổi không mong muốn".into());
                 }
                 for (after, before) in checked.paragraphs.iter().zip(&part.paragraphs) {
-                    if after.has_page_break != before.has_page_break
+                    if after.alignment != before.alignment
+                        || after.has_page_break != before.has_page_break
                         || after.has_picture != before.has_picture
                         || after.has_equation != before.has_equation
                         || after.equation_tokens != before.equation_tokens
@@ -2407,7 +2718,173 @@ mod tests {
         }
     }
     #[test]
+    fn font_explicit_theme_replacement_partial_and_undo() {
+        let orig = r#"<q:rFonts q:ascii="Calibri" q:hAnsiTheme="minorHAnsi" q:eastAsiaTheme="minorEastAsia" q:cstheme="minorBidi"/>"#;
+        let doc = DOC.replace("<q:b/>", &format!("{orig}<q:b/>"));
+        let bytes = fixture(&doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert_eq!(w.parts[0].paragraphs[0].runs[0].style.font, None);
+        let edit = StyleEdit::Font(1);
+        assert!(w.format_range(0, 0, 2..5, edit).unwrap());
+        let r = &w.parts[0].paragraphs[0].runs;
+        assert_eq!(
+            r.iter().map(|r| r.style.font).collect::<Vec<_>>(),
+            vec![None, Some(1), None, None]
+        );
+        let expected=doc.replace(&format!("<q:r><q:rPr>{orig}<q:b/></q:rPr><q:t>Tiêu đề</q:t></q:r>"),
+            &format!("<q:r><q:rPr>{orig}<q:b/></q:rPr><q:t>Ti</q:t></q:r><q:r><q:rPr>{}<q:b/></q:rPr><q:t xml:space=\"preserve\">êu </q:t></q:r><q:r><q:rPr>{orig}<q:b/></q:rPr><q:t>đề</q:t></q:r>",edit.xml(std::str::from_utf8(W_NS).unwrap())));
+        let saved = save(&w).unwrap();
+        assert_eq!(member(&saved, MAIN), expected);
+        assert!(!w.format_range(0, 0, 2..5, edit).unwrap());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), expected);
+    }
+    #[test]
+    fn font_strict_explicit_noop_insert_and_restore() {
+        let doc = r#"<document xmlns="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:q="http://purl.oclc.org/ooxml/wordprocessingml/main"><body><p><r><rPr><rFonts q:ascii="Arial" q:hAnsi="Arial" q:eastAsia="Arial" q:cs="Arial"/><b/></rPr><t>ABC</t></r><r><rPr/><t>DEF</t></r></p><sectPr/></body></document>"#;
+        let bytes = fixture(doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert_eq!(w.parts[0].paragraphs[0].runs[0].style.font, Some(1));
+        assert!(!w.format_range(0, 0, 1..2, StyleEdit::Font(1)).unwrap());
+        assert!(!w.can_undo());
+        assert!(w.format_range(0, 0, 0..6, StyleEdit::Font(3)).unwrap());
+        let saved = save(&w).unwrap();
+        let font = StyleEdit::Font(3).xml(std::str::from_utf8(W_STRICT).unwrap());
+        assert_eq!(
+            member(&saved, MAIN),
+            doc.replace(
+                r#"<rFonts q:ascii="Arial" q:hAnsi="Arial" q:eastAsia="Arial" q:cs="Arial"/>"#,
+                &font
+            )
+            .replace("<rPr/>", &format!("<rPr>{font}</rPr>"))
+        );
+        assert_eq!(
+            WordDoc::open(saved).unwrap().parts[0].paragraphs[0].runs[1]
+                .style
+                .font,
+            Some(3)
+        );
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn font_refuses_hint_unknown_attrs_malformed_and_bad_index() {
+        for font in [
+            r#"<q:rFonts q:ascii="Arial" q:hint="eastAsia"/>"#,
+            r#"<q:rFonts q:ascii="Arial" q:unknown="x"/>"#,
+            r#"<q:rFonts ascii="Arial"/>"#,
+            r#"<q:rFonts q:ascii="Arial"></q:rFonts>"#,
+            r#"<q:rFonts q:ascii="Arial"/><q:rFonts q:ascii="Calibri"/>"#,
+            r#"<q:rFonts xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main" q:ascii="Arial" x:ascii="Calibri"/>"#,
+        ] {
+            let doc = DOC.replace("<q:b/>", &format!("{font}<q:b/>"));
+            let bytes = fixture(&doc, None);
+            let mut w = WordDoc::open(bytes.clone()).unwrap();
+            assert!(
+                w.format_range(0, 0, 0..7, StyleEdit::Font(1)).is_err(),
+                "{font}"
+            );
+            assert!(!w.can_undo());
+            assert_eq!(save(&w).unwrap(), bytes);
+        }
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.format_range(0, 0, 0..7, StyleEdit::Font(999)).is_err());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn align_inserts_preserves_paragraph_properties_and_section() {
+        use crate::composer::Align;
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let p = w.parts[0]
+            .paragraphs
+            .iter()
+            .position(|p| p.plain() == "Cuối phần")
+            .unwrap();
+        assert!(w.align_paragraph(0, p, Align::Center).unwrap());
+        let jc = format!(
+            r#"<dtw:jc xmlns:dtw="{}" dtw:val="center"/>"#,
+            std::str::from_utf8(W_NS).unwrap()
+        );
+        let expected = DOC.replace("<q:pPr><q:sectPr>", &format!("<q:pPr>{jc}<q:sectPr>"));
+        assert_eq!(member(&save(&w).unwrap(), MAIN), expected);
+        assert_eq!(w.parts[0].paragraphs[p].alignment, Some(Align::Center));
+        assert!(!w.align_paragraph(0, p, Align::Center).unwrap());
+        assert!(w.align_paragraph(0, 0, Align::Right).unwrap());
+        assert!(w.undo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), expected);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), expected);
+    }
+    #[test]
+    fn align_empty_existing_strict_preserve_and_history() {
+        use crate::composer::Align;
+        let doc = r#"<document xmlns="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:q="http://purl.oclc.org/ooxml/wordprocessingml/main"><body><p><pPr><spacing q:before="120" q:line="320"/><jc q:val="left"/><rPr><b/></rPr></pPr><r><t>ABC</t></r></p><p><pPr/><r><t>DEF</t></r></p><sectPr/></body></document>"#;
+        let bytes = fixture(doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        w.edit_run(0, 0, 0, "ABCD".into()).unwrap();
+        w.format_range(0, 0, 1..3, StyleEdit::Font(1)).unwrap();
+        let before = save(&w).unwrap();
+        assert!(w.align_paragraph(0, 0, Align::Justify).unwrap());
+        assert!(w.align_paragraph(0, 1, Align::Right).unwrap());
+        let saved = save(&w).unwrap();
+        let ns = std::str::from_utf8(W_STRICT).unwrap();
+        assert_eq!(
+            member(&saved, MAIN),
+            member(&before, MAIN)
+                .replace(
+                    r#"<jc q:val="left"/>"#,
+                    &format!(r#"<dtw:jc xmlns:dtw="{ns}" dtw:val="both"/>"#)
+                )
+                .replace(
+                    "<pPr/>",
+                    &format!(r#"<pPr><dtw:jc xmlns:dtw="{ns}" dtw:val="right"/></pPr>"#)
+                )
+        );
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&before, MAIN));
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        for _ in 0..4 {
+            assert!(w.redo());
+        }
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&saved, MAIN));
+    }
+    #[test]
+    fn align_refuses_ambiguous_and_protected_paragraphs() {
+        use crate::composer::Align;
+        for prop in [
+            r#"<q:jc q:val="left" q:extra="x"/>"#,
+            r#"<q:jc q:val="left"/><q:jc q:val="right"/>"#,
+            r#"<q:jc q:val="left"></q:jc>"#,
+            r#"<q:bidi/>"#,
+            r#"<q:unknown/>"#,
+            r#"<q:pPrChange><q:pPr><q:jc q:val="left"/></q:pPr></q:pPrChange>"#,
+        ] {
+            let doc = DOC.replacen("<q:p><q:r>", &format!("<q:p><q:pPr>{prop}</q:pPr><q:r>"), 1);
+            let bytes = fixture(&doc, None);
+            let mut w = WordDoc::open(bytes.clone()).unwrap();
+            assert!(w.align_paragraph(0, 0, Align::Center).is_err(), "{prop}");
+            assert!(!w.can_undo());
+            assert_eq!(save(&w).unwrap(), bytes);
+        }
+    }
+    #[test]
     fn imported_partial_format_gui_cross_runs_save_and_reopen() {
+        imported_format_selection_gui(false);
+    }
+    #[test]
+    fn imported_font_gui_cross_runs_save_and_reopen() {
+        imported_format_selection_gui(true);
+    }
+    fn imported_format_selection_gui(font: bool) {
         use crate::composer::{Format, Target};
         use eframe::egui::{
             self, Event, Id, Modifiers, PointerButton, RawInput, Rect, TextEdit,
@@ -2415,7 +2892,9 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.docx");
-        let copy = dir.path().join("partial.docx");
+        let copy = dir
+            .path()
+            .join(if font { "font.docx" } else { "partial.docx" });
         let mut doc = crate::document::Document::new(61, "docx").unwrap();
         let crate::document::Content::Composer(c) = &mut doc.content else {
             panic!()
@@ -2505,7 +2984,12 @@ mod tests {
             .set_char_range(Some(CCursorRange::two(CCursor::new(2), CCursor::new(6))));
         state.store(&ctx, widget);
         render(&mut doc, RawInput::default());
-        click(&mut doc, Id::new(("word-format", 62u64, "U")));
+        if font {
+            click(&mut doc, Id::new(("word-font-menu", 62u64)));
+            click(&mut doc, Id::new(("word-font-choice", 62u64, 1usize)));
+        } else {
+            click(&mut doc, Id::new(("word-format", 62u64, "U")));
+        }
         let crate::document::Content::Word(w) = &mut doc.content else {
             panic!()
         };
@@ -2514,23 +2998,68 @@ mod tests {
             r.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
             vec!["AB", "CD", "EF", "GH", "IJKL"]
         );
-        assert!(
-            !r[0].style.underline
-                && r[1].style.underline
-                && r[2].style.underline
-                && !r[3].style.underline
-                && r[4].style.underline
+        assert_eq!(
+            r.iter().map(|r| r.style.underline).collect::<Vec<_>>(),
+            if font {
+                vec![false, false, false, false, true]
+            } else {
+                vec![false, true, true, false, true]
+            }
+        );
+        assert_eq!(
+            r.iter().map(|r| r.style.font).collect::<Vec<_>>(),
+            if font {
+                vec![Some(0), Some(1), Some(1), Some(0), Some(0)]
+            } else {
+                vec![Some(0); 5]
+            }
         );
         assert!(r[0].style.bold && r[1].style.bold && r[2].style.italic && r[3].style.italic);
         assert!(doc.dirty);
         doc.save(&copy).unwrap();
+        let aligned = dir.path().join("aligned.docx");
+        if font {
+            // Click back into the paragraph with a collapsed cursor, then
+            // change the paragraph alignment via the real toolbar.
+            click(
+                &mut doc,
+                Id::new(("word-paragraph-rect", 62u64, 0usize, 0usize, false)),
+            );
+            ctx.memory_mut(|m| m.request_focus(widget));
+            let mut state = TextEdit::load_state(&ctx, widget).unwrap();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(3), CCursor::new(3))));
+            state.store(&ctx, widget);
+            render(&mut doc, RawInput::default());
+            click(&mut doc, Id::new(("word-align", 62u64, "Giữa")));
+            let crate::document::Content::Word(w) = &doc.content else {
+                panic!()
+            };
+            assert_eq!(
+                w.parts[0].paragraphs[0].alignment,
+                Some(crate::composer::Align::Center)
+            );
+            assert!(doc.dirty);
+            doc.save(&aligned).unwrap();
+        }
         assert_eq!(std::fs::read(&source).unwrap(), bytes);
         let crate::document::Content::Word(w) = &mut doc.content else {
             panic!()
         };
+        if font {
+            assert!(w.undo());
+            assert_eq!(
+                member(&save(w).unwrap(), MAIN),
+                member(&std::fs::read(&copy).unwrap(), MAIN)
+            );
+        }
         assert!(w.undo());
         assert_eq!(save(w).unwrap(), bytes);
         assert!(w.redo());
+        if font {
+            assert!(w.redo());
+        }
         let crate::document::Content::Word(w) =
             crate::document::Document::open(63, &copy).unwrap().content
         else {
@@ -2538,10 +3067,24 @@ mod tests {
         };
         assert_eq!(w.parts[0].paragraphs[0].plain(), "ABCDEFGHIJKL");
         assert_eq!(w.parts[0].paragraphs[0].runs.len(), 5);
-        if let Some(dest) = std::env::var_os("DT_PARTIAL_FORMAT_SMOKE_DIR") {
+        if font {
+            assert_eq!(w.parts[0].paragraphs[0].runs[1].style.font, Some(1));
+        }
+        if let Some(dest) = std::env::var_os(if font {
+            "DT_FONT_SMOKE_DIR"
+        } else {
+            "DT_PARTIAL_FORMAT_SMOKE_DIR"
+        }) {
             let dest = std::path::PathBuf::from(dest);
             std::fs::copy(&source, dest.join("source.docx")).unwrap();
-            std::fs::copy(&copy, dest.join("partial.docx")).unwrap();
+            std::fs::copy(
+                &copy,
+                dest.join(if font { "font.docx" } else { "partial.docx" }),
+            )
+            .unwrap();
+            if font {
+                std::fs::copy(&aligned, dest.join("aligned.docx")).unwrap();
+            }
         }
     }
     #[test]

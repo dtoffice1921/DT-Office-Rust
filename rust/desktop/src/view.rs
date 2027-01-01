@@ -402,6 +402,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             *part != word.part_index
                 || *grid != word.table_view.is_some()
                 || word.show_runs
+                || word.show_sections
                 || (!*grid && *idx / PER_PAGE != word.page)
         })
     {
@@ -448,7 +449,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                     }
                 });
             }
-            if !word.parts[part_index].sections.is_empty(){ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy");}
+            if !word.parts[part_index].sections.is_empty(){if ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy").changed(){word.format_target=None;}}
             if ui.toggle_value(&mut word.show_runs,"Mảnh chữ gốc").on_hover_text("Sửa riêng từng thẻ chữ khi cần kiểm soát định dạng tại ranh giới.").changed(){word.format_target=None;}
 
         });
@@ -712,6 +713,26 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
                 match apply(word,edit){Ok(changed)=>{*dirty|=changed;word.tool_notice.clear();},Err(e)=>word.tool_notice=e}
             }
         }
+        let fonts=check(word,StyleKind::Font);
+        ui.add_enabled_ui(fonts.is_ok(),|ui|{
+            let current=fonts.as_ref().ok().and_then(|runs|{
+                let (p,i,_,_)=target.as_ref()?;
+                let para=&word.parts[*p].paragraphs[*i];
+                let font=para.runs[*runs.first()?].style.font?;
+                runs.iter().all(|&n|para.runs[n].style.font==Some(font)).then_some(font)
+            });
+            let font_menu=ui.menu_button(current.map_or("Phông chữ",|f|crate::composer::FONTS[f]),|ui|{
+                for (index,name) in crate::composer::FONTS.iter().enumerate(){
+                    let item=ui.selectable_label(current==Some(index),*name);
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-font-choice",id,index)),item.rect));
+                    if item.clicked(){match apply(word,StyleEdit::Font(index)){Ok(changed)=>{*dirty|=changed;word.tool_notice.clear();},Err(e)=>word.tool_notice=e}ui.close_menu();}
+                }
+            });
+            #[cfg(test)]
+            ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-font-menu",id)),font_menu.response.rect));
+            font_menu.response.on_hover_text("Ghi phông trong DOCX; xem trước dùng phông cài sẵn, không mô phỏng phông Word.");
+        }).response.on_disabled_hover_text(fonts.err().unwrap_or_default());
         let sizes=check(word,StyleKind::Size);
         ui.add_enabled_ui(sizes.is_ok(),|ui|{
             ui.menu_button("Cỡ chữ",|ui|{
@@ -728,7 +749,7 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
                 }
             });
         }).response.on_disabled_hover_text(colors.err().unwrap_or_default());
-        if let Some((p,i,r,grid))=target.clone(){
+        if let Some((p,i,r,grid))=target.clone().filter(|(_,_,r,_)|!r.is_empty()){
             let mut start=None;let mut end=0usize;let mut offset=0usize;
             if let Some(para)=word.parts.get(p).and_then(|p|p.paragraphs.get(i)){
                 for run in &para.runs{let next=offset+run.text.chars().count();if offset<next&&offset<r.end&&r.start<next{start.get_or_insert(offset);end=next;}offset=next;}
@@ -746,7 +767,18 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
                 }
             }
         }
-        ui.weak("Bôi đen vùng chữ; mảnh đơn giản có thể tách an toàn.");
+        ui.separator();
+        use crate::composer::Align;
+        let paragraph=target.as_ref().ok_or("Đặt con trỏ trong đoạn").and_then(|(p,i,_,_)|word.can_align(*p,*i).map_err(|_|"Đoạn không hỗ trợ căn an toàn"));
+        for (align,label) in [(Align::Left,"Trái"),(Align::Center,"Giữa"),(Align::Right,"Phải"),(Align::Justify,"Đều")]{
+            let current=target.as_ref().and_then(|(p,i,_,_)|word.parts.get(*p)?.paragraphs.get(*i)?.alignment);
+            let response=ui.add_enabled(paragraph.is_ok(),Button::new(label).selected(current==Some(align)))
+                .on_disabled_hover_text(paragraph.as_ref().err().copied().unwrap_or_default());
+            #[cfg(test)]
+            ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-align",id,label)),response.rect));
+            if response.clicked(){let (p,i,_,_)=target.as_ref().unwrap();match word.align_paragraph(*p,*i,align){Ok(changed)=>{*dirty|=changed;word.tool_notice.clear()},Err(e)=>word.tool_notice=e}}
+        }
+        ui.weak("Bôi đen để định dạng chữ; đặt con trỏ để căn đoạn. Xem trước gần đúng.");
     });
 }
 fn word_paragraph_editor(
@@ -760,6 +792,11 @@ fn word_paragraph_editor(
     dirty: &mut bool,
 ) {
     let p = &word.parts[part].paragraphs[idx];
+    let align = match p.alignment {
+        Some(crate::composer::Align::Center) => egui::Align::Center,
+        Some(crate::composer::Align::Right) => egui::Align::Max,
+        _ => egui::Align::Min,
+    };
     let widget = Id::new(("word-paragraph", id, part, idx, grid));
     let previous =
         TextEdit::load_state(ui.ctx(), widget).and_then(|state| state.cursor.char_range());
@@ -777,6 +814,8 @@ fn word_paragraph_editor(
     let mut layouter = |ui: &Ui, value: &str, width: f32| {
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = width;
+        // Justification is approximate, not the Word layout engine.
+        job.justify = p.alignment == Some(crate::composer::Align::Justify);
         let preview = if value == original {
             None
         } else {
@@ -832,6 +871,7 @@ fn word_paragraph_editor(
                 .id(widget)
                 .desired_rows(1)
                 .desired_width(width)
+                .horizontal_align(align)
                 .return_key(None::<KeyboardShortcut>)
                 .font(FontId::proportional(16. * zoom))
                 .text_color(Color32::BLACK)
@@ -850,10 +890,10 @@ fn word_paragraph_editor(
         }
     });
     if response.response.has_focus() || response.response.clicked() {
-        let target = response.cursor_range.and_then(|r| {
+        let target = response.cursor_range.map(|r| {
             let a = r.primary.ccursor.index;
             let b = r.secondary.ccursor.index;
-            (a != b).then_some((part, idx, a.min(b)..a.max(b), grid))
+            (part, idx, a.min(b)..a.max(b), grid)
         });
         if target != word.format_target {
             word.format_target = target;
