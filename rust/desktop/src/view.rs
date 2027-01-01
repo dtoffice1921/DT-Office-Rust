@@ -482,7 +482,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             for idx in start..end{
                 let p=&word.parts[part_index].paragraphs[idx];
                 let location=p.location.clone();let plain=p.plain();let editable=p.editable();let hits=word.search_hit==Some((part_index,idx));
-                let runs=p.runs.len();
+                let runs=p.runs.len();let has_equation=p.has_equation;let tokens=p.equation_tokens.join(" · ");
                 ui.push_id((id,part_index,idx),|ui|{
                     ui.group(|ui|{
                         ui.set_width(ui.available_width());ui.horizontal_wrapped(|ui|{
@@ -491,6 +491,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                         });
                         if locked||!editable{
                             ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
+                            if has_equation {ui.label("Công thức Equation · giữ nguyên");if !tokens.is_empty(){ui.weak(format!("Ký hiệu gốc (không phải bố cục): {tokens}"));}}
                         }else{
                             if runs>1{ui.label(RichText::new(plain).size(15.*zoom));ui.weak("Các mảnh chữ/định dạng gốc:");}
                             for n in 0..runs{
@@ -663,6 +664,12 @@ fn word_cell_paragraph(
         if !plain.is_empty() {
             ui.label(RichText::new(plain).size(14. * zoom));
         }
+        if p.has_equation {
+            ui.label("Equation · giữ nguyên");
+            if !p.equation_tokens.is_empty() {
+                ui.weak(p.equation_tokens.join(" · "));
+            }
+        }
         ui.weak("Chỉ đọc · giữ nguyên");
         return;
     }
@@ -710,11 +717,12 @@ fn composer_view(
             let redo=ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND|Modifiers::SHIFT,Key::Z));
             if redo{*dirty|=doc.redo();}else if ctx.input_mut(|i|i.consume_key(Modifiers::COMMAND,Key::Z)){*dirty|=doc.undo();}
             ui.separator();
-            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang".into()};
+            let active=match doc.active{Target::Paragraph(n)=>format!("Đoạn {}",n+1),Target::Cell(n,j)=>format!("Bảng {} · ô {}",n+1,j+1),Target::Equation(n)=>format!("Công thức {}",n+1),Target::Header=>"Đầu trang".into(),Target::Footer=>"Chân trang".into()};
             ui.weak(format!("Đang định dạng: {active}"));
         });
         ui.separator();
         match doc.ribbon {
+            0 if matches!(doc.active,Target::Equation(_))=>{ui.weak("Chỉnh nội dung Equation trong ô công thức; định dạng chữ thường không áp dụng cho Equation.");}
             0 => {
                 let before=doc.format();let mut f=before;let mut clear=false;
                 ui.horizontal_wrapped(|ui|{
@@ -741,6 +749,10 @@ fn composer_view(
             1 => {
                 ui.horizontal_wrapped(|ui|{
                     if ui.button("+ Đoạn").clicked(){*dirty|=doc.insert_para();}
+                    let eq_button=ui.button("Chèn công thức");
+                    #[cfg(test)]
+                    ctx.data_mut(|d|d.insert_temp(Id::new(("eq-insert",id)),eq_button.rect));
+                    if eq_button.clicked(){*dirty|=doc.insert_equation();}
                     ui.separator();ui.label("Bảng:");
                     ui.add(DragValue::new(&mut doc.rows).range(1..=20).suffix(" hàng"));
                     ui.add(DragValue::new(&mut doc.cols).range(1..=12).suffix(" cột"));
@@ -750,9 +762,9 @@ fn composer_view(
                     if ui.button("Chân trang").clicked(){*dirty|=doc.select_footer();}
                     if ui.add(Button::new("Số trang").selected(doc.state.page_number)).clicked(){*dirty|=doc.toggle_page_number();}
                     ui.separator();
-                    if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn hoặc bảng đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
+                    if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)|Target::Equation(_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn, bảng hoặc công thức đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
                 });
-                ui.weak("Chèn thật vào DOCX: bảng có ô riêng, đầu/chân trang và trường PAGE.");
+                ui.weak("Chèn thật vào DOCX: bảng, công thức Equation, đầu/chân trang và trường PAGE.");
             }
             _ => {
                 let mut paper=doc.state.paper;let mut landscape=doc.state.landscape;let mut margin=doc.state.margin;
@@ -806,8 +818,12 @@ fn composer_view(
                                 }
                                 let blocks = doc.state.blocks.len();
                                 for i in 0..blocks {
+                                    if matches!(&doc.state.blocks[i], Block::Equation(_)) {
+                                        edit_equation_block(ui, doc, id, i, zoom, dirty);
+                                        continue;
+                                    }
                                     let table = match &doc.state.blocks[i] {
-                                        Block::Paragraph(_) => None,
+                                        Block::Paragraph(_) | Block::Equation(_) => None,
                                         Block::Table(t) => Some((t.rows, t.cols)),
                                     };
                                     if let Some((rows, cols)) = table {
@@ -896,6 +912,96 @@ fn composer_view(
             });
         });
 }
+fn edit_equation_block(
+    ui: &mut Ui,
+    doc: &mut crate::composer::Composer,
+    id: u64,
+    index: usize,
+    zoom: f32,
+    dirty: &mut bool,
+) {
+    use crate::composer::{Block, Target};
+    let Block::Equation(source) = &doc.state.blocks[index] else {
+        return;
+    };
+    let mut text = source.clone();
+    let target = Target::Equation(index);
+    Frame::new()
+        .stroke(Stroke::new(
+            1.0_f32,
+            if doc.active == target {
+                BLUE
+            } else {
+                Color32::GRAY
+            },
+        ))
+        .inner_margin(7)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Công thức Word (Equation)")
+                        .strong()
+                        .color(Color32::DARK_GRAY),
+                );
+                let response = ui.add(
+                    TextEdit::singleline(&mut text)
+                        .id(Id::new(("equation-source", id, index)))
+                        .desired_width(ui.available_width())
+                        .hint_text("Nhập công thức"),
+                );
+                if response.clicked() || response.has_focus() {
+                    doc.active = target;
+                    doc.selection = None;
+                }
+                if response.changed() {
+                    if doc.edit_equation(index, text.clone()) {
+                        *dirty = true;
+                    } else {
+                        ui.colored_label(Color32::DARK_RED, "Công thức vượt giới hạn 4096 byte.");
+                    }
+                }
+                // Templates replace a draft only when the user expressly clicks one.
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Mẫu:");
+                    for (label, example) in [
+                        ("Phân số", r"\frac{a}{b}"),
+                        ("Lũy thừa", "x^{2}"),
+                        ("Chỉ số", "v_{0}"),
+                        ("Căn", r"\sqrt{x}"),
+                        ("Vật lí", r"v_{0}^{2}=\frac{2s}{t}"),
+                    ] {
+                        if ui
+                            .button(label)
+                            .on_hover_text("Thay nội dung công thức bằng mẫu (có thể hoàn tác)")
+                            .clicked()
+                        {
+                            if doc.edit_equation(index, example.into()) {
+                                *dirty = true;
+                                text = example.into();
+                            }
+                            doc.active = target;
+                            doc.selection = None;
+                        }
+                    }
+                });
+                match crate::equation::parse(&text) {
+                    Ok(nodes) => {
+                        if text.chars().count() < 400 {
+                            crate::equation::preview(ui, &nodes, 18. * zoom);
+                        } else {
+                            ui.weak("Công thức hợp lệ; mẫu dài chỉ xem dạng tuyến tính.");
+                        }
+                        ui.weak("Xem gần đúng; khi lưu là OMML chỉnh sửa được trong Word.");
+                    }
+                    Err(e) => {
+                        ui.colored_label(Color32::DARK_RED, e);
+                        ui.weak("Sửa cú pháp trước khi lưu. Không bỏ công thức lỗi khỏi tài liệu.");
+                    }
+                }
+            });
+        });
+}
+
 fn edit_composer_para(
     ui: &mut Ui,
     doc: &mut crate::composer::Composer,

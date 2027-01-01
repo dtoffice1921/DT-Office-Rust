@@ -140,3 +140,7 @@ DT_RICH_SMOKE_OUTPUT="$work/rich.docx" cargo +stable test --locked --manifest-pa
 python3 packaging/rich-docx-check.py "$work/rich.docx"
 run_case rich_docx_saved "$work/rich.docx"
 run_case rich_composer --rich-docx-preview
+DT_EQUATION_SMOKE_OUTPUT="$work/equation.docx" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::equation_gui_insert_edit_save_and_preserve -- --nocapture
+python3 packaging/equation-docx-check.py "$work/equation.docx"
+run_case equation_saved "$work/equation.docx"
+run_case equation_composer --equation-docx-preview

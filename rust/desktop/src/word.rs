@@ -176,6 +176,8 @@ pub struct Paragraph {
     pub location: String,
     pub protected: bool,
     pub runs: Vec<Run>,
+    pub equation_tokens: Vec<String>,
+    pub has_equation: bool,
 }
 impl Paragraph {
     pub fn plain(&self) -> String {
@@ -262,6 +264,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
     let mut section_depth: Option<usize> = None;
     let mut structural_nodes = 0usize;
     let mut active_text: Option<TextSpan> = None;
+    let mut math_text: Option<(usize, usize, usize)> = None;
     let mut field_depth = 0usize;
     let mut ambiguous_field = false;
     let mut root_seen = false;
@@ -273,6 +276,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
             return Err("Tiền tố XML Word chưa khai báo".into());
         }
         let word = is_word(&ns);
+        let math = matches!(ns,ResolveResult::Bound(n) if n.as_ref()==b"http://schemas.openxmlformats.org/officeDocument/2006/math"||n.as_ref()==b"http://purl.oclc.org/ooxml/officeDocument/math");
         let empty = matches!(&event, Event::Empty(_));
         let end = r.buffer_position() as usize;
         match event {
@@ -301,6 +305,21 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             && !matches!(key.as_str(), "rPr" | "t"))
                     {
                         paragraphs[p].protected = true;
+                    }
+                }
+                if math {
+                    if let Some(&p) = stack.last() {
+                        if local == "oMath" || local == "oMathPara" {
+                            paragraphs[p].has_equation = true;
+                            paragraphs[p].protected = true;
+                        }
+                        if local == "t"
+                            && !empty
+                            && math_text.is_none()
+                            && paragraphs[p].has_equation
+                        {
+                            math_text = Some((p, end, path.len()));
+                        }
                     }
                 }
                 if key == "body" && path.len() == 1 && path[0] == "document" {
@@ -489,6 +508,8 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             location,
                             protected: !safe_ancestors || field_depth > 0 || empty,
                             runs: vec![],
+                            equation_tokens: vec![],
+                            has_equation: false,
                         });
                         if !empty {
                             stack.push(i);
@@ -546,6 +567,18 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
             }
             Event::End(_) => {
                 let key = path.pop().ok_or("Cấu trúc XML Word không hợp lệ")?;
+                if math && key == "!t" && math_text.is_some_and(|(_, _, d)| d == path.len()) {
+                    let (p, from, _) = math_text.take().unwrap();
+                    let raw = &source[from..start];
+                    if !raw.contains('<')
+                        && raw.len() <= 4096
+                        && paragraphs[p].equation_tokens.len() < 128
+                    {
+                        if let Ok(content) = unescape(raw) {
+                            paragraphs[p].equation_tokens.push(content.into_owned());
+                        }
+                    }
+                }
                 if key == "sectPr" && section_depth == Some(path.len()) {
                     section_depth = None;
                 }
@@ -1033,7 +1066,9 @@ impl WordDoc {
                     return Err("Số đoạn Word thay đổi không mong muốn".into());
                 }
                 for (after, before) in checked.paragraphs.iter().zip(&part.paragraphs) {
-                    if after.runs.len() != before.runs.len()
+                    if after.has_equation != before.has_equation
+                        || after.equation_tokens != before.equation_tokens
+                        || after.runs.len() != before.runs.len()
                         || after
                             .runs
                             .iter()

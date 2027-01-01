@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod composer;
 mod document;
+mod equation;
 mod ooxml;
 mod pdf;
 mod pdf_export;
@@ -118,6 +119,20 @@ impl Office {
                 o.startup_dialog = Some(false);
             } else if path == "--new-docx" {
                 o.new("docx");
+            } else if path == "--equation-docx-preview" {
+                o.new("docx");
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        c.edit_text(
+                            composer::Target::Paragraph(0),
+                            "Ví dụ công thức vật lí:".into(),
+                        );
+                        c.insert_equation();
+                        c.edit_equation(1, r"v_{0}^{2}=\frac{2s}{\sqrt{t^{2}}}".into());
+                        c.ribbon = 1;
+                        d.dirty = true;
+                    }
+                }
             } else if path == "--rich-docx-preview" {
                 // Synthetic CI smoke: demonstrate mixed formatting in the
                 // composer, not an imported DOCX or a user file.
@@ -709,7 +724,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α7");
+                        ui.weak("DT Office   /   Rust 2.0 α8");
                     });
                 });
             });

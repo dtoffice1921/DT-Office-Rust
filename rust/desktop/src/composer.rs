@@ -315,11 +315,13 @@ pub struct Table {
 pub enum Block {
     Paragraph(Para),
     Table(Table),
+    Equation(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Paragraph(usize),
     Cell(usize, usize),
+    Equation(usize),
     Header,
     Footer,
 }
@@ -372,6 +374,7 @@ impl State {
                 Block::Table(t) => t.cells.get(j),
                 _ => None,
             },
+            Target::Equation(_) => None,
             Target::Header => self.header.as_ref(),
             Target::Footer => self.footer.as_ref(),
         }
@@ -386,6 +389,7 @@ impl State {
                 Block::Table(t) => t.cells.get_mut(j),
                 _ => None,
             },
+            Target::Equation(_) => None,
             Target::Header => self.header.as_mut(),
             Target::Footer => self.footer.as_mut(),
         }
@@ -399,6 +403,7 @@ impl State {
             match b {
                 Block::Paragraph(_) => out.push(Target::Paragraph(i)),
                 Block::Table(t) => out.extend((0..t.cells.len()).map(|j| Target::Cell(i, j))),
+                Block::Equation(_) => out.push(Target::Equation(i)),
             }
         }
         if self.footer.is_some() {
@@ -406,8 +411,25 @@ impl State {
         }
         out
     }
+    fn valid_target(&self, target: Target) -> bool {
+        match target {
+            Target::Equation(i) => matches!(self.blocks.get(i), Some(Block::Equation(_))),
+            _ => self.para(target).is_some(),
+        }
+    }
     fn mem(&self) -> usize {
         self.blocks.len() * 64
+            + self
+                .blocks
+                .iter()
+                .filter_map(|b| {
+                    if let Block::Equation(s) = b {
+                        Some(s.len())
+                    } else {
+                        None
+                    }
+                })
+                .sum::<usize>()
             + self
                 .targets()
                 .into_iter()
@@ -446,7 +468,8 @@ impl Default for Composer {
 }
 impl Composer {
     fn normalize(&mut self) {
-        if self.state.para(self.active).is_none() {
+        if !self.state.valid_target(self.active) {
+            self.selection = None;
             self.active = self
                 .state
                 .targets()
@@ -571,7 +594,7 @@ impl Composer {
     }
     fn insert_index(&self) -> usize {
         match self.active {
-            Target::Paragraph(i) | Target::Cell(i, _) => i + 1,
+            Target::Paragraph(i) | Target::Cell(i, _) | Target::Equation(i) => i + 1,
             _ => self.state.blocks.len(),
         }
         .min(self.state.blocks.len())
@@ -624,9 +647,31 @@ impl Composer {
         self.selection = None;
         changed
     }
+    pub fn insert_equation(&mut self) -> bool {
+        if self.state.blocks.len() >= MAX_BLOCKS {
+            return false;
+        }
+        let i = self.insert_index();
+        let changed = self.change(|s| s.blocks.insert(i, Block::Equation(r"\frac{a}{b}".into())));
+        if changed {
+            self.active = Target::Equation(i);
+            self.selection = None;
+        }
+        changed
+    }
+    pub fn edit_equation(&mut self, index: usize, source: String) -> bool {
+        if source.len() > 4096 {
+            return false;
+        }
+        self.change(|s| {
+            if let Some(Block::Equation(v)) = s.blocks.get_mut(index) {
+                *v = source;
+            }
+        })
+    }
     pub fn delete_block(&mut self) -> bool {
         let i = match self.active {
-            Target::Paragraph(i) | Target::Cell(i, _) => i,
+            Target::Paragraph(i) | Target::Cell(i, _) | Target::Equation(i) => i,
             _ => return false,
         };
         let changed = self.change(|s| {
@@ -671,6 +716,7 @@ impl Composer {
             .iter()
             .map(|b| match b {
                 Block::Paragraph(p) => p.text.clone(),
+                Block::Equation(source) => crate::equation::linear(source),
                 Block::Table(t) => t
                     .cells
                     .chunks(t.cols)
@@ -697,6 +743,7 @@ impl Composer {
         for block in &s.blocks {
             match block {
                 Block::Paragraph(p) => body.push_str(&paragraphs(p)?),
+                Block::Equation(source) => body.push_str(&crate::equation::paragraph(source)?),
                 Block::Table(t) => body.push_str(&table(t, width)?),
             }
         }
@@ -872,6 +919,146 @@ fn table(t: &Table, width: u32) -> Result<String> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek};
+    #[test]
+    fn equation_gui_insert_edit_save_and_preserve() {
+        use eframe::egui::{
+            self, Event, Id, Modifiers, PointerButton, RawInput, Rect, TextEdit,
+            text::{CCursor, CCursorRange},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("equation.docx");
+        let copy = dir.path().join("equation-copy.docx");
+        let edited = dir.path().join("equation-edited.docx");
+        let mut doc = crate::document::Document::new(9, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.edit_text(Target::Paragraph(0), "Công thức thử".into());
+        c.ribbon = 1;
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024., 768.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 1., true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        render(&mut doc, RawInput::default());
+        render(&mut doc, RawInput::default());
+        let button = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("eq-insert", 9u64))))
+            .unwrap()
+            .center();
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::PointerMoved(button)],
+                ..Default::default()
+            },
+        );
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![
+                    Event::PointerMoved(button),
+                    Event::PointerButton {
+                        pos: button,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::PointerButton {
+                    pos: button,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert!(matches!(c.state.blocks.get(1), Some(Block::Equation(_))));
+        let field = Id::new(("equation-source", 9u64, 1usize));
+        ctx.memory_mut(|m| m.request_focus(field));
+        let mut edit = TextEdit::load_state(&ctx, field).unwrap();
+        edit.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(r"\frac{a}{b}".chars().count()),
+        )));
+        edit.store(&ctx, field);
+        let source = r"v_{0}^{2}=\frac{2s}{\sqrt{t^{2}}}+\Delta E";
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![Event::Text(source.into())],
+                ..Default::default()
+            },
+        );
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.blocks[1], Block::Equation(source.into()));
+        assert!(doc.dirty);
+        doc.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        if let Some(dest) = std::env::var_os("DT_EQUATION_SMOKE_OUTPUT") {
+            std::fs::copy(&path, dest).unwrap();
+        }
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.undo());
+        assert_eq!(c.state.blocks[1], Block::Equation(r"\frac{a}{b}".into()));
+        assert!(c.redo());
+        assert_eq!(c.state.blocks[1], Block::Equation(source.into()));
+        assert!(c.edit_equation(1, r"\frac{".into()));
+        doc.dirty = true;
+        assert!(doc.save(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(doc.dirty);
+        let mut opened = crate::document::Document::open(10, &path).unwrap();
+        let crate::document::Content::Word(w) = &mut opened.content else {
+            panic!()
+        };
+        assert!(w.parts[0].paragraphs[1].has_equation);
+        assert!(!w.parts[0].paragraphs[1].editable());
+        assert!(
+            w.parts[0].paragraphs[1]
+                .equation_tokens
+                .iter()
+                .any(|s| s.contains("Δ"))
+        );
+        opened.save(&copy).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        let crate::document::Content::Word(w) = &mut opened.content else {
+            panic!()
+        };
+        assert!(w.edit_run(0, 0, 0, "Công thức mới".into()).unwrap());
+        opened.dirty = true;
+        opened.save(&edited).unwrap();
+        let xml = |file: &std::path::Path| {
+            let mut z = ZipArchive::new(std::fs::File::open(file).unwrap()).unwrap();
+            ooxml::read(&mut z, "word/document.xml").unwrap()
+        };
+        let original = xml(&path);
+        let changed = xml(&edited);
+        assert_eq!(
+            changed,
+            original.replacen("Công thức thử", "Công thức mới", 1)
+        );
+    }
     #[test]
     fn rich_selection_keyboard_save_and_roundtrip() {
         use eframe::egui::{

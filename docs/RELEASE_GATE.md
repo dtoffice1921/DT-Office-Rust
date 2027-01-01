@@ -8,7 +8,7 @@ Mục tiêu: người dùng DT Office 1.1.9 có thể chuyển sang Rust mà v�
 | Docs – sửa chữ | Chọn vùng, chèn/xóa, B/I/U, phông/cỡ/màu, đoạn, style, danh sách, clipboard, tìm/thay, Undo/Redo xuyên Save | Một phần; định dạng ký tự theo vùng chọn trong một đoạn/ô khi tạo mới, thay trong run an toàn khi nhập. Chưa chọn xuyên nhiều đoạn, rich clipboard hay định dạng tài liệu nhập |
 | Docs – bảng | Chèn/xóa hàng/cột, resize, merge/split, bảng lồng, bố cục gộp dọc/ngang, sửa ô | Một phần; tạo bảng đơn, nhập lưới ô + chỉ sửa chữ an toàn; chưa sửa cấu trúc |
 | Docs – đầu/chân trang | Section riêng, đầu/chân khác trang đầu/chẵn/lẻ, liên kết phần, số trang, trường | Một phần; tạo đầu/chân và PAGE, nhập giữ nguyên và xem liên kết section; chưa bố trí thực |
-| Docs – đối tượng | Chèn/sửa ảnh, shape, hyperlink, Equation/OMML, công thức Word và nội dung phức tạp | Chưa đạt; chỉ giữ nguyên XML/tài nguyên hiện có |
+| Docs – đối tượng | Chèn/sửa ảnh, shape, hyperlink, Equation/OMML, công thức Word và nội dung phức tạp | Một phần; công thức OMML dạng khối ở tài liệu mới (phân số/căn/chỉ số/lồng), tệp nhập giữ nguyên và hiện ký hiệu. Chưa chỉnh Equation nhập/nội tuyến, ảnh, shape, hyperlink |
 | Docs – xuất | DOCX mở lại Word, PDF đúng bố cục, in | Chưa đạt; DOCX mới đơn giản, PDF cơ bản |
 | Sheets | Vùng/định dạng, nhiều hàm, recalc, bảng/sheet/hàng/cột, merge, chart, pivot, sort/filter, copy/paste, undo, in/xuất | Một phần; cần kiểm toàn bộ |
 | Slides | Tạo/chỉnh nội dung, hình/shape/theme, master/layout, trình chiếu, in/xuất | Chưa đạt |
