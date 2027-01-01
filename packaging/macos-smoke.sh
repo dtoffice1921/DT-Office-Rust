@@ -202,3 +202,8 @@ DT_FONT_SMOKE_DIR="$work/imported-font" cargo +stable test --locked --manifest-p
 python3 packaging/imported-font-align-check.py "$work/imported-font"
 run_case imported_font_after "$work/imported-font/font.docx"
 run_case imported_align_after "$work/imported-font/aligned.docx"
+mkdir -p "$work/imported-spacing"
+DT_SPACING_SMOKE_DIR="$work/imported-spacing" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::imported_spacing_gui_changes_line_and_gaps_and_reopens -- --nocapture
+python3 packaging/imported-spacing-check.py "$work/imported-spacing"
+run_case imported_spacing_before "$work/imported-spacing/source.docx"
+run_case imported_spacing_after "$work/imported-spacing/spaced.docx"

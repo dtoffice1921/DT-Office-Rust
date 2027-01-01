@@ -419,19 +419,178 @@ pub struct Run {
     style_anchor: Option<StyleAnchor>,
     space: Option<String>,
 }
-// Track only direct paragraph alignment; the rest of pPr is never rebuilt.
+// Direct spacing metadata, including the untouched paragraph spacing flags.
+// Raw decoded attribute values also catch unexpected changes to other slots.
+// Missing lineRule means auto in Word; explicit edits write both attributes.
+const SPACING_ATTRS: [&str; 8] = [
+    "line",
+    "lineRule",
+    "before",
+    "after",
+    "beforeLines",
+    "afterLines",
+    "beforeAutospacing",
+    "afterAutospacing",
+];
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParagraphSpacing {
+    values: [Option<String>; 8],
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpacingEdit {
+    Line(u16),
+    Before(u16), // twips (20 per point)
+    After(u16),
+}
+impl SpacingEdit {
+    fn fields(self) -> Vec<(usize, String)> {
+        match self {
+            Self::Line(n) => vec![(0, n.to_string()), (1, "auto".into())],
+            Self::Before(n) => vec![(2, n.to_string())],
+            Self::After(n) => vec![(3, n.to_string())],
+        }
+    }
+    fn supported(self) -> bool {
+        match self {
+            Self::Line(n) => [240, 276, 360, 480].contains(&n),
+            Self::Before(n) | Self::After(n) => n <= 1440,
+        }
+    }
+}
+impl ParagraphSpacing {
+    fn allows(&self, edit: SpacingEdit) -> bool {
+        // A line-based or automatic gap overrides a point-based gap. Do not
+        // silently delete those settings when asked to change an ordinary gap.
+        let explicit_gap = |lines: usize, automatic: usize| {
+            self.values[lines].is_none()
+                && self.values[automatic]
+                    .as_deref()
+                    .is_none_or(|v| matches!(v, "0" | "false" | "off"))
+        };
+        match edit {
+            SpacingEdit::Line(_) => self.values[1]
+                .as_deref()
+                .is_none_or(|v| matches!(v, "auto" | "exact" | "atLeast")),
+            SpacingEdit::Before(_) => explicit_gap(4usize, 6usize),
+            SpacingEdit::After(_) => explicit_gap(5usize, 7usize),
+        }
+    }
+    pub fn auto_line(&self) -> Option<u16> {
+        if self.values[1].as_deref().is_none_or(|v| v == "auto") {
+            self.values[0].as_deref()?.parse().ok()
+        } else {
+            None
+        }
+    }
+    pub fn before(&self) -> Option<u16> {
+        self.allows(SpacingEdit::Before(0))
+            .then(|| self.values[2].as_deref()?.parse().ok())
+            .flatten()
+    }
+    pub fn after(&self) -> Option<u16> {
+        self.allows(SpacingEdit::After(0))
+            .then(|| self.values[3].as_deref()?.parse().ok())
+            .flatten()
+    }
+    pub fn preview_height(&self, natural: f32, zoom: f32) -> Option<f32> {
+        let line = self.values[0].as_deref()?.parse::<u32>().ok()?;
+        if line == 0 {
+            return None;
+        }
+        // Bound the preview and never clip tall glyphs. Word applies exact
+        // spacing, grid, and inherited fonts differently; this is approximate.
+        let height = match self.values[1].as_deref() {
+            None | Some("auto") => natural * (line as f32 / 240.).clamp(1., 4.),
+            Some("exact" | "atLeast") => (line as f32 * zoom / 15.).clamp(natural, natural * 4.),
+            _ => return None,
+        };
+        Some(height)
+    }
+}
+#[derive(Debug)]
+struct SpacingAnchor {
+    range: Range<usize>,
+    values: [Option<Range<usize>>; 8],
+    // A fresh local prefix for attributes that did not exist on the leaf.
+    prefix: String,
+}
+impl SpacingAnchor {
+    fn patch(&self, source: &str, ns: &str, edit: SpacingEdit) -> Result<(Range<usize>, String)> {
+        let mut tag = source
+            .get(self.range.clone())
+            .ok_or("Thẻ spacing không hợp lệ")?
+            .to_owned();
+        let mut changes = vec![];
+        let mut added = String::new();
+        for (i, value) in edit.fields() {
+            if let Some(r) = &self.values[i] {
+                changes.push((r.clone(), value));
+            } else {
+                added.push_str(&format!(
+                    r#" {}:{}="{}""#,
+                    self.prefix, SPACING_ATTRS[i], value
+                ));
+            }
+        }
+        // Only the value contents change, even if the source uses a different
+        // prefix, single quotes, whitespace, or an entity spelling.
+        changes.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+        for (r, v) in changes {
+            if tag.get(r.clone()).is_none() {
+                return Err("Vùng thuộc tính spacing không hợp lệ".into());
+            }
+            tag.replace_range(r, &v);
+        }
+        if !added.is_empty() {
+            let body = tag.strip_suffix("/>").ok_or("Thẻ spacing không rỗng")?;
+            tag = format!(r#"{body} xmlns:{}="{ns}"{added}/>"#, self.prefix);
+        }
+        Ok((self.range.clone(), tag))
+    }
+}
+// Track direct paragraph properties; the rest of pPr is never rebuilt.
 #[derive(Debug)]
 struct AlignAnchor {
     ns: &'static str,
     p_end: usize,
     ppr: Option<RprAnchor>,
     before_successor: Option<usize>,
+    before_spacing_successor: Option<usize>,
     close: Option<usize>,
     jc: Option<Range<usize>>,
+    spacing: Option<Box<SpacingAnchor>>,
+    spacing_seen: bool,
+    spacing_blocked: bool,
     blocked: bool,
     seen_run: bool,
 }
 impl AlignAnchor {
+    fn insert(
+        &self,
+        source: &str,
+        xml: &str,
+        before: Option<usize>,
+    ) -> Result<(Range<usize>, String)> {
+        if self.blocked {
+            return Err("Thuộc tính đoạn phức tạp; giữ nguyên".into());
+        }
+        if let Some(ppr) = &self.ppr {
+            if ppr.empty {
+                let tag = source
+                    .get(ppr.opening.clone())
+                    .and_then(|t| t.strip_suffix("/>"))
+                    .ok_or("Thẻ pPr không hợp lệ")?;
+                return Ok((ppr.opening.clone(), format!("{tag}>{xml}</{}>", ppr.name)));
+            }
+            let pos = before.or(self.close).ok_or("Thẻ pPr chưa đóng")?;
+            return Ok((pos..pos, xml.into()));
+        }
+        let ns = self.ns;
+        Ok((
+            self.p_end..self.p_end,
+            format!(r#"<dtw:pPr xmlns:dtw="{ns}">{xml}</dtw:pPr>"#),
+        ))
+    }
     fn patch(&self, source: &str, align: crate::composer::Align) -> Result<(Range<usize>, String)> {
         use crate::composer::Align;
         if self.blocked {
@@ -448,24 +607,26 @@ impl AlignAnchor {
         if let Some(range) = &self.jc {
             return Ok((range.clone(), jc));
         }
-        if let Some(ppr) = &self.ppr {
-            if ppr.empty {
-                let tag = source
-                    .get(ppr.opening.clone())
-                    .and_then(|t| t.strip_suffix("/>"))
-                    .ok_or("Thẻ pPr không hợp lệ")?;
-                return Ok((ppr.opening.clone(), format!("{tag}>{jc}</{}>", ppr.name)));
-            }
-            let pos = self
-                .before_successor
-                .or(self.close)
-                .ok_or("Thẻ pPr chưa đóng")?;
-            return Ok((pos..pos, jc));
+        self.insert(source, &jc, self.before_successor)
+    }
+    fn patch_spacing(&self, source: &str, edit: SpacingEdit) -> Result<(Range<usize>, String)> {
+        if self.blocked || self.spacing_blocked {
+            return Err("Thuộc tính giãn đoạn phức tạp; giữ nguyên".into());
         }
-        Ok((
-            self.p_end..self.p_end,
-            format!(r#"<dtw:pPr xmlns:dtw="{ns}">{jc}</dtw:pPr>"#),
-        ))
+        if let Some(anchor) = &self.spacing {
+            return anchor.patch(source, self.ns, edit);
+        }
+        if self.spacing_seen {
+            return Err("Không thể định vị thẻ spacing".into());
+        }
+        let attrs = edit
+            .fields()
+            .iter()
+            .map(|(i, v)| format!(r#" dtw:{}="{v}""#, SPACING_ATTRS[*i]))
+            .collect::<String>();
+        let ns = self.ns;
+        let xml = format!(r#"<dtw:spacing xmlns:dtw="{ns}"{attrs}/>"#);
+        self.insert(source, &xml, self.before_spacing_successor)
     }
 }
 fn ppr_rank(name: &str) -> Option<usize> {
@@ -514,6 +675,8 @@ fn ppr_rank(name: &str) -> Option<usize> {
 pub struct Paragraph {
     pub location: String,
     pub alignment: Option<crate::composer::Align>,
+    pub spacing: Option<Box<ParagraphSpacing>>,
+    pub contextual_spacing: bool,
     align_anchor: AlignAnchor,
     pub protected: bool,
     pub runs: Vec<Run>,
@@ -1011,6 +1174,90 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         if rank.is_some_and(|r| r > ppr_rank("jc").unwrap()) {
                             anchor.before_successor.get_or_insert(start);
                         }
+                        if rank.is_some_and(|r| r > ppr_rank("spacing").unwrap()) {
+                            anchor.before_spacing_successor.get_or_insert(start);
+                        }
+                        if key == "contextualSpacing" {
+                            para.contextual_spacing = true;
+                        }
+                        if key == "spacing" {
+                            let mut valid =
+                                empty && !anchor.spacing_seen && word_ns == Some(anchor.ns);
+                            anchor.spacing_seen = true;
+                            let mut spacing = ParagraphSpacing::default();
+                            let mut ranges: [Option<Range<usize>>; 8] =
+                                std::array::from_fn(|_| None);
+                            let mut used = HashSet::new();
+                            // The event is backed by the original XML slice. Use
+                            // validated physical attribute value spans, not
+                            // substring replacement which could hit other attrs.
+                            let raw: &[u8] = e.as_ref();
+                            if source.as_bytes().get(start + 1..start + 1 + raw.len()) != Some(raw)
+                            {
+                                valid = false;
+                            }
+                            for attr in e.attributes() {
+                                let attr = attr.map_err(err)?;
+                                let key = attr.key.as_ref();
+                                if let Some(pos) = key.iter().position(|&b| b == b':') {
+                                    let used_prefix = if &key[..pos] == b"xmlns" {
+                                        &key[pos + 1..]
+                                    } else {
+                                        &key[..pos]
+                                    };
+                                    used.insert(used_prefix.to_vec());
+                                }
+                                if key == b"xmlns" || key.starts_with(b"xmlns:") {
+                                    continue;
+                                }
+                                let (ans, local) = r.resolve_attribute(attr.key);
+                                let idx = SPACING_ATTRS
+                                    .iter()
+                                    .position(|n| n.as_bytes() == local.as_ref());
+                                let Some(i)=idx.filter(|_|matches!(&ans,ResolveResult::Bound(n) if n.as_ref()==anchor.ns.as_bytes())) else {valid=false;continue;};
+                                if spacing.values[i].is_some() {
+                                    valid = false;
+                                    continue;
+                                }
+                                let value = unescape(
+                                    std::str::from_utf8(attr.value.as_ref()).map_err(err)?,
+                                )
+                                .map_err(err)?
+                                .into_owned();
+                                // Keep known values even for read-only models.
+                                spacing.values[i] = Some(value);
+                                if let Some(pos) = (attr.value.as_ref().as_ptr() as usize)
+                                    .checked_sub(raw.as_ptr() as usize)
+                                {
+                                    if raw.get(pos..pos.saturating_add(attr.value.len()))
+                                        == Some(attr.value.as_ref())
+                                    {
+                                        ranges[i] = Some(1 + pos..1 + pos + attr.value.len());
+                                    } else {
+                                        valid = false;
+                                    }
+                                } else {
+                                    valid = false;
+                                }
+                            }
+                            if let Some(pos) = e.name().as_ref().iter().position(|&b| b == b':') {
+                                used.insert(e.name().as_ref()[..pos].to_vec());
+                            }
+                            let prefix = (0..=used.len())
+                                .map(|i| format!("dtwsp{i}"))
+                                .find(|v| !used.contains(v.as_bytes()))
+                                .expect("finite prefix set");
+                            if !valid {
+                                anchor.spacing_blocked = true;
+                            } else {
+                                anchor.spacing = Some(Box::new(SpacingAnchor {
+                                    range: start..end,
+                                    values: ranges,
+                                    prefix,
+                                }));
+                            }
+                            para.spacing = Some(Box::new(spacing));
+                        }
                         if key == "jc" {
                             let mut value = None;
                             let mut valid =
@@ -1269,13 +1516,19 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         paragraphs.push(Paragraph {
                             location,
                             alignment: None,
+                            spacing: None,
+                            contextual_spacing: false,
                             align_anchor: AlignAnchor {
                                 ns: word_ns.expect("Word paragraph namespace"),
                                 p_end: end,
                                 ppr: None,
                                 before_successor: None,
+                                before_spacing_successor: None,
                                 close: None,
                                 jc: None,
+                                spacing: None,
+                                spacing_seen: false,
+                                spacing_blocked: false,
                                 blocked: empty,
                                 seen_run: false,
                             },
@@ -1488,6 +1741,8 @@ fn xml_char(c: char) -> bool {
 fn same_paragraph_structure(a: &Paragraph, b: &Paragraph) -> bool {
     a.location == b.location
         && a.alignment == b.alignment
+        && a.spacing == b.spacing
+        && a.contextual_spacing == b.contextual_spacing
         && a.protected == b.protected
         && a.equation_tokens == b.equation_tokens
         && a.has_equation == b.has_equation
@@ -1627,7 +1882,14 @@ impl Part {
                     .iter()
                     .map(|p| {
                         p.location.len()
-                            + 320
+                            + 400
+                            + p.spacing.as_ref().map_or(0, |s| {
+                                256 + s.values.iter().flatten().map(|v| v.len()).sum::<usize>()
+                            })
+                            + p.align_anchor
+                                .spacing
+                                .as_ref()
+                                .map_or(0, |s| 256 + s.prefix.len())
                             + p.align_anchor.ppr.as_ref().map_or(0, |a| a.name.len())
                             + p.runs
                                 .iter()
@@ -2235,7 +2497,6 @@ impl WordDoc {
         if !p.continuous_editable()
             || p.align_anchor.blocked
             || part.original.len() > SPLIT_PART_LIMIT
-            || part.snapshot_size() > SNAPSHOT_LIMIT
         {
             return Err("Đoạn phức tạp hoặc phần quá lớn; không đổi căn đoạn".into());
         }
@@ -2248,9 +2509,66 @@ impl WordDoc {
         align: crate::composer::Align,
     ) -> Result<bool> {
         self.can_align(part, paragraph)?;
-        let old = &self.parts[part];
-        if old.paragraphs[paragraph].alignment == Some(align) {
+        if self.parts[part].paragraphs[paragraph].alignment == Some(align) {
             return Ok(false);
+        }
+        self.patch_paragraph(
+            part,
+            paragraph,
+            |p, source| p.align_anchor.patch(source, align),
+            |p| p.alignment = Some(align),
+        )
+    }
+    pub fn can_space(&self, part: usize, paragraph: usize, edit: SpacingEdit) -> Result<()> {
+        self.can_align(part, paragraph)?;
+        let p = &self.parts[part].paragraphs[paragraph];
+        if !edit.supported()
+            || p.align_anchor.spacing_blocked
+            || p.spacing.as_ref().is_some_and(|s| !s.allows(edit))
+        {
+            return Err(
+                "Giãn đoạn không hỗ trợ hoặc phụ thuộc khoảng cách tự động; giữ nguyên".into(),
+            );
+        }
+        Ok(())
+    }
+    pub fn space_paragraph(
+        &mut self,
+        part: usize,
+        paragraph: usize,
+        edit: SpacingEdit,
+    ) -> Result<bool> {
+        self.can_space(part, paragraph, edit)?;
+        let fields = edit.fields();
+        if self.parts[part].paragraphs[paragraph]
+            .spacing
+            .as_ref()
+            .is_some_and(|s| fields.iter().all(|(i, v)| s.values[*i].as_ref() == Some(v)))
+        {
+            return Ok(false);
+        }
+        self.patch_paragraph(
+            part,
+            paragraph,
+            |p, source| p.align_anchor.patch_spacing(source, edit),
+            |p| {
+                let s = p.spacing.get_or_insert_with(Default::default);
+                for (i, value) in fields {
+                    s.values[i] = Some(value);
+                }
+            },
+        )
+    }
+    fn patch_paragraph(
+        &mut self,
+        part: usize,
+        paragraph: usize,
+        patch: impl FnOnce(&Paragraph, &str) -> Result<(Range<usize>, String)>,
+        expected: impl FnOnce(&mut Paragraph),
+    ) -> Result<bool> {
+        let old = &self.parts[part];
+        if old.snapshot_size() > SNAPSHOT_LIMIT {
+            return Err("Phần Word quá lớn để hoàn tác".into());
         }
         let source = old.patched(false)?.unwrap_or_else(|| old.original.clone());
         if source.len() > SPLIT_PART_LIMIT {
@@ -2258,20 +2576,21 @@ impl WordDoc {
         }
         let mut base = parse_part(old.name.clone(), old.kind, source)?;
         if !same_part_content(old, &base) {
-            return Err("Nội dung trước căn đoạn không khớp".into());
+            return Err("Nội dung trước định dạng đoạn không khớp".into());
         }
-        let (range, value) = base.paragraphs[paragraph]
-            .align_anchor
-            .patch(&base.original, align)?;
+        let (range, value) = patch(&base.paragraphs[paragraph], &base.original)?;
         let mut source = base.original.clone();
+        if source.get(range.clone()).is_none() {
+            return Err("Vùng XML đoạn không hợp lệ".into());
+        }
         source.replace_range(range, &value);
         if source.len() > SPLIT_PART_LIMIT {
             return Err("Phần Word sau sửa quá lớn".into());
         }
         let mut next = parse_part(old.name.clone(), old.kind, source)?;
-        base.paragraphs[paragraph].alignment = Some(align);
+        expected(&mut base.paragraphs[paragraph]);
         if !same_part_content(&base, &next) || next.snapshot_size() > SNAPSHOT_LIMIT {
-            return Err("Nội dung sau căn đoạn không khớp".into());
+            return Err("Nội dung sau định dạng đoạn không khớp".into());
         }
         next.title = old.title.clone();
         next.baseline_modified = true;
@@ -2411,6 +2730,8 @@ impl WordDoc {
                 }
                 for (after, before) in checked.paragraphs.iter().zip(&part.paragraphs) {
                     if after.alignment != before.alignment
+                        || after.spacing != before.spacing
+                        || after.contextual_spacing != before.contextual_spacing
                         || after.has_page_break != before.has_page_break
                         || after.has_picture != before.has_picture
                         || after.has_equation != before.has_equation
@@ -2874,6 +3195,278 @@ mod tests {
             assert!(w.align_paragraph(0, 0, Align::Center).is_err(), "{prop}");
             assert!(!w.can_undo());
             assert_eq!(save(&w).unwrap(), bytes);
+        }
+    }
+    #[test]
+    fn spacing_replaces_only_chosen_values_and_preserves_flags() {
+        let orig = r#"<q:spacing q:before='120' q:after = "240" q:beforeAutospacing='false' q:afterLines="20" q:line = '360' q:lineRule='exact'/>"#;
+        let doc = DOC.replacen(
+            "<q:p><q:r>",
+            &format!(
+                "<q:p><q:pPr>{orig}<q:ind q:left=\"720\"/><q:jc q:val=\"left\"/></q:pPr><q:r>"
+            ),
+            1,
+        );
+        let bytes = fixture(&doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let spacing = w.parts[0].paragraphs[0].spacing.as_ref().unwrap();
+        assert_eq!(spacing.before(), Some(120));
+        assert_eq!(spacing.after(), None);
+        assert_eq!(spacing.auto_line(), None);
+        assert!(w.space_paragraph(0, 0, SpacingEdit::Line(480)).unwrap());
+        let first = doc.replace(
+            "q:line = '360' q:lineRule='exact'",
+            "q:line = '480' q:lineRule='auto'",
+        );
+        assert_eq!(member(&save(&w).unwrap(), MAIN), first);
+        assert!(w.space_paragraph(0, 0, SpacingEdit::Before(180)).unwrap());
+        let second = first.replace("q:before='120'", "q:before='180'");
+        let out = save(&w).unwrap();
+        assert_eq!(member(&out, MAIN), second);
+        assert!(!w.space_paragraph(0, 0, SpacingEdit::Before(180)).unwrap());
+        assert!(w.space_paragraph(0, 0, SpacingEdit::After(0)).is_err());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), second);
+        let re = WordDoc::open(out).unwrap();
+        let sp = re.parts[0].paragraphs[0].spacing.as_ref().unwrap();
+        assert_eq!(sp.auto_line(), Some(480));
+        assert_eq!(sp.before(), Some(180));
+        assert_eq!(sp.after(), None);
+        assert!(w.undo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), first);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(w.redo());
+        assert!(w.redo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), second);
+    }
+    #[test]
+    fn spacing_adds_attributes_to_strict_leaf_and_inserts_in_canonical_order() {
+        let doc = r#"<document xmlns="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:q="http://purl.oclc.org/ooxml/wordprocessingml/main"><body><p><pPr><spacing xmlns:dtwsp0="urn:unrelated" q:before='120'  /></pPr><r><t>ABC</t></r></p><p><pPr><ind q:left="720"/><sectPr/></pPr><r><t>DEF</t></r></p><p><pPr/><r><t>GHI</t></r></p><p><r><t>JKL</t></r></p><sectPr/></body></document>"#;
+        let bytes = fixture(doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.space_paragraph(0, 0, SpacingEdit::Line(276)).unwrap());
+        assert!(w.space_paragraph(0, 1, SpacingEdit::Before(120)).unwrap());
+        assert!(w.space_paragraph(0, 2, SpacingEdit::After(240)).unwrap());
+        assert!(w.space_paragraph(0, 3, SpacingEdit::Line(360)).unwrap());
+        let ns = std::str::from_utf8(W_STRICT).unwrap();
+        let expected=doc.replace(r#"<spacing xmlns:dtwsp0="urn:unrelated" q:before='120'  />"#,&format!(r#"<spacing xmlns:dtwsp0="urn:unrelated" q:before='120'   xmlns:dtwsp1="{ns}" dtwsp1:line="276" dtwsp1:lineRule="auto"/>"#))
+            .replace("<pPr><ind",&format!(r#"<pPr><dtw:spacing xmlns:dtw="{ns}" dtw:before="120"/><ind"#))
+            .replace("<pPr/>",&format!(r#"<pPr><dtw:spacing xmlns:dtw="{ns}" dtw:after="240"/></pPr>"#))
+            .replace("<p><r><t>JKL",&format!(r#"<p><dtw:pPr xmlns:dtw="{ns}"><dtw:spacing xmlns:dtw="{ns}" dtw:line="360" dtw:lineRule="auto"/></dtw:pPr><r><t>JKL"#));
+        assert_eq!(member(&save(&w).unwrap(), MAIN), expected);
+        for _ in 0..4 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn spacing_guards_ambiguous_leaves_and_preserves_auto_gaps() {
+        for prop in [
+            r#"<q:spacing q:before="120" q:unknown="x"/>"#,
+            r#"<q:spacing q:line="240"/><q:spacing q:line="360"/>"#,
+            r#"<q:spacing line="240"/>"#,
+            r#"<q:spacing q:line="240"><q:foo/></q:spacing>"#,
+            r#"<q:spacing xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main" q:line="240" x:line="360"/>"#,
+        ] {
+            let doc = DOC.replacen("<q:p><q:r>", &format!("<q:p><q:pPr>{prop}</q:pPr><q:r>"), 1);
+            let bytes = fixture(&doc, None);
+            let mut w = WordDoc::open(bytes.clone()).unwrap();
+            assert!(
+                w.space_paragraph(0, 0, SpacingEdit::Line(480)).is_err(),
+                "{prop}"
+            );
+            assert!(
+                w.space_paragraph(0, 0, SpacingEdit::Before(120)).is_err(),
+                "{prop}"
+            );
+            assert_eq!(save(&w).unwrap(), bytes);
+            assert!(!w.can_undo());
+        }
+        let prop = r#"<q:spacing q:before="120" q:beforeAutospacing="1" q:afterLines="100" q:line="240" q:lineRule="auto"/>"#;
+        let doc = DOC.replacen("<q:p><q:r>", &format!("<q:p><q:pPr>{prop}</q:pPr><q:r>"), 1);
+        let bytes = fixture(&doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.space_paragraph(0, 0, SpacingEdit::Before(0)).is_err());
+        assert!(w.space_paragraph(0, 0, SpacingEdit::After(240)).is_err());
+        assert!(w.space_paragraph(0, 0, SpacingEdit::Line(999)).is_err());
+        assert!(w.space_paragraph(0, 0, SpacingEdit::Line(360)).unwrap());
+        assert_eq!(
+            member(&save(&w).unwrap(), MAIN),
+            doc.replace("q:line=\"240\"", "q:line=\"360\"")
+        );
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn spacing_history_across_text_font_align_and_header_edit() {
+        use crate::composer::Align;
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        w.edit_run(0, 0, 0, "Tiêu đề mới".into()).unwrap();
+        w.format_range(0, 0, 2..5, StyleEdit::Font(1)).unwrap();
+        w.align_paragraph(0, 0, Align::Right).unwrap();
+        let before = save(&w).unwrap();
+        w.space_paragraph(0, 0, SpacingEdit::Line(360)).unwrap();
+        let h = w
+            .parts
+            .iter()
+            .position(|p| {
+                p.paragraphs
+                    .first()
+                    .is_some_and(|p| p.plain() == "Đầu trang")
+            })
+            .unwrap();
+        w.space_paragraph(h, 0, SpacingEdit::Before(120)).unwrap();
+        let final_bytes = save(&w).unwrap();
+        assert_ne!(member(&final_bytes, MAIN), member(&before, MAIN));
+        assert_eq!(
+            WordDoc::open(final_bytes.clone()).unwrap().parts[h].paragraphs[0]
+                .spacing
+                .as_ref()
+                .unwrap()
+                .before(),
+            Some(120)
+        );
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&before, MAIN));
+        for _ in 0..3 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(&w).unwrap(), bytes);
+        for _ in 0..5 {
+            assert!(w.redo());
+        }
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&final_bytes, MAIN));
+    }
+    #[test]
+    fn imported_spacing_gui_changes_line_and_gaps_and_reopens() {
+        use crate::composer::Target;
+        use eframe::egui::{self, Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.docx");
+        let copy = dir.path().join("spaced.docx");
+        let paragraph = "Vật lí thực nghiệm: đo lực, đo thời gian và phân tích số liệu. "
+            .repeat(9)
+            .trim_end()
+            .to_owned();
+        let mut doc = crate::document::Document::new(71, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.edit_text(c.active, paragraph.clone());
+        c.select_header();
+        c.edit_text(c.active, "Đầu trang nguyên".into());
+        c.active = Target::Paragraph(0);
+        c.insert_table(2, 2);
+        c.edit_text(Target::Cell(1, 0), "Bảng nguyên".into());
+        doc.save(&source).unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let mut doc = crate::document::Document::open(72, &source).unwrap();
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 950.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 1., true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        let click = |doc: &mut crate::document::Document, key: Id| {
+            render(doc, RawInput::default());
+            render(doc, RawInput::default());
+            let pos = ctx.data(|d| d.get_temp::<Rect>(key)).unwrap().center();
+            render(
+                doc,
+                RawInput {
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+            );
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    RawInput {
+                        events: vec![Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let rect_key = Id::new(("word-paragraph-rect", 72u64, 0usize, 0usize, false));
+        let next_key = Id::new(("word-paragraph-rect", 72u64, 0usize, 1usize, false));
+        click(&mut doc, rect_key);
+        let before = ctx.data(|d| d.get_temp::<Rect>(rect_key)).unwrap();
+        click(&mut doc, Id::new(("word-spacing-menu", 72u64, 0i32)));
+        click(
+            &mut doc,
+            Id::new(("word-spacing-choice", 72u64, 0i32, 480u16)),
+        );
+        render(&mut doc, RawInput::default());
+        let doubled = ctx.data(|d| d.get_temp::<Rect>(rect_key)).unwrap();
+        assert!(
+            doubled.height() > before.height() * 1.4,
+            "{before:?} -> {doubled:?}"
+        );
+        let next_before = ctx.data(|d| d.get_temp::<Rect>(next_key)).unwrap();
+        click(&mut doc, Id::new(("word-spacing-menu", 72u64, 1i32)));
+        click(
+            &mut doc,
+            Id::new(("word-spacing-choice", 72u64, 1i32, 120u16)),
+        );
+        render(&mut doc, RawInput::default());
+        let first_gap = ctx.data(|d| d.get_temp::<Rect>(rect_key)).unwrap();
+        assert!(first_gap.top() >= doubled.top() + 7.);
+        click(&mut doc, Id::new(("word-spacing-menu", 72u64, 2i32)));
+        click(
+            &mut doc,
+            Id::new(("word-spacing-choice", 72u64, 2i32, 240u16)),
+        );
+        render(&mut doc, RawInput::default());
+        let next_after = ctx.data(|d| d.get_temp::<Rect>(next_key)).unwrap();
+        assert!(next_after.top() >= next_before.top() + 23.);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        let sp = w.parts[0].paragraphs[0].spacing.as_ref().unwrap();
+        assert_eq!(sp.auto_line(), Some(480));
+        assert_eq!(sp.before(), Some(120));
+        assert_eq!(sp.after(), Some(240));
+        assert_eq!(w.parts[0].paragraphs[0].plain(), paragraph);
+        assert!(doc.dirty);
+        doc.save(&copy).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        for _ in 0..3 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(w).unwrap(), bytes);
+        for _ in 0..3 {
+            assert!(w.redo());
+        }
+        let crate::document::Content::Word(re) =
+            crate::document::Document::open(73, &copy).unwrap().content
+        else {
+            panic!()
+        };
+        let sp = re.parts[0].paragraphs[0].spacing.as_ref().unwrap();
+        assert_eq!(
+            (sp.auto_line(), sp.before(), sp.after()),
+            (Some(480), Some(120), Some(240))
+        );
+        if let Some(dest) = std::env::var_os("DT_SPACING_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            std::fs::copy(&source, dest.join("source.docx")).unwrap();
+            std::fs::copy(&copy, dest.join("spaced.docx")).unwrap();
         }
     }
     #[test]

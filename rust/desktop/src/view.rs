@@ -778,7 +778,41 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
             ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-align",id,label)),response.rect));
             if response.clicked(){let (p,i,_,_)=target.as_ref().unwrap();match word.align_paragraph(*p,*i,align){Ok(changed)=>{*dirty|=changed;word.tool_notice.clear()},Err(e)=>word.tool_notice=e}}
         }
-        ui.weak("Bôi đen để định dạng chữ; đặt con trỏ để căn đoạn. Xem trước gần đúng.");
+        use crate::word::SpacingEdit;
+        for (kind,title) in [(0,"Dòng"),(1,"Trước đoạn"),(2,"Sau đoạn")] {
+            let edit_for=|n|match kind{0=>SpacingEdit::Line(n),1=>SpacingEdit::Before(n),_=>SpacingEdit::After(n)};
+            let allowed=paragraph.is_ok()&&target.as_ref().is_some_and(|(p,i,_,_)|word.can_space(*p,*i,edit_for(if kind==0{240}else{0})).is_ok());
+            let current=target.as_ref().and_then(|(p,i,_,_)| {
+                let s=word.parts.get(*p)?.paragraphs.get(*i)?.spacing.as_ref()?;
+                match kind{0=>s.auto_line(),1=>s.before(),_=>s.after()}
+            });
+            let label=match (kind,current) {
+                (0,Some(n))=>format!("Dòng {:.2}",n as f32/240.),
+                (_,Some(n))=>format!("{title} {} pt",n as f32/20.),
+                _=>title.into(),
+            };
+            ui.add_enabled_ui(allowed,|ui|{
+                let menu=ui.menu_button(label,|ui|{
+                    let line_choices=[(240,"1"),(276,"1,15"),(360,"1,5"),(480,"2")];
+                    let gap_choices=[(0,"0 pt"),(60,"3 pt"),(120,"6 pt"),(160,"8 pt"),(240,"12 pt"),(360,"18 pt"),(480,"24 pt")];
+                    let choices:&[(u16,&str)]=if kind==0{&line_choices}else{&gap_choices};
+                    for &(n,label) in choices {
+                        let item=ui.selectable_label(current==Some(n),label);
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-spacing-choice",id,kind,n)),item.rect));
+                        if item.clicked(){
+                            let (p,i,_,_)=target.as_ref().unwrap();
+                            match word.space_paragraph(*p,*i,edit_for(n)){Ok(changed)=>{*dirty|=changed;word.tool_notice.clear()},Err(e)=>word.tool_notice=e}
+                            ui.close_menu();
+                        }
+                    }
+                });
+                #[cfg(test)]
+                ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-spacing-menu",id,kind)),menu.response.rect));
+                menu.response.on_hover_text("Chỉ đổi thuộc tính khoảng cách đã chọn; xem trước gần đúng.");
+            }).response.on_disabled_hover_text("Đặt con trỏ trong đoạn đơn giản; khoảng cách tự động/phức tạp được giữ nguyên.");
+        }
+        ui.weak("Bôi đen để định dạng chữ; đặt con trỏ để căn hoặc giãn đoạn. Xem trước gần đúng.");
     });
 }
 fn word_paragraph_editor(
@@ -797,6 +831,16 @@ fn word_paragraph_editor(
         Some(crate::composer::Align::Right) => egui::Align::Max,
         _ => egui::Align::Min,
     };
+    let spacing = p.spacing.as_deref();
+    let gap = |n: Option<u16>| {
+        if p.contextual_spacing {
+            0.
+        } else {
+            n.map_or(0., |v| (v as f32 * zoom / 15.).clamp(0., 96. * zoom))
+        }
+    };
+    let before = gap(spacing.and_then(|s| s.before()));
+    let after = gap(spacing.and_then(|s| s.after()));
     let widget = Id::new(("word-paragraph", id, part, idx, grid));
     let previous =
         TextEdit::load_state(ui.ctx(), widget).and_then(|state| state.cursor.char_range());
@@ -812,6 +856,9 @@ fn word_paragraph_editor(
     let original = p.plain();
     let mut text = original.clone();
     let mut layouter = |ui: &Ui, value: &str, width: f32| {
+        let line_height = |font: &FontId| {
+            spacing.and_then(|s| s.preview_height(ui.fonts(|f| f.row_height(font)), zoom))
+        };
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = width;
         // Justification is approximate, not the Word layout engine.
@@ -827,6 +874,7 @@ fn word_paragraph_editor(
                 0.,
                 TextFormat {
                     font_id: FontId::proportional(16. * zoom),
+                    line_height: line_height(&FontId::proportional(16. * zoom)),
                     color: Color32::BLACK,
                     ..Default::default()
                 },
@@ -840,12 +888,14 @@ fn word_paragraph_editor(
                     .map_or(Color32::BLACK, |[r, g, b]| Color32::from_rgb(r, g, b));
                 let strong = st.bold
                     && ui.fonts(|f| f.families().contains(&FontFamily::Name("strong".into())));
+                let font_id = if strong {
+                    font(size)
+                } else {
+                    FontId::proportional(size)
+                };
                 let format = TextFormat {
-                    font_id: if strong {
-                        font(size)
-                    } else {
-                        FontId::proportional(size)
-                    },
+                    line_height: line_height(&font_id),
+                    font_id,
                     color,
                     italics: st.italic,
                     underline: if st.underline {
@@ -864,6 +914,9 @@ fn word_paragraph_editor(
         ui.fonts(|fonts| fonts.layout_job(job))
     };
     let width = ui.available_width().max(40.);
+    if before > 0. {
+        ui.add_space(before);
+    }
     let response = ui
         .scope(|ui| {
             ui.visuals_mut().extreme_bg_color = Color32::WHITE;
@@ -879,6 +932,9 @@ fn word_paragraph_editor(
                 .show(ui)
         })
         .inner;
+    if after > 0. {
+        ui.add_space(after);
+    }
     #[cfg(test)]
     ui.ctx().data_mut(|d| {
         d.insert_temp(
