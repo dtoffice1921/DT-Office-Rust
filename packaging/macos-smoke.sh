@@ -172,3 +172,8 @@ DT_SECTIONS_SMOKE_DIR="$work/sections" cargo +stable test --locked --manifest-pa
 python3 packaging/sections-docx-check.py "$work/sections"
 run_case sections_saved "$work/sections/sections.docx" --word-section-view
 run_case sections_composer --sections-preview
+mkdir -p "$work/linked-hf"
+DT_LINKED_HF_SMOKE_DIR="$work/linked-hf" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::linked_headers_gui_preserves_text_styles_and_page_fields -- --nocapture
+python3 packaging/linked-hf-docx-check.py "$work/linked-hf"
+run_case linked_hf_saved "$work/linked-hf/linked.docx" --word-section-view
+run_case linked_hf_composer --linked-hf-preview

@@ -450,10 +450,17 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                     });
                     let margins=s.margins.iter().map(|v|v.map(|n|format!("{:.2}",n as f32/1440.*2.54)).unwrap_or_else(||"—".into())).collect::<Vec<_>>().join(" / ");
                     ui.weak(format!("Lề trên/phải/dưới/trái (cm): {margins}"));
-                    for (kind,variant,rid) in &s.references{
-                        let label=format!("{} · {}",if kind=="headerReference"{"Đầu trang"}else{"Chân trang"},variant);
-                        if let Some(target)=word.section_part(kind,rid){if ui.button(label).clicked(){jump=Some(target);}}
-                        else{ui.weak(format!("{label} · không xác định phần"));}
+                    // Omitted references inherit the nearest explicit part of
+                    // the same kind/variant. Never invent a part when none exists.
+                    for kind in ["headerReference","footerReference"]{
+                        for variant in ["default","first","even"]{
+                            if let Some((source,(_,_,rid)))=word.parts[part_index].sections[..=i].iter().enumerate().rev().find_map(|(n,sec)|sec.references.iter().find(|(k,v,_)|k==kind&&v==variant).map(|r|(n,r))){
+                                let mut label=format!("{} · {}",if kind=="headerReference"{"Đầu trang"}else{"Chân trang"},variant);
+                                if source!=i{label.push_str(&format!(" · liên kết phần {}",source+1));}
+                                if let Some(target)=word.section_part(kind,rid){if ui.button(label).clicked(){jump=Some(target);}}
+                                else{ui.weak(format!("{label} · không xác định phần"));}
+                            }
+                        }
                     }
                 });
             }
@@ -709,7 +716,7 @@ fn composer_view(
     zoom: f32,
     dirty: &mut bool,
 ) {
-    use crate::composer::{Align as PAlign, Block, COLORS, FONTS, Paper, SIZES, Target};
+    use crate::composer::{Align as PAlign, Block, COLORS, FONTS, HfKind, Paper, SIZES, Target};
     // A functional ribbon, acting on the active paragraph, cell or header/footer.
     TopBottomPanel::top("docs_ribbon").frame(Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(Margin::symmetric(12,6))).show(ctx,|ui|{
         ui.horizontal_wrapped(|ui|{
@@ -801,7 +808,7 @@ fn composer_view(
                     #[cfg(test)]
                     ctx.data_mut(|d|d.insert_temp(Id::new(("hf-action",id,"regular-footer")),regular_f.rect));
                     if regular_f.clicked(){*dirty|=doc.select_footer();}
-                    if ui.add(Button::new("Số trang").selected(doc.active_props().page_number)).clicked(){*dirty|=doc.toggle_page_number();}
+                    if ui.add_enabled(!doc.active_props().linked(HfKind::Footer),Button::new("Số trang").selected(doc.effective_number(HfKind::Footer))).on_hover_text("Bỏ liên kết chân trang trước khi thay đổi trường PAGE riêng.").clicked(){*dirty|=doc.toggle_page_number();}
                     ui.separator();
                     if ui.add_enabled(matches!(doc.active,Target::Paragraph(_)|Target::Cell(_,_)|Target::Equation(_)|Target::Picture(_)|Target::PageBreak(_)),Button::new("Xóa khối")).on_hover_text("Xóa đoạn, bảng, ảnh, công thức hoặc ngắt trang đang chọn; có thể hoàn tác").clicked(){*dirty|=doc.delete_block();}
                 });
@@ -818,7 +825,7 @@ fn composer_view(
                     #[cfg(test)]
                     ctx.data_mut(|d|d.insert_temp(Id::new(("hf-action",id,"footer")),f.rect));
                     if f.clicked(){*dirty|=doc.select_first_footer();}
-                    let num=ui.add_enabled(doc.active_props().different_first,Button::new("Số trang đầu").selected(doc.active_props().first_page_number));
+                    let num=ui.add_enabled(doc.active_props().different_first&&!doc.active_props().linked(HfKind::FirstFooter),Button::new("Số trang đầu").selected(doc.effective_number(HfKind::FirstFooter)));
                     #[cfg(test)]
                     ctx.data_mut(|d|d.insert_temp(Id::new(("hf-action",id,"number")),num.rect));
                     if num.clicked(){*dirty|=doc.toggle_first_page_number();}
@@ -837,6 +844,25 @@ fn composer_view(
                         if !doc.active_props().restart_numbering{ui.weak("Số nối tiếp; chỉnh số bắt đầu để đặt lại.");}
                     }
                 });
+                if doc.state.section_order().first()!=Some(&doc.active_section()){
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("Liên kết phần trước:");
+                        for (k,label) in [(HfKind::Header,"Đầu"),(HfKind::Footer,"Chân"),(HfKind::FirstHeader,"Đầu trang đầu"),(HfKind::FirstFooter,"Chân trang đầu")]{
+                            let sid=doc.active_section();
+                            let linked=doc.active_props().linked(k);
+                            let allowed=doc.state.can_link(sid,k);
+                            let button=ui.add_enabled(allowed,Button::new(label).selected(linked))
+                                .on_disabled_hover_text("Không liên kết: nội dung, định dạng hoặc PAGE khác phần trước. Giữ nguyên dữ liệu.")
+                                .on_hover_text(if linked{"Bỏ liên kết: sao chép nội dung, định dạng và PAGE thành phần riêng."}else{"Liên kết: các phần dùng chung nội dung; sửa chữ sẽ thay đổi cả nguồn liên kết."});
+                            #[cfg(test)]
+                            ctx.data_mut(|d|d.insert_temp(Id::new(("hf-link",id,k)),button.rect));
+                            if button.clicked(){*dirty|=doc.toggle_hf_link(k);}
+                        }
+                    });
+                    if HfKind::ALL.iter().any(|&k|doc.active_props().linked(k)){
+                        ui.weak("Đang liên kết: sửa chữ/định dạng sẽ cập nhật phần nguồn. Bỏ liên kết để chỉnh riêng hoặc đổi PAGE.");
+                    }
+                }
                 ui.weak(if doc.active_props().different_first {"Trang đầu dùng đầu/chân riêng; các trang sau dùng bản thường. PAGE tự cập nhật."}else if doc.active_props().first_header.is_some()||doc.active_props().first_footer.is_some(){"Đầu/chân riêng được giữ trong DOCX nhưng đang ẩn; bật Trang đầu khác để hiện lại."}else{"Chèn thật vào DOCX: bảng, ảnh, Equation, ngắt trang, đầu/chân trang và PAGE."});
             }
             _ => {
@@ -949,6 +975,7 @@ fn composer_view(
                                     if doc.state.para(header).is_some(){
                                         ui.add_space((360.0*scale).min(margin*0.45));
                                         ui.label(RichText::new(if crate::composer::State::hf_kind(header).is_some_and(|k|k.first()){"ĐẦU TRANG ĐẦU"}else{"ĐẦU TRANG"}).size((10.*zoom).max(6.)).color(Color32::DARK_GRAY));
+                                        if let Some(k)=crate::composer::State::hf_kind(header){if doc.state.section(page.section).linked(k){let source=doc.state.hf_source(page.section,k);let n=doc.state.section_order().iter().position(|&sid|sid==source).unwrap_or(0)+1;ui.label(RichText::new(format!("Liên kết phần {n} · sửa chung")).size((10.*zoom).max(6.)).color(BLUE));}}
                                         edit_composer_para_instance(ui,doc,header,id,zoom,content_w,dirty,Some(page_no));
                                     }
                                     let used=ui.cursor().min.y-top;ui.add_space((margin-used).max(0.));
@@ -965,6 +992,7 @@ fn composer_view(
                                     let footer=doc.state.page_hf(page,false);
                                     if doc.state.para(footer).is_some(){
                                         ui.label(RichText::new(if crate::composer::State::hf_kind(footer).is_some_and(|k|k.first()){"CHÂN TRANG ĐẦU"}else{"CHÂN TRANG"}).size((10.*zoom).max(6.)).color(Color32::DARK_GRAY));
+                                        if let Some(k)=crate::composer::State::hf_kind(footer){if doc.state.section(page.section).linked(k){let source=doc.state.hf_source(page.section,k);let n=doc.state.section_order().iter().position(|&sid|sid==source).unwrap_or(0)+1;ui.label(RichText::new(format!("Liên kết phần {n} · sửa chung")).size((10.*zoom).max(6.)).color(BLUE));}}
                                         edit_composer_para_instance(ui,doc,footer,id,zoom,content_w,dirty,Some(page_no));
                                     }
                                     if doc.state.show_number(page){ui.vertical_centered(|ui|{ui.label(RichText::new(page.number.to_string()).size((12.*zoom).max(7.)));});}

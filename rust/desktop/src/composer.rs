@@ -420,6 +420,20 @@ pub enum HfKind {
     FirstFooter,
 }
 impl HfKind {
+    pub const ALL: [Self; 4] = [
+        Self::Header,
+        Self::Footer,
+        Self::FirstHeader,
+        Self::FirstFooter,
+    ];
+    fn index(self) -> usize {
+        match self {
+            Self::Header => 0,
+            Self::Footer => 1,
+            Self::FirstHeader => 2,
+            Self::FirstFooter => 3,
+        }
+    }
     pub fn first(self) -> bool {
         matches!(self, Self::FirstHeader | Self::FirstFooter)
     }
@@ -445,6 +459,7 @@ impl Paper {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SectionProps {
     pub header: Option<Para>,
+    linked: [bool; 4],
     pub footer: Option<Para>,
     pub page_number: bool,
     pub different_first: bool,
@@ -461,6 +476,7 @@ impl Default for SectionProps {
     fn default() -> Self {
         Self {
             header: None,
+            linked: [false; 4],
             footer: None,
             page_number: false,
             different_first: false,
@@ -496,10 +512,38 @@ impl SectionProps {
             HfKind::FirstFooter => self.first_footer.as_mut(),
         }
     }
+    pub fn linked(&self, k: HfKind) -> bool {
+        self.linked[k.index()]
+    }
+    fn para_slot(&mut self, k: HfKind) -> &mut Option<Para> {
+        match k {
+            HfKind::Header => &mut self.header,
+            HfKind::Footer => &mut self.footer,
+            HfKind::FirstHeader => &mut self.first_header,
+            HfKind::FirstFooter => &mut self.first_footer,
+        }
+    }
+    fn number(&self, k: HfKind) -> bool {
+        match k {
+            HfKind::Footer => self.page_number,
+            HfKind::FirstFooter => self.first_page_number,
+            _ => false,
+        }
+    }
+    fn set_number(&mut self, k: HfKind, value: bool) {
+        match k {
+            HfKind::Footer => self.page_number = value,
+            HfKind::FirstFooter => self.first_page_number = value,
+            _ => {}
+        }
+    }
     fn ensure_first(&mut self) {
         self.different_first = true;
-        self.first_header.get_or_insert_with(Para::default);
-        self.first_footer.get_or_insert_with(Para::default);
+        for k in [HfKind::FirstHeader, HfKind::FirstFooter] {
+            if !self.linked(k) {
+                self.para_slot(k).get_or_insert_with(Para::default);
+            }
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -569,6 +613,39 @@ impl State {
             .chain(std::iter::once(0))
             .collect()
     }
+    // Resolve by document order, not the numeric IDs assigned when splitting.
+    pub fn hf_source(&self, id: u32, k: HfKind) -> u32 {
+        let order = self.section_order();
+        let Some(mut i) = order.iter().position(|&s| s == id) else {
+            return id;
+        };
+        while i > 0 && self.section(order[i]).linked(k) {
+            i -= 1;
+        }
+        order[i]
+    }
+    pub fn effective_number(&self, id: u32, k: HfKind) -> bool {
+        self.section(self.hf_source(id, k)).number(k)
+    }
+    pub fn can_link(&self, id: u32, k: HfKind) -> bool {
+        let order = self.section_order();
+        let Some(i) = order.iter().position(|&s| s == id) else {
+            return false;
+        };
+        if i == 0 {
+            return false;
+        }
+        let local = self.section(id);
+        if local.linked(k) {
+            return true;
+        }
+        let source = self.section(self.hf_source(order[i - 1], k));
+        // Never silently throw away distinct text, rich formatting, or a PAGE field.
+        let safe_para = local
+            .para(k)
+            .is_none_or(|p| *p == Para::default() || Some(p) == source.para(k));
+        safe_para && (!local.number(k) || source.number(k))
+    }
     pub fn section_for(&self, target: Target) -> u32 {
         match target {
             Target::SectionHf(id, _) if self.sections.contains_key(&id) => id,
@@ -628,11 +705,11 @@ impl State {
             | Target::Picture(_)
             | Target::PageBreak(_)
             | Target::SectionBreak(_) => None,
-            Target::Header => self.header.as_ref(),
-            Target::Footer => self.footer.as_ref(),
-            Target::FirstHeader => self.first_header.as_ref(),
-            Target::FirstFooter => self.first_footer.as_ref(),
-            Target::SectionHf(id, k) => self.sections.get(&id)?.para(k),
+            Target::SectionHf(id, _) if !self.sections.contains_key(&id) => None,
+            t => {
+                let k = Self::hf_kind(t)?;
+                self.section(self.hf_source(self.section_for(t), k)).para(k)
+            }
         }
     }
     pub fn para_mut(&mut self, target: Target) -> Option<&mut Para> {
@@ -649,11 +726,12 @@ impl State {
             | Target::Picture(_)
             | Target::PageBreak(_)
             | Target::SectionBreak(_) => None,
-            Target::Header => self.header.as_mut(),
-            Target::Footer => self.footer.as_mut(),
-            Target::FirstHeader => self.first_header.as_mut(),
-            Target::FirstFooter => self.first_footer.as_mut(),
-            Target::SectionHf(id, k) => self.sections.get_mut(&id)?.para_mut(k),
+            Target::SectionHf(id, _) if !self.sections.contains_key(&id) => None,
+            t => {
+                let k = Self::hf_kind(t)?;
+                let source = self.hf_source(self.section_for(t), k);
+                self.section_mut(source).para_mut(k)
+            }
         }
     }
     pub fn targets(&self) -> Vec<Target> {
@@ -730,7 +808,7 @@ impl State {
             Target::SectionHf(id, k) => self
                 .sections
                 .get(&id)
-                .is_some_and(|p| (!k.first() || p.different_first) && p.para(k).is_some()),
+                .is_some_and(|p| (!k.first() || p.different_first) && self.para(target).is_some()),
             Target::FirstHeader | Target::FirstFooter => {
                 self.different_first && self.para(target).is_some()
             }
@@ -866,12 +944,7 @@ impl State {
         )
     }
     pub fn show_number(&self, p: &PreviewPage) -> bool {
-        let s = self.section(p.section);
-        if p.section_page == 0 && s.different_first {
-            s.first_page_number
-        } else {
-            s.page_number
-        }
+        self.effective_number(p.section, Self::hf_kind(self.page_hf(p, false)).unwrap())
     }
 }
 pub struct Composer {
@@ -1416,14 +1489,13 @@ impl Composer {
     fn select_hf(&mut self, k: HfKind) -> bool {
         let id = self.active_section();
         let changed = self.change(|s| {
-            let p = s.section_mut(id);
             if k.first() {
-                p.ensure_first();
-            } else if k.header() {
-                p.header.get_or_insert_with(Para::default);
-            } else {
-                p.footer.get_or_insert_with(Para::default);
+                s.section_mut(id).ensure_first();
             }
+            let source = s.hf_source(id, k);
+            s.section_mut(source)
+                .para_slot(k)
+                .get_or_insert_with(Para::default);
         });
         self.active = State::hf_target(id, k);
         self.selection = None;
@@ -1441,8 +1513,51 @@ impl Composer {
     pub fn select_first_footer(&mut self) -> bool {
         self.select_hf(HfKind::FirstFooter)
     }
+    pub fn effective_number(&self, k: HfKind) -> bool {
+        self.state.effective_number(self.active_section(), k)
+    }
+    pub fn toggle_hf_link(&mut self, k: HfKind) -> bool {
+        let id = self.active_section();
+        if !self.state.can_link(id, k) {
+            return false;
+        }
+        let linked = self.state.section(id).linked(k);
+        let changed = self.change(|s| {
+            if linked {
+                let source = s.section(s.hf_source(id, k));
+                let para = source.para(k).cloned().or_else(|| Some(Para::default()));
+                let number = source.number(k);
+                let local = s.section_mut(id);
+                local.linked[k.index()] = false;
+                *local.para_slot(k) = para;
+                local.set_number(k, number);
+            } else {
+                let local = s.section_mut(id);
+                local.linked[k.index()] = true;
+                *local.para_slot(k) = None;
+                local.set_number(k, false);
+                let source = s.hf_source(id, k);
+                s.section_mut(source)
+                    .para_slot(k)
+                    .get_or_insert_with(Para::default);
+            }
+        });
+        if changed {
+            self.selection = None;
+            let target = State::hf_target(id, k);
+            if self.state.valid_target(target) {
+                self.active = target;
+            }
+        }
+        changed
+    }
     pub fn toggle_page_number(&mut self) -> bool {
         let id = self.active_section();
+        // Linked footer PAGE is shared. Require unlink to change it, so a
+        // toolbar click does not silently change all preceding sections.
+        if self.state.section(id).linked(HfKind::Footer) {
+            return false;
+        }
         self.change(|s| {
             let p = s.section_mut(id);
             p.page_number = !p.page_number;
@@ -1470,6 +1585,9 @@ impl Composer {
     }
     pub fn toggle_first_page_number(&mut self) -> bool {
         let id = self.active_section();
+        if self.state.section(id).linked(HfKind::FirstFooter) {
+            return false;
+        }
         self.change(|s| {
             let p = s.section_mut(id);
             p.ensure_first();
@@ -1629,18 +1747,24 @@ fn section_xml(
     let mut section = String::from("<w:sectPr>");
     // First-page references remain in the file even when titlePg is
     // turned off. They are inactive, not discarded; Word can re-enable.
-    for (kind, variant, number, para, extra) in [
-        ("header", "default", 1, s.header.as_ref(), false),
-        ("header", "first", 2, s.first_header.as_ref(), false),
-        ("footer", "default", 1, s.footer.as_ref(), s.page_number),
-        (
-            "footer",
-            "first",
-            2,
-            s.first_footer.as_ref(),
-            s.first_page_number,
-        ),
+    for (k, kind, variant, number) in [
+        (HfKind::Header, "header", "default", 1),
+        (HfKind::FirstHeader, "header", "first", 2),
+        (HfKind::Footer, "footer", "default", 1),
+        (HfKind::FirstFooter, "footer", "first", 2),
     ] {
+        // OOXML inherits each omitted reference from the preceding section.
+        if s.linked(k) {
+            if ordinal == 0 || s.para(k).is_some() || s.number(k) {
+                return Err(
+                    "Liên kết đầu/chân trang không hợp lệ; giữ nguyên tệp thay vì bỏ dữ liệu"
+                        .into(),
+                );
+            }
+            continue;
+        }
+        let para = s.para(k);
+        let extra = s.number(k);
         if para.is_none() && !extra && !multi {
             continue;
         }
@@ -2321,6 +2445,249 @@ mod tests {
         c.active = Target::Paragraph(last);
         assert!(c.delete_block());
         assert!(matches!(c.state.blocks.last(), Some(Block::Paragraph(_))));
+    }
+    #[test]
+    fn linked_headers_gui_preserves_text_styles_and_page_fields() {
+        use eframe::egui::{self, Event, Id, Key, Modifiers, PointerButton, RawInput, Rect};
+        let dir = tempfile::tempdir().unwrap();
+        let linked = dir.path().join("linked.docx");
+        let separate = dir.path().join("unlinked.docx");
+        let mut doc = crate::document::Document::new(25, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.set_layout(Paper::A5, true, 720);
+        c.select_header();
+        c.edit_text(c.active, "Đầu chung".into());
+        c.select_footer();
+        c.edit_text(c.active, "Chân chung".into());
+        c.toggle_page_number();
+        c.select_first_header();
+        c.edit_text(c.active, "Đầu đầu chung".into());
+        c.select_first_footer();
+        c.edit_text(c.active, "Chân đầu chung".into());
+        c.state.para_mut(c.active).unwrap().format.bold = true;
+        c.toggle_first_page_number();
+        c.set_page_start(4);
+        assert!(!c.toggle_hf_link(HfKind::Header));
+        c.active = Target::Paragraph(0);
+        c.edit_text(c.active, "Nội dung 1".into());
+        c.insert_section_break();
+        c.edit_text(c.active, "Nội dung 2".into());
+        c.ribbon = 1;
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("strong".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 1000.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 0.35, true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        let click = |doc: &mut crate::document::Document, key: Id| {
+            render(doc, RawInput::default());
+            render(doc, RawInput::default());
+            let pos = ctx.data(|d| d.get_temp::<Rect>(key)).unwrap().center();
+            render(
+                doc,
+                RawInput {
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+            );
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    RawInput {
+                        events: vec![Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        for k in HfKind::ALL {
+            click(&mut doc, Id::new(("hf-link", 25u64, k)));
+        }
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(HfKind::ALL.iter().all(|&k| c.state.last.linked(k)));
+        assert!(c.effective_number(HfKind::Footer) && c.effective_number(HfKind::FirstFooter));
+        assert!(!c.toggle_first_page_number());
+        assert!(!c.toggle_page_number());
+        click(&mut doc, Id::new(("hf-action", 25u64, "header")));
+        click(
+            &mut doc,
+            Id::new(("compose-rect", 25u64, Target::FirstHeader)),
+        );
+        render(
+            &mut doc,
+            RawInput {
+                events: vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Text("Đầu đầu đã sửa".into()),
+                ],
+                ..Default::default()
+            },
+        );
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(c.active, Target::FirstHeader);
+        assert_eq!(
+            c.state
+                .para(Target::SectionHf(1, HfKind::FirstHeader))
+                .unwrap()
+                .text,
+            "Đầu đầu đã sửa"
+        );
+        let plan = c.state.preview_pages(&[10.; 3], 1000.);
+        assert_eq!(
+            plan.iter().map(|p| p.number).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(plan.iter().all(|p| c.state.show_number(p)));
+        let all_linked = c.state.clone();
+        doc.save(&linked).unwrap();
+        click(&mut doc, Id::new(("hf-link", 25u64, HfKind::FirstFooter)));
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(!c.state.last.linked(HfKind::FirstFooter));
+        assert!(c.state.last.first_page_number);
+        assert!(c.state.last.first_footer.as_ref().unwrap().format.bold);
+        assert_eq!(
+            c.state.last.first_footer.as_ref().unwrap().text,
+            "Chân đầu chung"
+        );
+        assert!(c.undo());
+        assert_eq!(c.state, all_linked);
+        assert!(c.redo());
+        c.active = Target::FirstFooter;
+        c.edit_text(c.active, "Chân đầu riêng".into());
+        assert!(c.toggle_first_page_number());
+        assert!(!c.state.can_link(0, HfKind::FirstFooter));
+        c.toggle_hf_link(HfKind::FirstFooter);
+        assert_eq!(
+            c.state.last.first_footer.as_ref().unwrap().text,
+            "Chân đầu riêng"
+        );
+        assert_eq!(
+            c.state.section(1).first_footer.as_ref().unwrap().text,
+            "Chân đầu chung"
+        );
+        doc.save(&separate).unwrap();
+        for (path, refs, parts) in [(&linked, 0, 5), (&separate, 1, 6)] {
+            let crate::document::Content::Word(w) =
+                crate::document::Document::open(26, path).unwrap().content
+            else {
+                panic!()
+            };
+            assert_eq!(w.parts.len(), parts);
+            assert_eq!(w.parts[0].sections[0].references.len(), 4);
+            assert_eq!(w.parts[0].sections[1].references.len(), refs);
+        }
+        if let Some(dest) = std::env::var_os("DT_LINKED_HF_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            std::fs::copy(&linked, dest.join("linked.docx")).unwrap();
+            std::fs::copy(&separate, dest.join("unlinked.docx")).unwrap();
+        }
+    }
+    #[test]
+    fn rejects_invalid_link_state_instead_of_silently_discarding_local_content() {
+        let mut props = SectionProps::default();
+        props.linked[HfKind::Header.index()] = true;
+        let write = |p: &SectionProps, ordinal| {
+            section_xml(
+                p,
+                ordinal,
+                true,
+                &mut String::new(),
+                &mut String::new(),
+                &mut HashMap::new(),
+            )
+        };
+        assert!(write(&props, 0).is_err());
+        assert!(write(&props, 1).is_ok());
+        props.header = Some(Para {
+            text: "Nội dung không được bỏ".into(),
+            ..Default::default()
+        });
+        assert!(write(&props, 1).is_err());
+        props.header = None;
+        props.linked[HfKind::Footer.index()] = true;
+        props.page_number = true;
+        assert!(write(&props, 1).is_err());
+    }
+    #[test]
+    fn linked_header_chain_resolves_order_and_preserves_independent_variants() {
+        let mut c = Composer::default();
+        c.select_header();
+        c.edit_text(c.active, "Nguồn".into());
+        c.active = Target::Paragraph(0);
+        c.insert_section_break();
+        assert!(c.toggle_hf_link(HfKind::Header));
+        // Insert between existing sections; the cloned link must still resolve
+        // to the preceding source, despite non-monotonic section IDs.
+        c.active = Target::Paragraph(2);
+        c.insert_section_break();
+        assert_eq!(c.state.section_order(), vec![1, 2, 0]);
+        assert_eq!(c.state.hf_source(0, HfKind::Header), 1);
+        assert_eq!(c.state.hf_source(2, HfKind::Header), 1);
+        c.select_header();
+        c.edit_text(c.active, "Sửa chung".into());
+        assert_eq!(
+            c.state
+                .para(Target::SectionHf(1, HfKind::Header))
+                .unwrap()
+                .text,
+            "Sửa chung"
+        );
+        c.active = Target::SectionHf(2, HfKind::Header);
+        assert!(c.toggle_hf_link(HfKind::Header));
+        c.edit_text(c.active, "Nguồn mới".into());
+        assert_eq!(c.state.para(Target::Header).unwrap().text, "Nguồn mới");
+        assert_eq!(
+            c.state
+                .para(Target::SectionHf(1, HfKind::Header))
+                .unwrap()
+                .text,
+            "Sửa chung"
+        );
+        // Absent first-page variant can inherit a blank without enabling
+        // different-first-page on the source; hidden variant persists later.
+        assert!(c.toggle_hf_link(HfKind::FirstFooter));
+        assert!(!c.state.section(1).different_first);
+        c.select_first_footer();
+        c.edit_text(c.active, "Chân trang đầu ẩn nguồn".into());
+        assert!(!c.state.section(1).different_first);
+        assert_eq!(
+            c.state.section(1).first_footer.as_ref().unwrap().text,
+            "Chân trang đầu ẩn nguồn"
+        );
+        assert!(!c.toggle_first_page_number());
+        assert!(c.toggle_hf_link(HfKind::FirstFooter));
+        assert!(c.toggle_first_page_number());
+        assert!(!c.state.can_link(2, HfKind::FirstFooter));
     }
     #[test]
     fn section_break_gui_independent_headers_layout_and_numbering() {
