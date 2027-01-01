@@ -154,3 +154,7 @@ DT_PAGES_SMOKE_OUTPUT="$work/pages.docx" cargo +stable test --locked --manifest-
 python3 packaging/pages-docx-check.py "$work/pages.docx"
 run_case pages_saved "$work/pages.docx"
 run_case pages_composer --paged-docx-preview
+DT_TABLE_SMOKE_OUTPUT="$work/table.docx" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::table_gui_merge_insert_delete_split_and_roundtrip -- --nocapture
+python3 packaging/table-docx-check.py "$work/table.docx"
+run_case table_saved "$work/table.docx" --word-table-view
+run_case table_composer --table-docx-preview

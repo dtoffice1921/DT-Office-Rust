@@ -792,6 +792,37 @@ fn composer_view(
                 ui.weak("Khổ giấy, hướng và lề đúng tỉ lệ. Tự phân trang theo khối chỉ là xem trước.");
             }
         }
+        if let Target::Cell(i,j)=doc.active {
+            if let Some(Block::Table(t))=doc.state.blocks.get(i) {
+                let (r,c)=(j/t.cols,j%t.cols);
+                let dimensions=(t.rows,t.cols);
+                ui.separator();
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(format!("Bảng {} × {} · hàng {}, cột {}",dimensions.0,dimensions.1,r+1,c+1));
+                    for (action,label) in crate::composer::TableAction::ALL {
+                        let button=ui.button(label).on_hover_text(match action {
+                            crate::composer::TableAction::DeleteRow|crate::composer::TableAction::DeleteCol=>"Chỉ xóa khi không còn nội dung; có thể hoàn tác.",
+                            crate::composer::TableAction::MergeRight=>"Gộp ngang; giữ từng đoạn chữ và định dạng.",
+                            crate::composer::TableAction::Split=>"Khôi phục các ô gốc và toàn bộ nội dung.",
+                            _=>"Chèn hàng/cột cạnh ô đang chọn.",
+                        });
+                        #[cfg(test)]
+                        ctx.data_mut(|d|d.insert_temp(Id::new(("table-action",id,label)),button.rect));
+                        if button.clicked() {
+                            match doc.table_edit(action) {
+                                Ok(changed)=> {
+                                    *dirty|=changed;
+                                    doc.table_message.clear();
+                                    ctx.memory_mut(|m| {if let Some(f)=m.focused(){m.surrender_focus(f);}});
+                                }
+                                Err(e)=>doc.table_message=e,
+                            }
+                        }
+                    }
+                });
+                if !doc.table_message.is_empty(){ui.colored_label(Color32::DARK_RED,&doc.table_message);}
+            }
+        }
     });
     if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
         *dirty |= doc.insert_page_break();
@@ -906,11 +937,16 @@ fn estimate_block(b: &crate::composer::Block, width: f32, zoom: f32) -> f32 {
     match b {
         Block::Paragraph(p) => paragraph(p, width),
         Block::Table(t) => {
-            t.cells
-                .chunks(t.cols)
-                .map(|row| {
-                    row.iter()
-                        .map(|p| paragraph(p, width / t.cols as f32))
+            (0..t.rows)
+                .map(|r| {
+                    t.runs(r)
+                        .iter()
+                        .map(|&(c, n)| {
+                            t.cells[r * t.cols + c..r * t.cols + c + n]
+                                .iter()
+                                .map(|p| paragraph(p, width * n as f32 / t.cols as f32))
+                                .sum::<f32>()
+                        })
                         .fold(0., f32::max)
                         + 8.
                 })
@@ -949,31 +985,41 @@ fn edit_composer_block(
                     .small()
                     .color(Color32::DARK_GRAY),
             );
-            let cell_width = (width / cols as f32 - 8.).max(42.);
-            egui::Grid::new(("table", id, i))
-                .spacing(vec2(1., 1.))
-                .show(ui, |ui| {
-                    for r in 0..rows {
-                        for c in 0..cols {
-                            Frame::new()
-                                .stroke(Stroke::new(1.0_f32, Color32::GRAY))
-                                .inner_margin(3)
-                                .show(ui, |ui| {
-                                    ui.set_width(cell_width);
-                                    edit_composer_para(
-                                        ui,
-                                        doc,
-                                        Target::Cell(i, r * cols + c),
-                                        id,
-                                        zoom,
-                                        cell_width,
-                                        dirty,
-                                    );
+            let runs: Vec<_> = (0..rows).map(|r| t.runs(r)).collect();
+            let column_width = (width / cols as f32).max(50.);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y=0.;
+                for (r, run) in runs.into_iter().enumerate() {
+                    let cells=ui.horizontal_top(|ui|{
+                        ui.spacing_mut().item_spacing.x=0.;
+                        ui.spacing_mut().item_spacing.y=4.;
+                        let mut cells=vec![];
+                        for (c,n) in run {
+                            let active=matches!(doc.active,Target::Cell(b,j) if b==i && j>=r*cols+c && j<r*cols+c+n);
+                            let cell_width=column_width*n as f32-8.;
+                            let rect=Frame::new().inner_margin(4).show(ui,|ui|{
+                                ui.set_min_width(cell_width);
+                                ui.set_max_width(cell_width);
+                                ui.vertical(|ui|{
+                                    if n>1 {ui.weak(format!("Gộp {} ô",n));}
+                                    for j in c..c+n {
+                                        edit_composer_para(ui,doc,Target::Cell(i,r*cols+j),id,zoom,cell_width,dirty);
+                                    }
                                 });
+                            }).response.rect;
+                            cells.push((rect,active));
                         }
-                        ui.end_row();
+                        cells
+                    }).inner;
+                    // Match the tallest cell in each row, so merged content
+                    // does not leave holes in neighboring cell boundaries.
+                    let bottom=cells.iter().map(|(rect,_)|rect.bottom()).fold(0.,f32::max);
+                    for (mut rect,active) in cells {
+                        rect.max.y=bottom;
+                        ui.painter().rect_stroke(rect,0.,Stroke::new(1.0_f32,if active{BLUE}else{Color32::GRAY}),egui::StrokeKind::Inside);
                     }
-                });
+                }
+            });
             ui.add_space(6.);
         }
     }
@@ -1273,6 +1319,13 @@ fn edit_composer_para_instance(
                 .show(ui)
         })
         .inner;
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            Id::new(("compose-rect", id, target)),
+            response.response.rect,
+        )
+    });
     let focused = response.response.clicked() || response.response.has_focus();
     if focused && doc.active != target {
         doc.active = target;

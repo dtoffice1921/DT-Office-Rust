@@ -136,6 +136,36 @@ impl Office {
                 o.startup_dialog = Some(false);
             } else if path == "--new-docx" {
                 o.new("docx");
+            } else if path == "--table-docx-preview" {
+                o.new("docx");
+                o.zoom = 0.85;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        use composer::{TableAction, Target};
+                        c.edit_text(Target::Paragraph(0), "Ví dụ bảng số liệu".into());
+                        c.insert_table(3, 3);
+                        for (j, text) in [
+                            "Tiêu đề 1",
+                            "Tiêu đề 2",
+                            "Giá trị",
+                            "Mẫu A",
+                            "Mẫu B",
+                            "25",
+                            "Mẫu C",
+                            "Mẫu D",
+                            "50",
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            c.edit_text(Target::Cell(1, j), text.into());
+                        }
+                        c.active = Target::Cell(1, 0);
+                        let _ = c.table_edit(TableAction::MergeRight);
+                        c.ribbon = 1;
+                        d.dirty = true;
+                    }
+                }
             } else if path == "--paged-docx-preview" {
                 o.new("docx");
                 o.zoom = 0.45;
@@ -780,7 +810,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α10");
+                        ui.weak("DT Office   /   Rust 2.0 α11");
                     });
                 });
             });

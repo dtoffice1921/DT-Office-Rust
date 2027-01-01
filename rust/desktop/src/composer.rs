@@ -310,6 +310,70 @@ pub struct Table {
     pub rows: usize,
     pub cols: usize,
     pub cells: Vec<Para>,
+    // Horizontal spans retain every source paragraph in its original logical
+    // slot. A saved merged cell contains those paragraphs in order.
+    pub spans: Vec<(usize, usize, usize)>, // row, first column, width
+}
+impl Table {
+    pub fn runs(&self, row: usize) -> Vec<(usize, usize)> {
+        let mut result = vec![];
+        let mut col = 0;
+        while col < self.cols {
+            let n = self
+                .spans
+                .iter()
+                .find(|&&(r, c, _)| r == row && c == col)
+                .map_or(1, |&(_, _, n)| n);
+            result.push((col, n));
+            col += n;
+        }
+        result
+    }
+    fn valid(&self) -> bool {
+        if self.rows == 0
+            || self.cols == 0
+            || self.rows > 20
+            || self.cols > 12
+            || self.cells.len() != self.rows * self.cols
+        {
+            return false;
+        }
+        let mut covered = vec![false; self.cells.len()];
+        for &(r, c, n) in &self.spans {
+            if r >= self.rows || n < 2 || c >= self.cols || n > self.cols - c {
+                return false;
+            }
+            for j in c..c + n {
+                if std::mem::replace(&mut covered[r * self.cols + j], true) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableAction {
+    RowBefore,
+    RowAfter,
+    ColBefore,
+    ColAfter,
+    DeleteRow,
+    DeleteCol,
+    MergeRight,
+    Split,
+}
+impl TableAction {
+    pub const ALL: [(Self, &'static str); 8] = [
+        (Self::RowBefore, "Hàng trên"),
+        (Self::RowAfter, "Hàng dưới"),
+        (Self::ColBefore, "Cột trái"),
+        (Self::ColAfter, "Cột phải"),
+        (Self::DeleteRow, "Xóa hàng"),
+        (Self::DeleteCol, "Xóa cột"),
+        (Self::MergeRight, "Gộp ô bên phải"),
+        (Self::Split, "Tách ô"),
+    ];
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
@@ -502,6 +566,7 @@ pub struct Composer {
     pub active: Target,
     pub selection: Option<Range<usize>>,
     pub request_picture: bool,
+    pub table_message: String,
     pub preview_heights: Vec<f32>,
     pub preview_geometry: Option<(f32, f32)>,
     pub picture_textures: HashMap<usize, (std::sync::Arc<Vec<u8>>, eframe::egui::TextureHandle)>,
@@ -518,6 +583,7 @@ impl Default for Composer {
             active: Target::Paragraph(0),
             selection: None,
             request_picture: false,
+            table_message: String::new(),
             preview_heights: vec![],
             preview_geometry: None,
             picture_textures: HashMap::new(),
@@ -710,12 +776,146 @@ impl Composer {
                         };
                         rows * cols
                     ],
+                    spans: vec![],
                 }),
             )
         });
         self.active = Target::Cell(i, 0);
         self.selection = None;
         changed
+    }
+    /// Only explicit empty row/column deletion is permitted. Never discard
+    /// a merged member or its formatting to make a structural edit fit.
+    pub fn table_edit(&mut self, action: TableAction) -> Result<bool> {
+        use TableAction::*;
+        let Target::Cell(i, j) = self.active else {
+            return Err("Chọn một ô trong bảng.".into());
+        };
+        let Some(Block::Table(original)) = self.state.blocks.get(i) else {
+            return Err("Không tìm thấy bảng.".into());
+        };
+        if !original.valid() || j >= original.cells.len() {
+            return Err("Bảng không hợp lệ.".into());
+        }
+        let mut t = original.clone();
+        let (mut r, mut c) = (j / t.cols, j % t.cols);
+        let (start, len) = t
+            .runs(r)
+            .into_iter()
+            .find(|&(a, n)| c >= a && c < a + n)
+            .unwrap();
+        let empty = Para {
+            format: self.format(),
+            ..Default::default()
+        };
+        match action {
+            RowBefore | RowAfter => {
+                if t.rows >= 20 {
+                    return Err("Tối đa 20 hàng trong Alpha.".into());
+                }
+                let k = r + usize::from(action == RowAfter);
+                t.cells.splice(k * t.cols..k * t.cols, vec![empty; t.cols]);
+                for (a, _, _) in &mut t.spans {
+                    if *a >= k {
+                        *a += 1;
+                    }
+                }
+                t.rows += 1;
+                r = k;
+            }
+            DeleteRow => {
+                if t.rows <= 1 {
+                    return Err("Bảng phải còn ít nhất một hàng.".into());
+                }
+                if t.cells[r * t.cols..(r + 1) * t.cols]
+                    .iter()
+                    .any(|p| !p.text.is_empty())
+                {
+                    return Err("Hàng còn nội dung. Xóa chữ có chủ ý trước khi xóa hàng.".into());
+                }
+                t.cells.drain(r * t.cols..(r + 1) * t.cols);
+                t.spans.retain(|&(a, _, _)| a != r);
+                for (a, _, _) in &mut t.spans {
+                    if *a > r {
+                        *a -= 1;
+                    }
+                }
+                t.rows -= 1;
+                r = r.min(t.rows - 1);
+            }
+            ColBefore | ColAfter => {
+                if t.cols >= 12 {
+                    return Err("Tối đa 12 cột trong Alpha.".into());
+                }
+                let k = if action == ColBefore {
+                    start
+                } else {
+                    start + len
+                };
+                if t.spans.iter().any(|&(_, a, n)| a < k && k < a + n) {
+                    return Err("Vị trí cột cắt qua ô gộp ở hàng khác; tách ô trước.".into());
+                }
+                for row in (0..t.rows).rev() {
+                    t.cells.insert(row * t.cols + k, empty.clone());
+                }
+                for (_, a, _) in &mut t.spans {
+                    if *a >= k {
+                        *a += 1;
+                    }
+                }
+                t.cols += 1;
+                c = k;
+            }
+            DeleteCol => {
+                if t.cols <= 1 {
+                    return Err("Bảng phải còn ít nhất một cột.".into());
+                }
+                if t.spans.iter().any(|&(_, a, n)| a <= c && c < a + n) {
+                    return Err("Cột thuộc ô gộp; tách ô trước.".into());
+                }
+                if (0..t.rows).any(|row| !t.cells[row * t.cols + c].text.is_empty()) {
+                    return Err("Cột còn nội dung. Xóa chữ có chủ ý trước khi xóa cột.".into());
+                }
+                for row in (0..t.rows).rev() {
+                    t.cells.remove(row * t.cols + c);
+                }
+                for (_, a, _) in &mut t.spans {
+                    if *a > c {
+                        *a -= 1;
+                    }
+                }
+                t.cols -= 1;
+                c = c.min(t.cols - 1);
+            }
+            MergeRight => {
+                let next = start + len;
+                let Some((_, n)) = t.runs(r).into_iter().find(|&(a, _)| a == next) else {
+                    return Err("Không còn ô bên phải để gộp.".into());
+                };
+                t.spans
+                    .retain(|&(a, b, _)| a != r || (b != start && b != next));
+                t.spans.push((r, start, len + n));
+                c = start;
+            }
+            Split => {
+                if len == 1 {
+                    return Err("Ô đang chọn chưa gộp.".into());
+                }
+                t.spans.retain(|&(a, b, _)| a != r || b != start);
+                c = start;
+            }
+        }
+        if !t.valid() {
+            return Err("Không thể sửa cấu trúc bảng an toàn.".into());
+        }
+        let target = Target::Cell(i, r * t.cols + c);
+        let changed = self.change(|s| s.blocks[i] = Block::Table(t));
+        if !changed {
+            return Err("Bảng vượt giới hạn tài liệu Alpha.".into());
+        }
+        self.active = target;
+        self.selection = None;
+        Ok(true)
     }
     pub fn insert_equation(&mut self) -> bool {
         if self.state.blocks.len() >= MAX_BLOCKS {
@@ -1023,8 +1223,7 @@ fn paragraphs(p: &Para) -> Result<String> {
     Ok(out)
 }
 fn table(t: &Table, width: u32) -> Result<String> {
-    if t.rows == 0 || t.cols == 0 || t.rows > 20 || t.cols > 12 || t.cells.len() != t.rows * t.cols
-    {
+    if !t.valid() {
         return Err("Kích thước bảng không hợp lệ".into());
     }
     let cell = (width / t.cols as u32).max(1);
@@ -1039,13 +1238,18 @@ fn table(t: &Table, width: u32) -> Result<String> {
         out.push_str(&format!(r#"<w:gridCol w:w="{cell}"/>"#));
     }
     out.push_str("</w:tblGrid>");
-    for row in t.cells.chunks(t.cols) {
+    for r in 0..t.rows {
         out.push_str("<w:tr>");
-        for p in row {
-            out.push_str(&format!(
-                r#"<w:tc><w:tcPr><w:tcW w:w="{cell}" w:type="dxa"/></w:tcPr>"#
-            ));
-            out.push_str(&paragraphs(p)?);
+        for (c, n) in t.runs(r) {
+            let w = cell * n as u32;
+            out.push_str(&format!(r#"<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/>"#));
+            if n > 1 {
+                out.push_str(&format!(r#"<w:gridSpan w:val="{n}"/>"#));
+            }
+            out.push_str("</w:tcPr>");
+            for p in &t.cells[r * t.cols + c..r * t.cols + c + n] {
+                out.push_str(&paragraphs(p)?);
+            }
             out.push_str("</w:tc>");
         }
         out.push_str("</w:tr>");
@@ -1058,6 +1262,211 @@ fn table(t: &Table, width: u32) -> Result<String> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek};
+    #[test]
+    fn table_structure_safe_and_undo() {
+        use TableAction::*;
+        let mut c = Composer::default();
+        assert!(c.insert_table(2, 3));
+        c.edit_text(Target::Cell(1, 0), "Hàng đầu".into());
+        c.edit_text(Target::Cell(1, 1), "Định dạng".into());
+        c.active = Target::Cell(1, 1);
+        c.apply_format(Format {
+            bold: true,
+            italic: true,
+            color: 2,
+            ..Default::default()
+        });
+        c.active = Target::Cell(1, 0);
+        let original = c.state.clone();
+        assert!(c.table_edit(DeleteRow).is_err());
+        assert!(c.table_edit(DeleteCol).is_err());
+        assert_eq!(c.state, original);
+        assert!(c.table_edit(MergeRight).unwrap());
+        let merged = c.state.clone();
+        let Block::Table(t) = &c.state.blocks[1] else {
+            panic!()
+        };
+        assert_eq!(t.runs(0), vec![(0, 2), (2, 1)]);
+        assert_eq!(t.runs(1), vec![(0, 1), (1, 1), (2, 1)]);
+        assert!(c.table_edit(DeleteCol).is_err());
+        c.active = Target::Cell(1, 4);
+        assert!(c.table_edit(ColBefore).is_err());
+        assert_eq!(c.state, merged);
+        c.active = Target::Cell(1, 0);
+        assert!(c.table_edit(ColAfter).unwrap());
+        assert_eq!(c.active, Target::Cell(1, 2));
+        assert!(c.table_edit(DeleteCol).unwrap());
+        assert_eq!(c.state, merged);
+        c.active = Target::Cell(1, 0);
+        assert!(c.table_edit(RowBefore).unwrap());
+        assert_eq!(c.active, Target::Cell(1, 0));
+        assert!(c.table_edit(DeleteRow).unwrap());
+        assert_eq!(c.state, merged);
+        c.active = Target::Cell(1, 1);
+        assert!(c.table_edit(Split).unwrap());
+        assert_eq!(c.state, original);
+        assert!(c.undo());
+        assert_eq!(c.state, merged);
+        assert!(c.redo());
+        assert_eq!(c.state, original);
+        let Block::Table(mut t) = c.state.blocks[1].clone() else {
+            panic!()
+        };
+        t.spans = vec![(0, 0, 2), (0, 1, 2)];
+        assert!(table(&t, 9000).is_err());
+    }
+    #[test]
+    fn table_gui_merge_insert_delete_split_and_roundtrip() {
+        use eframe::egui::{self, Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merged.docx");
+        let mut doc = crate::document::Document::new(14, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.edit_text(Target::Paragraph(0), "Bảng kiểm thử".into());
+        c.insert_table(2, 3);
+        c.edit_text(Target::Cell(1, 0), "Đầu".into());
+        c.edit_text(Target::Cell(1, 1), "Cuối".into());
+        c.active = Target::Cell(1, 1);
+        c.apply_format(Format {
+            bold: true,
+            ..Default::default()
+        });
+        c.active = Target::Cell(1, 0);
+        c.ribbon = 1;
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("strong".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let render = |doc: &mut crate::document::Document, mut input: RawInput| {
+            input.screen_rect = Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024., 768.),
+            ));
+            let result = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 0.8, true).unwrap()
+            });
+            assert!(!result.shapes.is_empty());
+        };
+        let click_id = |doc: &mut crate::document::Document, key: Id| {
+            render(doc, RawInput::default());
+            render(doc, RawInput::default());
+            let pos = ctx.data(|d| d.get_temp::<Rect>(key)).unwrap().center();
+            render(
+                doc,
+                RawInput {
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+            );
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    RawInput {
+                        events: vec![Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        let click = |doc: &mut crate::document::Document, label: &str| {
+            click_id(doc, Id::new(("table-action", 14u64, label)))
+        };
+        click_id(
+            &mut doc,
+            Id::new(("compose-rect", 14u64, Target::Cell(1, 0))),
+        );
+        click(&mut doc, "Gộp ô bên phải");
+        {
+            let crate::document::Content::Composer(c) = &doc.content else {
+                panic!()
+            };
+            let Block::Table(t) = &c.state.blocks[1] else {
+                panic!()
+            };
+            assert_eq!(t.spans, vec![(0, 0, 2)]);
+        }
+        click(&mut doc, "Xóa hàng");
+        {
+            let crate::document::Content::Composer(c) = &doc.content else {
+                panic!()
+            };
+            assert!(c.table_message.contains("còn nội dung"));
+        }
+        click(&mut doc, "Cột phải");
+        // The inserted column is empty; remove it through the UI.
+        click(&mut doc, "Xóa cột");
+        click_id(
+            &mut doc,
+            Id::new(("compose-rect", 14u64, Target::Cell(1, 0))),
+        );
+        click(&mut doc, "Hàng dưới");
+        {
+            let crate::document::Content::Composer(c) = &mut doc.content else {
+                panic!()
+            };
+            let Block::Table(t) = &c.state.blocks[1] else {
+                panic!()
+            };
+            assert_eq!((t.rows, t.cols), (3, 3));
+        }
+        click_id(
+            &mut doc,
+            Id::new(("compose-rect", 14u64, Target::Cell(1, 1))),
+        );
+        {
+            let crate::document::Content::Composer(c) = &doc.content else {
+                panic!()
+            };
+            assert_eq!(c.active, Target::Cell(1, 1));
+        }
+        click(&mut doc, "Tách ô");
+        {
+            let crate::document::Content::Composer(c) = &mut doc.content else {
+                panic!()
+            };
+            let Block::Table(t) = &c.state.blocks[1] else {
+                panic!()
+            };
+            assert!(t.spans.is_empty());
+            assert!(c.undo());
+        }
+        doc.save(&path).unwrap();
+        {
+            let crate::document::Content::Composer(c) = &mut doc.content else {
+                panic!()
+            };
+            let state = c.state.clone();
+            assert!(c.redo());
+            assert!(c.undo());
+            assert_eq!(c.state, state);
+        }
+        let mut z = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let xml = ooxml::read(&mut z, "word/document.xml").unwrap();
+        assert_eq!(xml.matches("<w:tr>").count(), 3);
+        assert_eq!(xml.matches("<w:tc>").count(), 8);
+        assert_eq!(xml.matches("w:gridSpan w:val=\"2\"").count(), 1);
+        assert!(xml.contains("Đầu") && xml.contains("Cuối") && xml.contains("<w:b/>"));
+        drop(z);
+        let crate::document::Content::Word(w) =
+            crate::document::Document::open(15, &path).unwrap().content
+        else {
+            panic!()
+        };
+        assert!(w.body_text().contains("Đầu") && w.body_text().contains("Cuối"));
+        if let Some(dest) = std::env::var_os("DT_TABLE_SMOKE_OUTPUT") {
+            std::fs::copy(&path, dest).unwrap();
+        }
+    }
     #[test]
     fn preview_plan_keeps_every_block_and_authoritative_manual_breaks() {
         let mut s = State::default();
