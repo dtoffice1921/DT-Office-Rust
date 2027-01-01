@@ -428,9 +428,16 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         word_format_tools(ui,word,id,dirty);
         if !word.tool_notice.is_empty(){ui.weak(&word.tool_notice);}
     });
+    if std::mem::take(&mut word.reset_focus) {
+        ctx.memory_mut(|m| {
+            if let Some(focus) = m.focused() {
+                m.surrender_focus(focus);
+            }
+        });
+    }
     CentralPanel::default().show(ctx, |ui| {
         ui.heading("Docs · Chỉnh sửa bảo toàn tệp gốc");
-        ui.weak("Sửa liên tục trong đoạn; giữ nguyên các run định dạng, bảng, ảnh, công thức và ngắt phần. Hiển thị kiểu chữ trực tiếp gần đúng; chưa phải bố cục Word.");
+        ui.weak("Sửa chữ, Enter hoặc dán nhiều dòng trong đoạn đơn giản; giữ định dạng, bảng, ảnh, công thức và ngắt phần. Hiển thị kiểu chữ trực tiếp gần đúng; chưa phải bố cục Word.");
         if let Some(reason) = &word.locked_reason {ui.colored_label(Color32::from_rgb(190, 110, 30), reason);}
         ui.horizontal_wrapped(|ui|{
             for (i,part) in word.parts.iter().enumerate(){
@@ -537,8 +544,56 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             }
         });
     });
+    // Structural edits are deferred until all editors (including table grid
+    // cells) have been rendered, so no iteration uses shifted indices.
+    if let Some((part, idx, range, grid, insert)) = word.pending_split.take() {
+        let caret = insert
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .count();
+        let old_widget = Id::new(("word-paragraph", id, part, idx, grid));
+        match word.split_paragraph(part, idx, range.clone(), &insert) {
+            Ok(extra) => {
+                *dirty = true;
+                word.tool_notice.clear();
+                let next = idx + extra;
+                if !grid {
+                    word.page = next / PER_PAGE;
+                }
+                let next_widget = Id::new(("word-paragraph", id, part, next, grid));
+                let mut state = TextEdit::load_state(ctx, next_widget).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(caret),
+                    )));
+                state.store(ctx, next_widget);
+                ctx.memory_mut(|m| {
+                    m.surrender_focus(old_widget);
+                    m.request_focus(next_widget);
+                });
+                word.reveal_split_focus = Some((part, next, grid));
+                word.format_target = Some((part, next, caret..caret, grid));
+            }
+            Err(e) => {
+                word.tool_notice = e;
+                let mut state = TextEdit::load_state(ctx, old_widget).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(range.start),
+                        egui::text::CCursor::new(range.end),
+                    )));
+                state.store(ctx, old_widget);
+            }
+        }
+        ctx.request_repaint();
+    }
 }
-
 // Display the real logical grid and edit through the same lossless run model.
 // Vertical merges are marked, not visually fused across rows; nested tables
 // have independently navigable grids. The original table XML is never rebuilt.
@@ -825,6 +880,10 @@ fn word_paragraph_editor(
     grid: bool,
     dirty: &mut bool,
 ) {
+    let reveal = word.reveal_split_focus == Some((part, idx, grid));
+    if reveal {
+        word.reveal_split_focus = None;
+    }
     let p = &word.parts[part].paragraphs[idx];
     let align = match p.alignment {
         Some(crate::composer::Align::Center) => egui::Align::Center,
@@ -853,6 +912,9 @@ fn word_paragraph_editor(
     } else {
         None
     };
+    // Egui inserts the newline into the temporary text buffer. A soft
+    // line break (Shift+Enter) is not a paragraph and must not be converted.
+    let soft_break=ui.memory(|m|m.has_focus(widget))&&ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if modifiers.shift)));
     let original = p.plain();
     let mut text = original.clone();
     let mut layouter = |ui: &Ui, value: &str, width: f32| {
@@ -925,13 +987,15 @@ fn word_paragraph_editor(
                 .desired_rows(1)
                 .desired_width(width)
                 .horizontal_align(align)
-                .return_key(None::<KeyboardShortcut>)
                 .font(FontId::proportional(16. * zoom))
                 .text_color(Color32::BLACK)
                 .layouter(&mut layouter)
                 .show(ui)
         })
         .inner;
+    if reveal {
+        response.response.scroll_to_me(Some(egui::Align::Center));
+    }
     if after > 0. {
         ui.add_space(after);
     }
@@ -958,6 +1022,39 @@ fn word_paragraph_editor(
     }
     if response.response.changed() {
         word.format_target = None;
+        if text.contains(['\r', '\n']) {
+            let before = original.chars().collect::<Vec<_>>();
+            let after = text.chars().collect::<Vec<_>>();
+            // Match the actual old selection precisely, not a fuzzy diff; never
+            // choose a different run when repeated words surround the split.
+            let exact = selection.clone().filter(|r| {
+                r.start <= r.end
+                    && r.end <= before.len()
+                    && after.len() >= r.start + before.len() - r.end
+                    && before[..r.start] == after[..r.start]
+                    && before[r.end..] == after[after.len() - (before.len() - r.end)..]
+            });
+            if !soft_break {
+                if let Some(r) = exact {
+                    let insert = after[r.start..after.len() - (before.len() - r.end)]
+                        .iter()
+                        .collect::<String>();
+                    if insert.contains(['\r', '\n']) {
+                        word.pending_split = Some((part, idx, r, grid, insert));
+                        return;
+                    }
+                }
+            }
+            word.tool_notice = if soft_break {
+                "Chưa hỗ trợ ngắt dòng mềm Shift+Enter; giữ nguyên đoạn".into()
+            } else {
+                "Không xác định được vùng tách đoạn an toàn".into()
+            };
+            let mut state = response.state;
+            state.cursor.set_char_range(previous);
+            state.store(ui.ctx(), widget);
+            return;
+        }
         match word.edit_paragraph(
             part,
             idx,

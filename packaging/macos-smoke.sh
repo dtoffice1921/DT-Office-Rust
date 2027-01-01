@@ -207,3 +207,8 @@ DT_SPACING_SMOKE_DIR="$work/imported-spacing" cargo +stable test --locked --mani
 python3 packaging/imported-spacing-check.py "$work/imported-spacing"
 run_case imported_spacing_before "$work/imported-spacing/source.docx"
 run_case imported_spacing_after "$work/imported-spacing/spaced.docx"
+mkdir -p "$work/imported-split"
+DT_SPLIT_SMOKE_DIR="$work/imported-split" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::imported_enter_and_multiline_paste_gui_save_reopen -- --nocapture
+python3 packaging/imported-split-check.py "$work/imported-split"
+run_case imported_split_after "$work/imported-split/split.docx"
+run_case imported_paste_after "$work/imported-split/pasted.docx"
