@@ -592,7 +592,9 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                             if hits{let label=ui.colored_label(BLUE,format!("Tìm thấy · Đoạn {}",idx+1));if std::mem::take(&mut word.reveal_search){label.scroll_to_me(Some(egui::Align::Center));}}else{ui.weak(format!("Đoạn {}",idx+1));}
                             if !location.is_empty(){ui.label(&location);}
                         });
-                        if locked||!editable||(word.body_range.is_some()&&!word.parts[part_index].paragraphs[idx].continuous_editable()){
+                        if word_empty_button(ui,word,id,part_index,idx,false) {
+                            // Explicit action; keep the original empty XML until clicked.
+                        } else if locked||!editable||(word.body_range.is_some()&&!word.parts[part_index].paragraphs[idx].continuous_editable()){
                             ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
                             if has_page_break{ui.label("Ngắt trang thủ công · giữ nguyên");}
                             if has_picture{ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");}
@@ -614,6 +616,37 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             }
         });
     });
+    if let Some((part, idx, grid)) = word.pending_empty.take() {
+        if word.pending_join.is_some()
+            || word.pending_split.is_some()
+            || word.pending_break_delete.is_some()
+        {
+            word.tool_notice = "Hoàn thành thao tác đoạn hiện tại trước khi mở đoạn trống".into();
+        } else {
+            match word.prepare_empty_paragraph(part, idx) {
+                Ok(changed) => {
+                    *dirty |= changed;
+                    word.tool_notice.clear();
+                    // No paragraph index changes: focus the exact newly editable node.
+                    word.reset_focus = false;
+                    word.show_runs = false;
+                    let target = Id::new(("word-paragraph", id, part, idx, grid));
+                    let mut state = TextEdit::load_state(ctx, target).unwrap_or_default();
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(0),
+                        )));
+                    state.store(ctx, target);
+                    ctx.memory_mut(|m| m.request_focus(target));
+                    word.reveal_split_focus = Some((part, idx, grid));
+                    word.format_target = Some((part, idx, 0..0, grid));
+                }
+                Err(e) => word.tool_notice = e,
+            }
+        }
+        ctx.request_repaint();
+    }
     // Structural edits are deferred until all editors (including table grid
     // cells) have been rendered, so no iteration uses shifted indices.
     if let Some((part, first, from, grid)) = word.pending_join.take() {
@@ -834,6 +867,7 @@ fn word_paper_view(
                                         let hit=word.search_hit==Some((0,idx));
                                         if hit{let label=ui.colored_label(BLUE,"Tìm thấy");if std::mem::take(&mut word.reveal_search){label.scroll_to_me(Some(egui::Align::Center));}}
                                         if editable{word_paragraph_editor(ui,word,id,0,idx,zoom,false,dirty);}
+                                        else if word_empty_button(ui,word,id,0,idx,false) {}
                                         else{
                                             let p=&word.parts[0].paragraphs[idx];
                                             let plain=p.plain();
@@ -1852,6 +1886,35 @@ fn word_paragraph_editor(
         }
     }
 }
+// Empty paragraphs are not automatically rewritten on open, preview or Save.
+// A concrete click makes a verified blank run, then normal typing uses the
+// existing continuous editor and its undo history.
+fn word_empty_button(
+    ui: &mut Ui,
+    word: &mut crate::word::WordDoc,
+    _id: u64,
+    part: usize,
+    idx: usize,
+    grid: bool,
+) -> bool {
+    if word.body_range.is_some() || !word.can_prepare_empty(part, idx) {
+        return false;
+    }
+    let button = ui.button("Nhập vào đoạn trống").on_hover_text(
+        "Tạo đúng một mảnh chữ trống trong XML gốc; giữ nguyên định dạng và vùng khác.",
+    );
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            Id::new(("word-empty-button", _id, part, idx, grid)),
+            button.rect,
+        )
+    });
+    if button.clicked() {
+        word.pending_empty = Some((part, idx, grid));
+    }
+    true
+}
 fn word_cell_paragraph(
     ui: &mut Ui,
     word: &mut crate::word::WordDoc,
@@ -1861,6 +1924,9 @@ fn word_cell_paragraph(
     zoom: f32,
     dirty: &mut bool,
 ) {
+    if word_empty_button(ui, word, id, part, idx, true) {
+        return;
+    }
     let p = &word.parts[part].paragraphs[idx];
     if word.locked_reason.is_some() || !p.editable() || word.body_range.is_some() {
         let plain = p.plain();

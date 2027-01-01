@@ -147,6 +147,10 @@ run_case ordinary_table "$work/ordinary-table/table-edited.docx" --word-table-vi
 DT_WORD_COLUMN_SMOKE_DIR="$work/ordinary-table" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::ordinary_column_gui_insert_delete_type_save -- --nocapture
 python3 packaging/ordinary-column-check.py "$work/ordinary-table"
 run_case ordinary_column "$work/ordinary-table/column-edited.docx" --word-table-view
+DT_WORD_EMPTY_SMOKE_DIR="$work/empty" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::empty_paragraph_gui_body_and_cell_save -- --nocapture
+python3 packaging/empty-paragraph-check.py "$work/empty"
+run_case empty_body "$work/empty/empty-edited.docx"
+run_case empty_cell "$work/empty/empty-edited.docx" --word-table-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
   cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture

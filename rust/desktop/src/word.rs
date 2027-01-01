@@ -829,6 +829,8 @@ pub struct Paragraph {
     // Text inside drawings/text boxes or an AlternateContent branch is
     // preserved and previewed separately; it is not ordinary body flow.
     pub embedded: bool,
+    // Direct ordinary paragraph context, independent of whether a run exists.
+    blank_context: bool,
     pub alignment: Option<crate::composer::Align>,
     pub spacing: Option<Box<ParagraphSpacing>>,
     pub contextual_spacing: bool,
@@ -1962,9 +1964,26 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             new_opening.push_str(&format!(r#" {k}="{v}""#));
                         }
                         new_opening.push('>');
+                        let merge_continuation = tables
+                            .last()
+                            .filter(|_| !embedded)
+                            .and_then(|t| layouts.get(t.number - 1))
+                            .and_then(|t| t.rows.last())
+                            .and_then(|r| r.cells.last())
+                            .and_then(|c| c.vertical.as_deref())
+                            .is_some_and(|v| v != "restart");
                         paragraphs.push(Paragraph {
                             location,
                             embedded,
+                            blank_context: !merge_continuation
+                                && !embedded
+                                && safe_ancestors
+                                && field_depth == 0
+                                && simple_page_fields.is_empty()
+                                && matches!(
+                                    path.last().map(String::as_str),
+                                    Some("body" | "hdr" | "ftr" | "tc")
+                                ),
                             alignment: None,
                             spacing: None,
                             contextual_spacing: false,
@@ -2202,6 +2221,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
         // A malformed field could extend across arbitrary paragraphs. Be safe.
         for p in &mut paragraphs {
             p.protected = true;
+            p.blank_context = false;
         }
     }
     Ok(Part {
@@ -2223,6 +2243,7 @@ fn same_paragraph_structure(a: &Paragraph, b: &Paragraph) -> bool {
 }
 fn same_paragraph_metadata(a: &Paragraph, b: &Paragraph) -> bool {
     a.embedded == b.embedded
+        && a.blank_context == b.blank_context
         && a.alignment == b.alignment
         && a.spacing == b.spacing
         && a.contextual_spacing == b.contextual_spacing
@@ -2374,7 +2395,12 @@ fn ordinary_table<'a, 'i>(
             for (n, &i) in ps.iter().zip(&cell.paragraphs) {
                 let p = &part.paragraphs[i];
                 if n.range() != p.split_anchor.range
-                    || !p.continuous_editable()
+                    || !(p.continuous_editable()
+                        || (p.blank_context
+                            && p.runs.is_empty()
+                            && (!p.protected
+                                || p.split_anchor.opening_end == p.split_anchor.range.end)
+                            && blank_shape(*n, ns)))
                     || p.embedded
                     || p.has_picture
                     || p.has_equation
@@ -2644,6 +2670,70 @@ fn cell_is_blank_deletable(
             .into_iter()
             .all(|i| base.paragraphs[i].plain().is_empty())
 }
+fn blank_shape(node: roxmltree::Node<'_, '_>, ns: &str) -> bool {
+    if !node.has_tag_name((ns, "p")) || !row_template_safe(node, ns) {
+        return false;
+    }
+    let mut props = 0;
+    let mut runs = 0;
+    for child in node.children().filter(|n| n.is_element()) {
+        if child.has_tag_name((ns, "pPr")) {
+            props += 1;
+        } else if child.has_tag_name((ns, "r")) {
+            runs += 1;
+            if child
+                .children()
+                .filter(|n| n.is_element())
+                .any(|n| !n.has_tag_name((ns, "rPr")))
+                || child
+                    .children()
+                    .filter(|n| n.has_tag_name((ns, "rPr")))
+                    .count()
+                    > 1
+            {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    props <= 1 && runs <= 1
+}
+fn xml_opening(raw: &str) -> Result<(String, usize, bool)> {
+    let mut reader = quick_xml::Reader::from_str(raw);
+    let event = reader.read_event().map_err(err)?;
+    let (e, empty) = match event {
+        Event::Start(e) => (e, false),
+        Event::Empty(e) => (e, true),
+        _ => return Err("Không xác định thẻ XML mở".into()),
+    };
+    let name = std::str::from_utf8(e.name().as_ref())
+        .map_err(err)?
+        .to_owned();
+    Ok((name, reader.buffer_position() as usize, empty))
+}
+fn word_child_name(parent: &str, local: &str) -> String {
+    match parent.rsplit_once(':') {
+        Some((prefix, _)) => format!("{prefix}:{local}"),
+        None => local.into(),
+    }
+}
+// Add XML inside an existing element, keeping its opening attributes exactly;
+// a self-closing element is expanded without rebuilding its tag.
+fn append_inside(raw: &str, child: &str) -> Result<String> {
+    let (name, end, empty) = xml_opening(raw)?;
+    if empty {
+        if end != raw.len() || !raw.ends_with("/>") {
+            return Err("Thẻ XML trống không hợp lệ".into());
+        }
+        return Ok(format!("{}>{child}</{name}>", &raw[..raw.len() - 2]));
+    }
+    let close = raw.rfind("</").ok_or("Thiếu thẻ XML đóng")?;
+    if close < end {
+        return Err("Ranh giới XML không hợp lệ".into());
+    }
+    Ok(format!("{}{child}{}", &raw[..close], &raw[close..]))
+}
 impl Part {
     fn patched(&self, locked: bool) -> Result<Option<String>> {
         let mut patches: Vec<(Range<usize>, String)> = vec![];
@@ -2818,6 +2908,7 @@ pub struct WordDoc {
     pub pending_join: Option<(usize, usize, usize, bool)>,
     pub pending_split: Option<(usize, usize, Range<usize>, bool, String, bool)>,
     pub pending_break_delete: Option<(usize, usize, usize, bool)>,
+    pub pending_empty: Option<(usize, usize, bool)>,
     pub reveal_split_focus: Option<(usize, usize, bool)>,
     pub reset_focus: bool,
     section_parts: HashMap<String, usize>,
@@ -2943,6 +3034,7 @@ impl WordDoc {
             pending_join: None,
             pending_split: None,
             pending_break_delete: None,
+            pending_empty: None,
             reveal_split_focus: None,
             reset_focus: false,
             section_parts,
@@ -3038,8 +3130,9 @@ impl WordDoc {
                         .iter()
                         .zip(&other.paragraphs)
                         .any(|(a, b)| {
-                            a.runs.iter().filter(|r| r.soft_break).count()
-                                != b.runs.iter().filter(|r| r.soft_break).count()
+                            a.editable() != b.editable()
+                                || a.runs.iter().filter(|r| r.soft_break).count()
+                                    != b.runs.iter().filter(|r| r.soft_break).count()
                         })
                 {
                     self.reset_focus = true;
@@ -3047,6 +3140,7 @@ impl WordDoc {
                     self.pending_join = None;
                     self.pending_split = None;
                     self.pending_break_delete = None;
+                    self.pending_empty = None;
                     self.reveal_split_focus = None;
                 }
                 std::mem::swap(&mut self.parts[*index], other.as_mut())
@@ -3206,7 +3300,7 @@ impl WordDoc {
         }
         Ok(base)
     }
-    fn install_table_part(&mut self, part: usize, mut next: Part) -> Result<bool> {
+    fn install_verified_part(&mut self, part: usize, mut next: Part) -> Result<bool> {
         if next.original.len() > SPLIT_PART_LIMIT || next.snapshot_size() > SNAPSHOT_LIMIT {
             return Err("Phần Word sau đổi quá lớn".into());
         }
@@ -3222,6 +3316,7 @@ impl WordDoc {
         self.pending_join = None;
         self.pending_split = None;
         self.pending_break_delete = None;
+        self.pending_empty = None;
         self.reveal_split_focus = None;
         Ok(true)
     }
@@ -3359,7 +3454,8 @@ impl WordDoc {
             for (i, j) in ids.zip(at..at + count) {
                 let a = &base.paragraphs[i];
                 let b = &next.paragraphs[j];
-                if !b.continuous_editable()
+                if !(b.continuous_editable()
+                    || (a.runs.is_empty() && b.runs.is_empty() && b.blank_context))
                     || !same_paragraph_metadata(a, b)
                     || b.runs.len() != a.runs.len()
                     || b.runs.iter().zip(&a.runs).any(|(b, a)| {
@@ -3373,7 +3469,7 @@ impl WordDoc {
                 }
             }
         }
-        self.install_table_part(part, next)
+        self.install_verified_part(part, next)
     }
     // Move a boundary between two fixed-width columns. Keep total table width,
     // patch only numeric w:w attributes on grid and all matched cells.
@@ -3465,7 +3561,7 @@ impl WordDoc {
         {
             return Err("Cấu trúc ngoài độ rộng cột bị đổi".into());
         }
-        self.install_table_part(part, next)
+        self.install_verified_part(part, next)
     }
     // Insert a blank column by splitting the selected fixed column's
     // width, or delete an entirely blank column and transfer its width to
@@ -3699,7 +3795,8 @@ impl WordDoc {
                 for (i, j) in ids.zip(new) {
                     let a = &base.paragraphs[i];
                     let b = &next.paragraphs[j];
-                    if !b.continuous_editable()
+                    if !(b.continuous_editable()
+                        || (a.runs.is_empty() && b.runs.is_empty() && b.blank_context))
                         || !same_paragraph_metadata(a, b)
                         || b.runs.len() != a.runs.len()
                         || b.runs.iter().zip(&a.runs).any(|(b, a)| {
@@ -3714,7 +3811,172 @@ impl WordDoc {
                 }
             }
         }
-        self.install_table_part(part, next)
+        self.install_verified_part(part, next)
+    }
+    // Cheap candidate test for the explicit UI action. Exact XML is checked
+    // again on invocation, including fields, merge continuation and props.
+    pub fn can_prepare_empty(&self, part: usize, idx: usize) -> bool {
+        if self.locked_reason.is_some() {
+            return false;
+        }
+        let Some(p) = self.parts.get(part).and_then(|x| x.paragraphs.get(idx)) else {
+            return false;
+        };
+        p.blank_context
+            && p.runs.is_empty()
+            && !p.embedded
+            && !p.has_picture
+            && !p.has_equation
+            && !p.has_page_break
+            && !p.page_break_before
+            && (!p.protected || p.split_anchor.opening_end == p.split_anchor.range.end)
+            && !self.parts[part]
+                .sections
+                .iter()
+                .any(|s| s.end_paragraph == Some(idx))
+    }
+    pub fn prepare_empty_paragraph(&mut self, part: usize, idx: usize) -> Result<bool> {
+        if !self.can_prepare_empty(part, idx) {
+            return Err("Đoạn trống được bảo vệ hoặc có cấu trúc không hỗ trợ".into());
+        }
+        let base = self.table_base(part)?;
+        let p = &base.paragraphs[idx];
+        let doc = roxmltree::Document::parse(&base.original).map_err(err)?;
+        let node = doc
+            .descendants()
+            .find(|n| n.is_element() && n.range() == p.split_anchor.range)
+            .ok_or("Không tìm được đoạn XML trống")?;
+        let ns = node.tag_name().namespace().ok_or("Thiếu namespace Word")?;
+        if !blank_shape(node, ns) {
+            return Err("Đoạn chứa thuộc tính hoặc cấu trúc phức tạp; giữ nguyên".into());
+        }
+        // Do not write content into the hidden continuation of a merged cell.
+        if let Some(cell) = node.ancestors().find(|n| n.has_tag_name((ns, "tc"))) {
+            if cell
+                .children()
+                .filter(|n| n.has_tag_name((ns, "tcPr")))
+                .any(|pr| {
+                    pr.children().any(|n| {
+                        n.has_tag_name((ns, "hMerge"))
+                            || n.has_tag_name((ns, "vMerge"))
+                                && n.attribute((ns, "val")) != Some("restart")
+                    })
+                })
+            {
+                return Err("Ô tiếp nối gộp không thể nhập chữ riêng".into());
+            }
+        }
+        let children = node
+            .children()
+            .filter(|n| n.is_element())
+            .collect::<Vec<_>>();
+        if children
+            .iter()
+            .any(|n| !n.has_tag_name((ns, "pPr")) && !n.has_tag_name((ns, "r")))
+        {
+            return Err("Đoạn không thực sự trống".into());
+        }
+        let props = children
+            .iter()
+            .copied()
+            .filter(|n| n.has_tag_name((ns, "pPr")))
+            .collect::<Vec<_>>();
+        let runs = children
+            .iter()
+            .copied()
+            .filter(|n| n.has_tag_name((ns, "r")))
+            .collect::<Vec<_>>();
+        if props.len() > 1 || runs.len() > 1 {
+            return Err("Đoạn có nhiều thuộc tính/run trống chưa hỗ trợ".into());
+        }
+        let span;
+        let value;
+        if let Some(run) = runs.first() {
+            if run
+                .children()
+                .filter(|n| n.is_element())
+                .any(|n| !n.has_tag_name((ns, "rPr")))
+                || run
+                    .children()
+                    .filter(|n| n.has_tag_name((ns, "rPr")))
+                    .count()
+                    > 1
+            {
+                return Err("Run chưa đủ điều kiện khởi tạo".into());
+            }
+            span = run.range();
+            let raw = &base.original[span.clone()];
+            let (name, _, _) = xml_opening(raw)?;
+            let tag = word_child_name(&name, "t");
+            value = append_inside(raw, &format!(r#"<{tag} xml:space="preserve"></{tag}>"#))?;
+        } else {
+            span = node.range();
+            let raw = &base.original[span.clone()];
+            let (name, _, _) = xml_opening(raw)?;
+            let r = word_child_name(&name, "r");
+            let t = word_child_name(&name, "t");
+            // Paragraph mark character formatting is the natural default
+            // for typing. Copy only ordinary rPr, retaining the source mark.
+            let mut mark = "";
+            if let Some(pr) = props.first() {
+                let marks = pr
+                    .children()
+                    .filter(|n| n.has_tag_name((ns, "rPr")))
+                    .collect::<Vec<_>>();
+                if marks.len() > 1 {
+                    return Err("Thuộc tính dấu đoạn không rõ".into());
+                }
+                if let Some(m) = marks.first() {
+                    // Copying a subtree must not silently change its prefix scope.
+                    if pr.namespaces().any(|binding| {
+                        node.lookup_namespace_uri(binding.name()) != Some(binding.uri())
+                    }) {
+                        return Err(
+                            "Namespace định dạng dấu đoạn không thể sao chép an toàn".into()
+                        );
+                    }
+                    mark = &base.original[m.range()];
+                }
+            }
+            value = append_inside(
+                raw,
+                &format!(r#"<{r}>{mark}<{t} xml:space="preserve"></{t}></{r}>"#),
+            )?;
+        }
+        let output =
+            patch_xml_fragment(&base.original, 0..base.original.len(), vec![(span, value)])?;
+        let next = parse_part(base.name.clone(), base.kind, output)?;
+        if base.tables != next.tables
+            || base.sections != next.sections
+            || base.paragraphs.len() != next.paragraphs.len()
+        {
+            return Err("Cấu trúc sau tạo đoạn trống không khớp".into());
+        }
+        for (i, (a, b)) in base.paragraphs.iter().zip(&next.paragraphs).enumerate() {
+            if i != idx {
+                if !same_paragraph_structure(a, b) || !same_runs(a, b) {
+                    return Err("Đoạn khác bị thay đổi".into());
+                }
+            } else if a.location != b.location
+                || a.alignment != b.alignment
+                || a.spacing != b.spacing
+                || a.contextual_spacing != b.contextual_spacing
+                || b.embedded
+                || !b.blank_context
+                || !b.continuous_editable()
+                || b.runs.len() != 1
+                || !b.plain().is_empty()
+                || b.has_equation
+                || b.has_picture
+                || b.has_page_break
+                || b.page_break_before
+                || b.runs[0].soft_break
+                || b.runs[0].page_field.is_some()
+            {
+                return Err("Không tạo được đúng một mảnh chữ trống có thể sửa".into());
+            }
+        }
+        self.install_verified_part(part, next)
     }
     pub fn clear_body_range(&mut self) {
         self.range_anchor = None;
@@ -5197,6 +5459,221 @@ mod tests {
             .iter_mut()
             .find(|p| p.plain() == text)
             .unwrap()
+    }
+    #[test]
+    fn empty_paragraph_prepare_styles_header_and_exact_history() {
+        let bytes = include_bytes!("../tests/data/empty-paragraphs.docx").to_vec();
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert_eq!(save(&w).unwrap(), bytes);
+        for idx in [1, 2, 3] {
+            assert!(w.can_prepare_empty(0, idx), "idx={idx}");
+        }
+        assert!(w.prepare_empty_paragraph(0, 1).unwrap());
+        let first = save(&w).unwrap();
+        assert!(member(&first, MAIN).contains("w14:paraId=\"12345678\""));
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(save(&w).unwrap(), first);
+        assert!(w.prepare_empty_paragraph(0, 2).unwrap());
+        let p = &w.parts[0].paragraphs[2];
+        assert_eq!(p.alignment, Some(crate::composer::Align::Center));
+        assert!(p.runs[0].style.bold);
+        assert_eq!(p.runs[0].style.color, Some([16, 48, 80]));
+        assert!(w.prepare_empty_paragraph(0, 3).unwrap());
+        let p = &w.parts[0].paragraphs[3];
+        assert!(p.runs[0].style.italic);
+        assert_eq!(p.runs[0].style.half_points, Some(28));
+        let h = w.parts.iter().position(|p| p.kind == Kind::Header).unwrap();
+        assert!(w.prepare_empty_paragraph(h, 0).unwrap());
+        assert!(w.edit_run(h, 0, 0, "ĐẦU TRANG MỚI".into()).unwrap());
+        let saved = save(&w).unwrap();
+        let again = WordDoc::open(saved).unwrap();
+        assert_eq!(again.parts[h].paragraphs[0].plain(), "ĐẦU TRANG MỚI");
+        assert_eq!(
+            again.parts[h].paragraphs[0].alignment,
+            Some(crate::composer::Align::Center)
+        );
+        assert!(w.undo());
+        assert!(w.undo());
+        assert!(w.undo());
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn empty_paragraphs_in_table_structure_and_merged_continuation() {
+        let bytes = include_bytes!("../tests/data/empty-paragraphs.docx").to_vec();
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let original = w.parts[0].tables[0].rows[0].cells[0].paragraphs[0];
+        assert!(w.can_prepare_empty(0, original));
+        assert!(w.edit_table_row(0, 0, 0, Some(true)).unwrap());
+        let inserted = w.parts[0].tables[0].rows[1].cells[0].paragraphs[0];
+        assert!(w.can_prepare_empty(0, inserted));
+        assert!(w.prepare_empty_paragraph(0, inserted).unwrap());
+        assert!(w.edit_run(0, inserted, 0, "Ô mới".into()).unwrap());
+        assert!(w.edit_table_row(0, 0, 1, None).is_err());
+        assert!(w.undo());
+        assert!(w.undo());
+        assert!(w.edit_table_row(0, 0, 1, None).unwrap());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&bytes, MAIN));
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(w.edit_table_column(0, 0, 0, Some(true)).unwrap());
+        let new = w.parts[0].tables[0].rows[0].cells[1].paragraphs[0];
+        assert!(w.can_prepare_empty(0, new));
+        let after = save(&w).unwrap();
+        assert_eq!(
+            member(&after, MAIN)
+                .matches("w14:paraId=\"ABCDEF12\"")
+                .count(),
+            1
+        );
+        assert!(w.edit_table_column(0, 0, 1, None).unwrap());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), after);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        let merged = w.parts[0].tables[1].rows[1].cells[0].paragraphs[0];
+        assert!(!w.can_prepare_empty(0, merged));
+        assert!(w.prepare_empty_paragraph(0, merged).is_err());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn empty_paragraph_refuses_field_section_protected_and_namespace() {
+        let source = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:q="urn:unknown"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p/><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p><w:p><w:pPr><w:sectPr/></w:pPr></w:p><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt><w:p q:identity="protected"/><w:p><w:pPr xmlns:v="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><v:rPr><v:b/></v:rPr></w:pPr></w:p><w:sectPr/></w:body></w:document>"#;
+        let bytes = fixture(source, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        for idx in [1, 3, 4, 5, 6] {
+            assert!(w.prepare_empty_paragraph(0, idx).is_err(), "idx={idx}");
+        }
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(!w.can_undo());
+        let bad = source.replace(
+            r#"<w:fldChar w:fldCharType="end"/>"#,
+            r#"<w:fldChar w:fldCharType="begin"/>"#,
+        );
+        let bytes = fixture(&bad, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(!w.can_prepare_empty(0, 1));
+        assert!(w.prepare_empty_paragraph(0, 1).is_err());
+        assert_eq!(save(&w).unwrap(), bytes);
+        // Namespace prefixes are chosen from the actual original element.
+        let source = r#"<document xmlns="http://purl.oclc.org/ooxml/wordprocessingml/main"><body><p/><sectPr/></body></document>"#;
+        let bytes = fixture(source, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.prepare_empty_paragraph(0, 0).unwrap());
+        assert!(w.edit_run(0, 0, 0, "Tiếng Việt".into()).unwrap());
+        assert!(
+            member(&save(&w).unwrap(), MAIN)
+                .contains("<p><r><t xml:space=\"preserve\">Tiếng Việt</t></r></p>")
+        );
+    }
+    #[test]
+    fn empty_paragraph_gui_body_and_cell_save() {
+        use eframe::egui;
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        let td = tempfile::tempdir().unwrap();
+        let source = td.path().join("empty.docx");
+        let output = td.path().join("empty-edited.docx");
+        let bytes = include_bytes!("../tests/data/empty-paragraphs.docx");
+        std::fs::write(&source, bytes).unwrap();
+        let mut doc = crate::document::Document::open(322, &source).unwrap();
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, doc, 1., true).unwrap(),
+            );
+        };
+        let click = |doc: &mut crate::document::Document, id: Id| {
+            render(doc, vec![]);
+            render(doc, vec![]);
+            let pos = ctx.data(|d| d.get_temp::<Rect>(id)).unwrap().center();
+            render(doc, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            render(doc, vec![]);
+        };
+        click(
+            &mut doc,
+            Id::new(("word-empty-button", 322u64, 0usize, 1usize, false)),
+        );
+        assert!(ctx.memory(|m| m.has_focus(Id::new((
+            "word-paragraph",
+            322u64,
+            0usize,
+            1usize,
+            false
+        )))));
+        render(&mut doc, vec![Event::Text("Dòng mới".into())]);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[1].plain(),
+            "Dòng mới",
+            "{}",
+            w.tool_notice
+        );
+        w.table_view = Some(0);
+        let idx = w.parts[0].tables[0].rows[0].cells[0].paragraphs[0];
+        click(
+            &mut doc,
+            Id::new(("word-empty-button", 322u64, 0usize, idx, true)),
+        );
+        assert!(ctx.memory(|m| m.has_focus(Id::new((
+            "word-paragraph",
+            322u64,
+            0usize,
+            idx,
+            true
+        )))));
+        render(&mut doc, vec![Event::Text("Ô mới".into())]);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[idx].plain(),
+            "Ô mới",
+            "{}",
+            w.tool_notice
+        );
+        doc.save(&output).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let after = std::fs::read(&output).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        for _ in 0..4 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(w).unwrap(), bytes);
+        for _ in 0..4 {
+            assert!(w.redo());
+        }
+        assert_eq!(save(w).unwrap(), after);
+        if let Ok(dir) = std::env::var("DT_WORD_EMPTY_SMOKE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join("empty-edited.docx"), after).unwrap();
+        }
     }
     #[test]
     fn ordinary_column_insert_delete_widths_and_history() {
