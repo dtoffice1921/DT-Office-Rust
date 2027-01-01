@@ -966,6 +966,12 @@ fn word_table_tools(
         .unwrap_or((0, 0));
     row = row.min(rows - 1);
     col = col.min(cols - 1);
+    #[derive(Clone, Copy)]
+    enum TableAction {
+        Row(Option<bool>),
+        Column(Option<bool>),
+        Resize(i32),
+    }
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
         ui.label("Cấu trúc bảng thường:");
@@ -994,7 +1000,7 @@ fn word_table_tools(
             ui.ctx()
                 .data_mut(|d| d.insert_temp(Id::new(("word-table-row-action", id, label)), b.rect));
             if b.clicked() {
-                action = Some((operation, None));
+                action = Some(TableAction::Row(operation));
             }
         }
         ui.separator();
@@ -1014,6 +1020,23 @@ fn word_table_tools(
             "{:.2} cm",
             word.parts[part].tables[table].widths[col] as f32 / 567.
         ));
+        for (label, operation) in [
+            ("Chèn trái", Some(false)),
+            ("Chèn phải", Some(true)),
+            ("Xóa cột trống", None),
+        ] {
+            let b = ui.add_enabled(
+                word.locked_reason.is_none() && (operation.is_some() || cols > 1),
+                Button::new(label),
+            );
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(Id::new(("word-table-column-action", id, label)), b.rect)
+            });
+            if b.clicked() {
+                action = Some(TableAction::Column(operation));
+            }
+        }
         for (label, delta) in [("− 0,5 cm", -280), ("+ 0,5 cm", 280)] {
             let b = ui.add_enabled(cols > 1 && word.locked_reason.is_none(), Button::new(label));
             #[cfg(test)]
@@ -1021,27 +1044,36 @@ fn word_table_tools(
                 d.insert_temp(Id::new(("word-table-width-action", id, label)), b.rect)
             });
             if b.clicked() {
-                action = Some((None, Some(delta)));
+                action = Some(TableAction::Resize(delta));
             }
         }
     });
-    ui.weak("Chèn theo định dạng hàng mẫu, chỉ xóa hàng trống; đổi độ rộng lấy/bù cột kế bên, tổng giữ nguyên. Bảng gộp/lồng/phức tạp được bảo vệ.");
-    if let Some((operation, delta)) = action {
-        let result = if let Some(d) = delta {
-            word.resize_table_column(part, table, col, d)
-        } else {
-            word.edit_table_row(part, table, row, operation)
+    ui.weak("Chèn hàng/cột trống theo mẫu; chèn cột chia đôi bề rộng, xóa cột trống bù cột bên cạnh. Chỉ xóa hàng/cột trống; tổng rộng bảng cố định giữ nguyên. Bảng gộp/lồng/phức tạp được bảo vệ.");
+    if let Some(action) = action {
+        let result = match action {
+            TableAction::Row(op) => word.edit_table_row(part, table, row, op),
+            TableAction::Column(op) => word.edit_table_column(part, table, col, op),
+            TableAction::Resize(delta) => word.resize_table_column(part, table, col, delta),
         };
         match result {
             Ok(changed) => {
                 *dirty |= changed;
                 word.tool_notice.clear();
-                if delta.is_none() {
-                    if operation == Some(true) {
-                        row += 1;
+                match action {
+                    TableAction::Row(op) => {
+                        if op == Some(true) {
+                            row += 1;
+                        }
+                        row = row.min(word.parts[part].tables[table].rows.len() - 1);
+                        word.table_page = row / 12;
                     }
-                    row = row.min(word.parts[part].tables[table].rows.len() - 1);
-                    word.table_page = row / 12;
+                    TableAction::Column(op) => {
+                        if op == Some(true) {
+                            col += 1;
+                        }
+                        col = col.min(word.parts[part].tables[table].widths.len() - 1);
+                    }
+                    TableAction::Resize(_) => {}
                 }
                 ui.ctx().memory_mut(|m| {
                     if let Some(f) = m.focused() {
