@@ -126,6 +126,7 @@ DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edite
 python3 packaging/docx-smoke.py verify "$work/sample.docx" "$work/sample-edited.docx"
 run_case docs "$work/sample.docx"
 run_case docs_saved "$work/sample-edited.docx"
+run_case docs_table "$work/sample-edited.docx" --word-table-view
 
 # Open the actual native dialogs and capture their frontmost windows. No file is
 # chosen in these smoke cases; path and no-clobber behavior is tested separately.

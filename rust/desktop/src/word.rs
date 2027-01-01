@@ -113,10 +113,9 @@ impl Kind {
         }
     }
 }
-fn relationships(s: &str) -> Result<Vec<(Kind, String)>> {
+fn relationships(s: &str) -> Result<Vec<(Kind, String, String)>> {
     let mut r = NsReader::from_str(s);
     let mut parts = vec![];
-    let mut seen = HashSet::new();
     loop {
         let (ns, event) = r.read_resolved_event().map_err(err)?;
         match event {
@@ -135,8 +134,8 @@ fn relationships(s: &str) -> Result<Vec<(Kind, String)>> {
                     _ => continue,
                 };
                 if let Some(path) = local_attr(&e, b"Target")?.and_then(|t| member_target(&t)) {
-                    if path != MAIN && seen.insert(path.clone()) {
-                        parts.push((kind, path));
+                    if path != MAIN {
+                        parts.push((kind, path, local_attr(&e, b"Id")?.unwrap_or_default()));
                     }
                 }
             }
@@ -192,7 +191,52 @@ pub struct Part {
     kind: Kind,
     original: String,
     pub paragraphs: Vec<Paragraph>,
+    pub tables: Vec<TableLayout>,
+    pub sections: Vec<SectionLayout>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TableLayout {
+    pub parent: Option<(usize, usize, usize)>,
+    pub widths: Vec<u32>,
+    pub rows: Vec<RowLayout>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowLayout {
+    pub before: usize,
+    pub after: usize,
+    pub cells: Vec<CellLayout>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellLayout {
+    pub span: usize,
+    pub vertical: Option<String>,
+    pub paragraphs: Vec<usize>,
+}
+impl Default for CellLayout {
+    fn default() -> Self {
+        Self {
+            span: 1,
+            vertical: None,
+            paragraphs: vec![],
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SectionLayout {
+    pub end_paragraph: Option<usize>,
+    pub size: Option<(u32, u32)>,
+    pub margins: [Option<i32>; 4],
+    pub orientation: Option<String>,
+    pub break_type: Option<String>,
+    pub first_page: bool,
+    pub references: Vec<(String, String, String)>,
+}
+fn positive(e: &BytesStart<'_>, name: &[u8], max: u32) -> Result<Option<u32>> {
+    Ok(local_attr(e, name)?
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0 && *v <= max))
+}
+
 struct TextSpan {
     para: usize,
     tag: Range<usize>,
@@ -213,6 +257,10 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
     let mut paragraphs: Vec<Paragraph> = vec![];
     let mut tables: Vec<Table> = vec![];
     let mut table_no = 0;
+    let mut layouts: Vec<TableLayout> = vec![];
+    let mut sections: Vec<SectionLayout> = vec![];
+    let mut section_depth: Option<usize> = None;
+    let mut structural_nodes = 0usize;
     let mut active_text: Option<TextSpan> = None;
     let mut field_depth = 0usize;
     let mut ambiguous_field = false;
@@ -274,9 +322,115 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         paragraphs[p].protected = true;
                     }
                 }
+                if matches!(key.as_str(), "tbl" | "tr" | "tc" | "sectPr") {
+                    structural_nodes += 1;
+                    if structural_nodes > 200_000 {
+                        return Err("Cấu trúc bảng/section Word vượt giới hạn 200.000 nút".into());
+                    }
+                }
+                // Read-only structural index: not used for serializing the ZIP.
+                // Ignore properties in revision history or ambiguous containers.
+                let parent = path.last().map(String::as_str);
+                let grand = path.iter().rev().nth(1).map(String::as_str);
+                let direct_section = key == "sectPr"
+                    && (parent == Some("body") || (parent == Some("pPr") && grand == Some("p")));
+                if direct_section && section_depth.is_none() {
+                    sections.push(SectionLayout {
+                        end_paragraph: stack.last().copied(),
+                        ..Default::default()
+                    });
+                    if !empty {
+                        section_depth = Some(path.len());
+                    }
+                } else if parent == Some("sectPr")
+                    && section_depth == Some(path.len().saturating_sub(1))
+                {
+                    if let Some(section) = sections.last_mut() {
+                        match key.as_str() {
+                            "pgSz" => {
+                                section.size = positive(&e, b"w", 1_000_000)?
+                                    .zip(positive(&e, b"h", 1_000_000)?);
+                                section.orientation = local_attr(&e, b"orient")?;
+                            }
+                            "pgMar" => {
+                                for (i, k) in [b"top".as_slice(), b"right", b"bottom", b"left"]
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    section.margins[i] =
+                                        local_attr(&e, k)?.and_then(|v| v.parse().ok());
+                                }
+                            }
+                            "type" => section.break_type = local_attr(&e, b"val")?,
+                            "titlePg" => {
+                                section.first_page = !matches!(
+                                    local_attr(&e, b"val")?.as_deref(),
+                                    Some("0" | "false" | "off")
+                                )
+                            }
+                            "headerReference" | "footerReference" => {
+                                if let Some(rid) = local_attr(&e, b"id")? {
+                                    section.references.push((
+                                        key.clone(),
+                                        local_attr(&e, b"type")?
+                                            .unwrap_or_else(|| "default".into()),
+                                        rid,
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(t) = tables.last() {
+                    let layout = &mut layouts[t.number - 1];
+                    match key.as_str() {
+                        "gridCol" if parent == Some("tblGrid") && grand == Some("tbl") => {
+                            if layout.widths.len() < 512 {
+                                layout
+                                    .widths
+                                    .push(positive(&e, b"w", 1_000_000)?.unwrap_or(1440));
+                            }
+                        }
+                        "gridBefore" | "gridAfter"
+                            if parent == Some("trPr") && grand == Some("tr") =>
+                        {
+                            if let Some(row) = layout.rows.last_mut() {
+                                let n = positive(&e, b"val", 512)?.unwrap_or(0) as usize;
+                                if key == "gridBefore" {
+                                    row.before = n;
+                                } else {
+                                    row.after = n;
+                                }
+                            }
+                        }
+                        "gridSpan" | "vMerge" if parent == Some("tcPr") && grand == Some("tc") => {
+                            if let Some(cell) =
+                                layout.rows.last_mut().and_then(|row| row.cells.last_mut())
+                            {
+                                if key == "gridSpan" {
+                                    cell.span = positive(&e, b"val", 512)?.unwrap_or(1) as usize;
+                                } else {
+                                    cell.vertical = Some(
+                                        local_attr(&e, b"val")?
+                                            .unwrap_or_else(|| "continue".into()),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 match key.as_str() {
                     "tbl" if !empty => {
+                        let parent = tables.last().and_then(|t| {
+                            (t.row > 0 && t.cell > 0).then(|| (t.number - 1, t.row - 1, t.cell - 1))
+                        });
                         table_no += 1;
+                        layouts.push(TableLayout {
+                            parent,
+                            ..Default::default()
+                        });
                         tables.push(Table {
                             number: table_no,
                             ..Default::default()
@@ -286,11 +440,15 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         if let Some(t) = tables.last_mut() {
                             t.row += 1;
                             t.cell = 0;
+                            layouts[t.number - 1].rows.push(RowLayout::default());
                         }
                     }
                     "tc" => {
                         if let Some(t) = tables.last_mut() {
                             t.cell += 1;
+                            if let Some(row) = layouts[t.number - 1].rows.last_mut() {
+                                row.cells.push(CellLayout::default());
+                            }
                         }
                     }
                     "p" => {
@@ -318,6 +476,15 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             String::new()
                         };
                         let i = paragraphs.len();
+                        if let Some(t) = tables.last() {
+                            if let Some(cell) = layouts[t.number - 1]
+                                .rows
+                                .last_mut()
+                                .and_then(|row| row.cells.last_mut())
+                            {
+                                cell.paragraphs.push(i);
+                            }
+                        }
                         paragraphs.push(Paragraph {
                             location,
                             protected: !safe_ancestors || field_depth > 0 || empty,
@@ -379,6 +546,9 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
             }
             Event::End(_) => {
                 let key = path.pop().ok_or("Cấu trúc XML Word không hợp lệ")?;
+                if key == "sectPr" && section_depth == Some(path.len()) {
+                    section_depth = None;
+                }
                 match key.as_str() {
                     "t" => {
                         if let Some(t) = active_text.take() {
@@ -443,6 +613,8 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
         kind,
         original: source,
         paragraphs,
+        tables: layouts,
+        sections,
     })
 }
 fn xml_char(c: char) -> bool {
@@ -531,6 +703,10 @@ pub struct WordDoc {
     pub locked_reason: Option<String>,
     pub part_index: usize,
     pub page: usize,
+    pub table_view: Option<usize>,
+    pub table_page: usize,
+    pub show_sections: bool,
+    section_parts: HashMap<String, usize>,
     pub query: String,
     pub replacement: String,
     pub search_hit: Option<(usize, usize)>,
@@ -572,7 +748,22 @@ impl WordDoc {
         };
         let mut parts = vec![];
         let mut combined = 0usize;
-        for (kind, name) in std::iter::once((Kind::Body, MAIN.into())).chain(links) {
+        let mut section_parts = HashMap::new();
+        let mut ambiguous = HashSet::new();
+        let mut part_names = HashMap::new();
+        for (kind, name, rid) in
+            std::iter::once((Kind::Body, MAIN.into(), String::new())).chain(links)
+        {
+            if let Some(&index) = part_names.get(&name) {
+                if !rid.is_empty()
+                    && section_parts
+                        .insert(rid.clone(), index)
+                        .is_some_and(|old| old != index)
+                {
+                    ambiguous.insert(rid);
+                }
+                continue;
+            }
             if parts.len() >= 256 {
                 return Err("DOCX có quá nhiều phần đầu/chân trang".into());
             }
@@ -597,7 +788,19 @@ impl WordDoc {
                     name.strip_prefix("word/").unwrap_or(&name)
                 );
             }
+            let index = parts.len();
+            part_names.insert(name, index);
+            if !rid.is_empty()
+                && section_parts
+                    .insert(rid.clone(), index)
+                    .is_some_and(|old| old != index)
+            {
+                ambiguous.insert(rid);
+            }
             parts.push(part);
+        }
+        for id in ambiguous {
+            section_parts.remove(&id);
         }
         // Some producers use the conventional settings part without a relationship.
         if names.contains("word/settings.xml")
@@ -613,12 +816,24 @@ impl WordDoc {
             locked_reason,
             part_index: 0,
             page: 0,
+            table_view: None,
+            table_page: 0,
+            show_sections: false,
+            section_parts,
             query: String::new(),
             replacement: String::new(),
             search_hit: None,
             tool_notice: String::new(),
             undo: vec![],
             redo: vec![],
+        })
+    }
+    pub fn section_part(&self, kind: &str, rid: &str) -> Option<usize> {
+        self.section_parts.get(rid).copied().filter(|i| {
+            matches!(
+                (kind, self.parts[*i].kind),
+                ("headerReference", Kind::Header) | ("footerReference", Kind::Footer)
+            )
         })
     }
     fn prepare_change(
@@ -742,6 +957,7 @@ impl WordDoc {
         self.search_hit = Some(hit);
         self.part_index = hit.0;
         self.page = hit.1 / 30;
+        self.table_view = None;
         true
     }
     // Literal replacement within each independent editable run only. Never
@@ -810,6 +1026,9 @@ impl WordDoc {
                 // Reparse each changed XML part before writing. The editor
                 // never serializes a parsed document tree.
                 let checked = parse_part(part.name.clone(), part.kind, patched.clone())?;
+                if checked.tables != part.tables || checked.sections != part.sections {
+                    return Err("Cấu trúc bảng hoặc phần Word thay đổi không mong muốn".into());
+                }
                 if checked.paragraphs.len() != part.paragraphs.len() {
                     return Err("Số đoạn Word thay đổi không mong muốn".into());
                 }
@@ -981,6 +1200,102 @@ mod tests {
             .iter_mut()
             .find(|p| p.plain() == text)
             .unwrap()
+    }
+    #[test]
+    fn table_and_section_index_survives_edit_save_reopen() {
+        let mut w = WordDoc::open(fixture(DOC, None)).unwrap();
+        let p = &w.parts[0];
+        assert_eq!(p.tables.len(), 2);
+        let outer = &p.tables[0];
+        assert_eq!(outer.widths, vec![3000, 3000]);
+        let cell = &outer.rows[0].cells[0];
+        assert_eq!(cell.span, 2);
+        assert_eq!(cell.vertical.as_deref(), Some("restart"));
+        assert_eq!(p.tables[1].parent, Some((0, 0, 0)));
+        let idx = p.tables[1].rows[0].cells[0].paragraphs[0];
+        assert_eq!(p.paragraphs[idx].plain(), "Ô lồng");
+        assert_eq!(p.sections.len(), 2);
+        assert_eq!(p.sections[0].size, Some((11906, 16838)));
+        assert_eq!(p.sections[0].references[0].2, "rH");
+        assert_eq!(w.section_part("headerReference", "rH"), Some(1));
+        assert_eq!(w.section_part("footerReference", "rF"), Some(2));
+        assert_eq!(w.section_part("footerReference", "rH"), None);
+        assert_eq!(p.sections[1].margins, [Some(1440), None, Some(1440), None]);
+        w.edit_run(0, idx, 0, "Sửa ô lồng".into()).unwrap();
+        let reopened = WordDoc::open(save(&w).unwrap()).unwrap();
+        assert_eq!(reopened.parts[0].tables, w.parts[0].tables);
+        assert_eq!(reopened.parts[0].sections, w.parts[0].sections);
+        assert_eq!(reopened.parts[0].paragraphs[idx].plain(), "Sửa ô lồng");
+        assert!(w.undo());
+        assert_eq!(w.parts[0].paragraphs[idx].plain(), "Ô lồng");
+    }
+    #[test]
+    fn imported_grid_view_entry_and_copy_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.docx");
+        let dest = dir.path().join("copy.docx");
+        let bytes = fixture(DOC, None);
+        std::fs::write(&source, &bytes).unwrap();
+        let mut document = crate::document::Document::open(5, &source).unwrap();
+        let crate::document::Content::Word(w) = &mut document.content else {
+            panic!()
+        };
+        w.table_view = Some(0);
+        w.show_sections = true;
+        let idx = w.parts[0].tables[0].rows[0].cells[0].paragraphs[0];
+        let ctx = eframe::egui::Context::default();
+        for table in [0, 1] {
+            let crate::document::Content::Word(w) = &mut document.content else {
+                panic!()
+            };
+            w.table_view = Some(table);
+            let view = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+                crate::view::document(ctx, &mut document, 1., true).unwrap()
+            });
+            assert!(!view.shapes.is_empty());
+        }
+        let crate::document::Content::Word(w) = &mut document.content else {
+            panic!()
+        };
+        w.table_view = Some(0);
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            crate::view::document(ctx, &mut document, 1., true).unwrap()
+        });
+        use eframe::egui::{
+            Event, Id, RawInput, TextEdit,
+            text::{CCursor, CCursorRange},
+        };
+        let field = ctx
+            .data(|data| data.get_temp::<Id>(Id::new(("grid-test", 5u64, 0usize, idx, 0usize))))
+            .unwrap();
+        ctx.memory_mut(|mem| mem.request_focus(field));
+        let mut state = TextEdit::load_state(&ctx, field).unwrap();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new("Ô gộp".chars().count()),
+        )));
+        state.store(&ctx, field);
+        let _ = ctx.run(
+            RawInput {
+                events: vec![Event::Text("Ô gộp sửa".into())],
+                ..Default::default()
+            },
+            |ctx| crate::view::document(ctx, &mut document, 1., true).unwrap(),
+        );
+        assert!(
+            document.dirty,
+            "editing through the grid field must set the dirty flag"
+        );
+        document.save(&dest).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let crate::document::Content::Word(reopened) =
+            crate::document::Document::open(6, &dest).unwrap().content
+        else {
+            panic!()
+        };
+        assert_eq!(reopened.parts[0].paragraphs[idx].plain(), "Ô gộp sửa");
+        assert_eq!(reopened.parts[0].tables[0].rows[0].cells[0].span, 2);
+        assert_eq!(reopened.parts[0].tables[1].parent, Some((0, 0, 0)));
     }
     #[test]
     fn untouched_docx_is_exact_zip_copy() {

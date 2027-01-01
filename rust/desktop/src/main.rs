@@ -118,6 +118,15 @@ impl Office {
                 o.startup_dialog = Some(false);
             } else if path == "--new-docx" {
                 o.new("docx");
+            } else if path == "--word-table-view" {
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        if !w.parts[0].tables.is_empty() {
+                            w.table_view = Some(0);
+                            w.show_sections = true;
+                        }
+                    }
+                }
             } else if path == "--save-dialog" {
                 o.new("docx");
                 o.startup_dialog = Some(true);
@@ -677,7 +686,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α5");
+                        ui.weak("DT Office   /   Rust 2.0 α6");
                     });
                 });
             });
