@@ -437,7 +437,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
     }
     CentralPanel::default().show(ctx, |ui| {
         ui.heading("Docs · Chỉnh sửa bảo toàn tệp gốc");
-        ui.weak("Sửa chữ, Enter/dán nhiều dòng; Backspace đầu đoạn, Delete cuối đoạn ghép hai đoạn đơn giản cùng thuộc tính. Giữ bảng, ảnh, công thức và ngắt phần. Hiển thị kiểu chữ trực tiếp gần đúng; chưa phải bố cục Word.");
+        ui.weak("Sửa chữ, Enter/dán nhiều dòng, Shift+Enter ngắt dòng mềm; Backspace đầu đoạn, Delete cuối đoạn ghép hai đoạn đơn giản cùng thuộc tính. Giữ bảng, ảnh, công thức và ngắt phần. Hiển thị kiểu chữ trực tiếp gần đúng; chưa phải bố cục Word.");
         if let Some(reason) = &word.locked_reason {ui.colored_label(Color32::from_rgb(190, 110, 30), reason);}
         ui.horizontal_wrapped(|ui|{
             for (i,part) in word.parts.iter().enumerate(){
@@ -533,6 +533,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                         }else{
                             if runs>1{ui.label(RichText::new(plain).size(15.*zoom));ui.weak("Các mảnh chữ/định dạng gốc:");}
                             for n in 0..runs{
+                                if word.parts[part_index].paragraphs[idx].runs[n].soft_break {ui.weak("↵ Ngắt dòng mềm");continue;}
                                 let mut text=word.parts[part_index].paragraphs[idx].runs[n].text.clone();
                                 if ui.add(TextEdit::singleline(&mut text).id_salt(("word-run",n)).desired_width(f32::INFINITY).font(FontId::proportional(16.*zoom))).changed(){
                                     match word.edit_run(part_index,idx,n,text){Ok(changed)=>*dirty|=changed,Err(e)=>word.tool_notice=e}
@@ -574,7 +575,28 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         }
         ctx.request_repaint();
     }
-    if let Some((part, idx, range, grid, insert)) = word.pending_split.take() {
+    if let Some((part, idx, position, grid)) = word.pending_break_delete.take() {
+        match word.remove_soft_break(part, idx, position) {
+            Ok(caret) => {
+                *dirty = true;
+                word.tool_notice.clear();
+                let widget = Id::new(("word-paragraph", id, part, idx, grid));
+                let mut state = TextEdit::load_state(ctx, widget).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(caret),
+                    )));
+                state.store(ctx, widget);
+                ctx.memory_mut(|m| m.request_focus(widget));
+                word.reveal_split_focus = Some((part, idx, grid));
+                word.format_target = Some((part, idx, caret..caret, grid));
+            }
+            Err(e) => word.tool_notice = e,
+        }
+        ctx.request_repaint();
+    }
+    if let Some((part, idx, range, grid, insert, soft)) = word.pending_split.take() {
         let caret = insert
             .replace("\r\n", "\n")
             .replace('\r', "\n")
@@ -584,7 +606,13 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             .chars()
             .count();
         let old_widget = Id::new(("word-paragraph", id, part, idx, grid));
-        match word.split_paragraph(part, idx, range.clone(), &insert) {
+        let caret = if soft { range.start + 1 } else { caret };
+        let result = if soft {
+            word.insert_soft_break(part, idx, range.clone())
+        } else {
+            word.split_paragraph(part, idx, range.clone(), &insert)
+        };
+        match result {
             Ok(extra) => {
                 *dirty = true;
                 word.tool_notice.clear();
@@ -942,11 +970,11 @@ fn word_paragraph_editor(
     };
     // Egui inserts the newline into the temporary text buffer. A soft
     // line break (Shift+Enter) is not a paragraph and must not be converted.
-    let soft_break=ui.memory(|m|m.has_focus(widget))&&ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if modifiers.shift)));
+    let soft_break=ui.memory(|m|m.has_focus(widget))&&ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if *modifiers==Modifiers::SHIFT)));
     let original = p.plain();
     // Only consume a single unmodified boundary key from the focused editor.
     // Defer mutation until all table/group widgets have been rendered.
-    if let Some(r) = selection.as_ref().filter(|r| r.is_empty()) {
+    if let Some(r) = selection.as_ref() {
         let key = ui.input(|i| {
             let mut keys = i.events.iter().filter_map(|event| match event {
                 egui::Event::Key {
@@ -973,9 +1001,21 @@ fn word_paragraph_editor(
             }
             Some(k)
         });
+        let break_pos = match key {
+            Some(Key::Backspace) if r.is_empty() => r.start.checked_sub(1),
+            Some(Key::Delete) if r.is_empty() => Some(r.start),
+            Some(Key::Backspace | Key::Delete) if r.len() == 1 => Some(r.start),
+            _ => None,
+        }
+        .filter(|&i| original.chars().nth(i) == Some('\n'));
+        if let (Some(position), Some(key)) = (break_pos, key) {
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                word.pending_break_delete = Some((part, idx, position, grid));
+            }
+        }
         let first = match key {
-            Some(Key::Backspace) if r.start == 0 => idx.checked_sub(1),
-            Some(Key::Delete) if r.start == original.chars().count() => Some(idx),
+            Some(Key::Backspace) if r.is_empty() && r.start == 0 => idx.checked_sub(1),
+            Some(Key::Delete) if r.is_empty() && r.start == original.chars().count() => Some(idx),
             _ => None,
         };
         if let (Some(first), Some(key)) = (first, key) {
@@ -1090,34 +1130,28 @@ fn word_paragraph_editor(
     }
     if response.response.changed() {
         word.format_target = None;
-        if text.contains(['\r', '\n']) {
-            let before = original.chars().collect::<Vec<_>>();
-            let after = text.chars().collect::<Vec<_>>();
-            // Match the actual old selection precisely, not a fuzzy diff; never
-            // choose a different run when repeated words surround the split.
-            let exact = selection.clone().filter(|r| {
-                r.start <= r.end
-                    && r.end <= before.len()
-                    && after.len() >= r.start + before.len() - r.end
-                    && before[..r.start] == after[..r.start]
-                    && before[r.end..] == after[after.len() - (before.len() - r.end)..]
-            });
-            if !soft_break {
-                if let Some(r) = exact {
-                    let insert = after[r.start..after.len() - (before.len() - r.end)]
-                        .iter()
-                        .collect::<String>();
-                    if insert.contains(['\r', '\n']) {
-                        word.pending_split = Some((part, idx, r, grid, insert));
-                        return;
-                    }
-                }
+        // Compare the exact previous selection against the new buffer.
+        // Existing soft breaks are not a new Enter or paste.
+        let before = original.chars().collect::<Vec<_>>();
+        let after = text.chars().collect::<Vec<_>>();
+        let exact = selection.clone().filter(|r| {
+            r.start <= r.end
+                && r.end <= before.len()
+                && after.len() >= r.start + before.len() - r.end
+                && before[..r.start] == after[..r.start]
+                && before[r.end..] == after[after.len() - (before.len() - r.end)..]
+        });
+        if let Some(r) = exact {
+            let insert = after[r.start..after.len() - (before.len() - r.end)]
+                .iter()
+                .collect::<String>();
+            if insert.contains(['\r', '\n']) && (!soft_break || insert == "\n") {
+                word.pending_split = Some((part, idx, r, grid, insert, soft_break));
+                return;
             }
-            word.tool_notice = if soft_break {
-                "Chưa hỗ trợ ngắt dòng mềm Shift+Enter; giữ nguyên đoạn".into()
-            } else {
-                "Không xác định được vùng tách đoạn an toàn".into()
-            };
+        }
+        if soft_break {
+            word.tool_notice = "Không xác định được vùng ngắt dòng mềm; giữ nguyên".into();
             let mut state = response.state;
             state.cursor.set_char_range(previous);
             state.store(ui.ctx(), widget);
@@ -1178,6 +1212,10 @@ fn word_cell_paragraph(
     }
     let runs = p.runs.len();
     for n in 0..runs {
+        if word.parts[part].paragraphs[idx].runs[n].soft_break {
+            ui.weak("↵ Ngắt dòng mềm");
+            continue;
+        }
         let mut value = word.parts[part].paragraphs[idx].runs[n].text.clone();
         let width = ui.available_width().max(40.);
         let response = ui.add(

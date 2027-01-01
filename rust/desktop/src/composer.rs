@@ -3287,7 +3287,7 @@ mod tests {
             w.parts[0].paragraphs[0].plain(),
             "ABCDEFTiếng ViệtMới\nGHIJKL"
         );
-        assert!(!w.parts[0].paragraphs[0].editable()); // soft break import remains protected
+        assert!(w.parts[0].paragraphs[0].editable()); // simple standalone soft breaks stay editable
         let raw = std::fs::read(&joined).unwrap();
         let mut reopened = crate::document::Document::open(126, &joined).unwrap();
         let copy = dir.path().join("copy.docx");

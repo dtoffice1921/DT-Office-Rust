@@ -413,6 +413,7 @@ pub struct Run {
     span: Range<usize>,
     original: String,
     pub text: String,
+    pub soft_break: bool,
     pub style: DirectStyle,
     original_style: DirectStyle,
     overrides: StyleOverrides,
@@ -752,6 +753,15 @@ fn cloned_run_xml(source: &str, run: &Run, text: &str) -> Result<String> {
     if !text.chars().all(xml_char) {
         return Err("Ký tự không hỗ trợ".into());
     }
+    if run.soft_break {
+        return Ok(format!(
+            r#"{}<dtwbr:t xmlns:dtwbr="{}" xml:space="preserve">{}</dtwbr:t>{}"#,
+            &source[anchor.run_range.start..run.tag.start],
+            anchor.ns,
+            escape(text),
+            &source[run.tag.end..anchor.run_range.end]
+        ));
+    }
     let mut tag = source
         .get(run.tag.clone())
         .ok_or("Thẻ chữ không hợp lệ")?
@@ -773,6 +783,31 @@ fn cloned_run_xml(source: &str, run: &Run, text: &str) -> Result<String> {
         &source[run.tag.end..run.span.start],
         escape(text),
         &source[run.span.end..anchor.run_range.end]
+    ))
+}
+// Clone the verified physical run envelope and its rPr. Replace only the
+// text element with a line-break leaf; never copy a foreign namespace prefix.
+fn cloned_break_xml(source: &str, run: &Run) -> Result<String> {
+    let a = run
+        .style_anchor
+        .as_ref()
+        .filter(|a| a.split_safe)
+        .ok_or("Run phức tạp; giữ nguyên")?;
+    if run.soft_break {
+        return Ok(source[a.run_range.clone()].to_owned());
+    }
+    let close = source
+        .get(run.span.end..a.run_range.end)
+        .ok_or("Thiếu thẻ đóng chữ")?;
+    let end = close.find('>').ok_or("Thiếu thẻ đóng chữ")? + run.span.end + 1;
+    if !close.starts_with("</") || run.tag.start < a.run_range.start || end > a.run_range.end {
+        return Err("Vùng chữ không hợp lệ".into());
+    }
+    Ok(format!(
+        r#"{}<dtwbr:br xmlns:dtwbr="{}"/>{}"#,
+        &source[a.run_range.start..run.tag.start],
+        a.ns,
+        &source[end..a.run_range.end]
     ))
 }
 #[derive(Default)]
@@ -822,7 +857,7 @@ impl Paragraph {
         if !self.continuous_editable() || new.len() > PARAGRAPH_LIMIT {
             return Err("Đoạn không thể chỉnh liên tục hoặc quá lớn".into());
         }
-        if !new.chars().all(xml_char) {
+        if !new.chars().all(|c| xml_char(c) || c == '\n') {
             return Err(
                 "Không chèn xuống dòng, tab hoặc ký tự điều khiển vào đoạn Word nhập".into(),
             );
@@ -852,6 +887,10 @@ impl Paragraph {
                 && a[..r.start] == b[..r.start]
                 && a[r.end..] == b[b.len() - (a.len() - r.end)..]
         });
+        let has_break = self.runs.iter().any(|r| r.soft_break);
+        if has_break && exact.is_none() {
+            return Err("Không xác định chính xác vùng sửa quanh ngắt dòng mềm".into());
+        }
         let (start, end, insert_end) = if let Some(r) = exact {
             (r.start, r.end, b.len() - (a.len() - r.end))
         } else {
@@ -865,6 +904,10 @@ impl Paragraph {
             (prefix, a.len() - suffix, b.len() - suffix)
         };
         let insert: String = b[start..insert_end].iter().collect();
+        if !insert.chars().all(xml_char) || a[start..end].contains(&'\n') {
+            return Err("Chỉ sửa chữ trong cùng dòng; dùng phím ngắt/xóa dòng mềm".into());
+        }
+
         let mut offsets = Vec::with_capacity(self.runs.len());
         let mut offset = 0;
         for run in &self.runs {
@@ -880,10 +923,49 @@ impl Paragraph {
         } else {
             start.saturating_sub(1)
         };
-        let owner = offsets
-            .iter()
-            .position(|r| r.contains(&anchor))
-            .unwrap_or(0);
+        let owner = if has_break {
+            // Insertion at the start of a line must use a writable node on
+            // that line, not the preceding immutable break. Empty w:t nodes
+            // remain valid insertion points (including before/after a break).
+            let first = self
+                .runs
+                .iter()
+                .zip(&offsets)
+                .enumerate()
+                .filter(|(_, (run, r))| run.soft_break && r.end <= start)
+                .map(|(i, _)| i + 1)
+                .last()
+                .unwrap_or(0);
+            let last = self
+                .runs
+                .iter()
+                .zip(&offsets)
+                .enumerate()
+                .find(|(_, (run, r))| run.soft_break && r.start >= end)
+                .map(|(i, _)| i)
+                .unwrap_or(self.runs.len());
+            let candidates = first..last;
+            candidates
+                .clone()
+                .find(|&i| !self.runs[i].soft_break && offsets[i].contains(&anchor))
+                .or_else(|| {
+                    candidates
+                        .clone()
+                        .rev()
+                        .find(|&i| !self.runs[i].soft_break && offsets[i].end <= start)
+                })
+                .or_else(|| {
+                    candidates
+                        .clone()
+                        .find(|&i| !self.runs[i].soft_break && offsets[i].start == start)
+                })
+                .ok_or("Dòng chưa có mảnh chữ chỉnh sửa được")?
+        } else {
+            offsets
+                .iter()
+                .position(|r| r.contains(&anchor))
+                .unwrap_or(0)
+        };
         let mut result = Vec::with_capacity(self.runs.len());
         for (i, (run, r)) in self.runs.iter().zip(offsets).enumerate() {
             let overlap = r.start < end && start < r.end;
@@ -1020,6 +1102,37 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                 } else {
                     format!("!{local}")
                 };
+                let preview_soft_break = word
+                    && local == "br"
+                    && empty
+                    && path.last().is_some_and(|s| s == "r")
+                    && path.iter().rev().nth(1).is_some_and(|s| s == "p")
+                    && matches!(
+                        local_attr(&e, b"type")?.as_deref(),
+                        None | Some("textWrapping")
+                    );
+                let mut seen_type = false;
+                let safe_soft_break = preview_soft_break
+                    && active_text.is_none()
+                    && e.attributes().all(|a| {
+                        a.is_ok_and(|a| {
+                            let k = a.key.as_ref();
+                            if k == b"xmlns" || k.starts_with(b"xmlns:") {
+                                return true;
+                            }
+                            let (ans, local) = r.resolve_attribute(a.key);
+                            if is_word(&ans)
+                                && local.as_ref() == b"type"
+                                && !seen_type
+                                && a.value.as_ref() == b"textWrapping"
+                            {
+                                seen_type = true;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    });
                 if key == "r" && path.last().is_some_and(|v| v == "p") {
                     run_style = DirectStyle::default();
                     style_anchor = if !empty {
@@ -1252,7 +1365,8 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                     if (parent == Some("p") && !matches!(key.as_str(), "pPr" | "r"))
                         || (parent == Some("r")
                             && grandparent == Some("p")
-                            && !matches!(key.as_str(), "rPr" | "t"))
+                            && !matches!(key.as_str(), "rPr" | "t")
+                            && !safe_soft_break)
                     {
                         paragraphs[p].protected = true;
                     }
@@ -1458,29 +1572,24 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         }
                     }
                 }
-                if word
-                    && local == "br"
-                    && empty
-                    && path.last().is_some_and(|s| s == "r")
-                    && path.iter().rev().nth(1).is_some_and(|s| s == "p")
-                    && matches!(
-                        local_attr(&e, b"type")?.as_deref(),
-                        None | Some("textWrapping")
-                    )
-                {
+                if preview_soft_break {
                     if let Some(&p) = stack.last() {
-                        paragraphs[p].protected = true;
-                        // Represent a line break for read-only preview/body text.
-                        // It is not a writable w:t and never receives a style anchor.
-                        if let Some(anchor) = style_anchor.as_mut() {
-                            anchor.valid = false;
-                            anchor.split_safe = false;
+                        // A simple break is an immutable synthetic character
+                        // for text edits. Structural edits use its physical XML.
+                        // Unknown attributes or markup still lock the paragraph.
+                        if !safe_soft_break {
+                            paragraphs[p].protected = true;
+                            if let Some(anchor) = style_anchor.as_mut() {
+                                anchor.valid = false;
+                                anchor.split_safe = false;
+                            }
                         }
                         paragraphs[p].runs.push(Run {
                             tag: start..end,
                             span: end..end,
                             original: "\n".into(),
                             text: "\n".into(),
+                            soft_break: true,
                             style: run_style,
                             original_style: run_style,
                             overrides: [None; 6],
@@ -1894,6 +2003,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     span,
                                     original: decoded.clone(),
                                     text: decoded,
+                                    soft_break: false,
                                     style: t.style,
                                     original_style: t.style,
                                     overrides: [None; 6],
@@ -2010,7 +2120,7 @@ fn same_runs(a: &Paragraph, b: &Paragraph) -> bool {
         && a.runs
             .iter()
             .zip(&b.runs)
-            .all(|(a, b)| a.text == b.text && a.style == b.style)
+            .all(|(a, b)| a.text == b.text && a.style == b.style && a.soft_break == b.soft_break)
 }
 fn same_part_content(a: &Part, b: &Part) -> bool {
     a.tables == b.tables
@@ -2029,7 +2139,7 @@ impl Part {
                 if r.text == r.original && r.overrides.iter().all(Option::is_none) {
                     continue;
                 }
-                if locked || !p.editable() {
+                if locked || !p.editable() || r.soft_break {
                     return Err("Đoạn phức tạp hoặc được bảo vệ không thể thay đổi".into());
                 }
                 if r.overrides.iter().any(Option::is_some) {
@@ -2177,7 +2287,8 @@ pub struct WordDoc {
     pub show_runs: bool,
     pub format_target: Option<(usize, usize, Range<usize>, bool)>,
     pub pending_join: Option<(usize, usize, usize, bool)>,
-    pub pending_split: Option<(usize, usize, Range<usize>, bool, String)>,
+    pub pending_split: Option<(usize, usize, Range<usize>, bool, String, bool)>,
+    pub pending_break_delete: Option<(usize, usize, usize, bool)>,
     pub reveal_split_focus: Option<(usize, usize, bool)>,
     pub reset_focus: bool,
     section_parts: HashMap<String, usize>,
@@ -2297,6 +2408,7 @@ impl WordDoc {
             format_target: None,
             pending_join: None,
             pending_split: None,
+            pending_break_delete: None,
             reveal_split_focus: None,
             reset_focus: false,
             section_parts,
@@ -2338,6 +2450,10 @@ impl WordDoc {
         if after == r.text {
             return Ok(None);
         }
+        if r.soft_break {
+            return Err("Ngắt dòng mềm không phải mảnh chữ".into());
+        }
+
         if !after.chars().all(xml_char) || after.len() > LIMIT {
             return Err("Ký tự hoặc kích thước văn bản không hợp lệ".into());
         }
@@ -2382,11 +2498,21 @@ impl WordDoc {
         match change {
             History::Runs(changes) => self.apply_changes(changes, forward),
             History::Part { index, other } => {
-                if self.parts[*index].paragraphs.len() != other.paragraphs.len() {
+                if self.parts[*index].paragraphs.len() != other.paragraphs.len()
+                    || self.parts[*index]
+                        .paragraphs
+                        .iter()
+                        .zip(&other.paragraphs)
+                        .any(|(a, b)| {
+                            a.runs.iter().filter(|r| r.soft_break).count()
+                                != b.runs.iter().filter(|r| r.soft_break).count()
+                        })
+                {
                     self.reset_focus = true;
                     self.search_hit = None;
                     self.pending_join = None;
                     self.pending_split = None;
+                    self.pending_break_delete = None;
                     self.reveal_split_focus = None;
                 }
                 std::mem::swap(&mut self.parts[*index], other.as_mut())
@@ -2464,6 +2590,9 @@ impl WordDoc {
         for (i, run) in p.runs.iter().enumerate() {
             let end = offset + run.text.chars().count();
             if offset < end && offset < range.end && range.start < end {
+                if run.soft_break {
+                    return Err("Chọn chữ không bao gồm ngắt dòng mềm".into());
+                }
                 if range.start > offset || range.end < end {
                     partial = true;
                     if run.style_anchor.as_ref().is_none_or(|a| !a.split_safe) {
@@ -2769,6 +2898,24 @@ impl WordDoc {
         range: Range<usize>,
         insert: &str,
     ) -> Result<usize> {
+        self.insert_paragraph_break(part, paragraph, range, insert, false)
+    }
+    pub fn insert_soft_break(
+        &mut self,
+        part: usize,
+        paragraph: usize,
+        range: Range<usize>,
+    ) -> Result<usize> {
+        self.insert_paragraph_break(part, paragraph, range, "\n", true)
+    }
+    fn insert_paragraph_break(
+        &mut self,
+        part: usize,
+        paragraph: usize,
+        range: Range<usize>,
+        insert: &str,
+        soft: bool,
+    ) -> Result<usize> {
         if self.locked_reason.is_some() {
             return Err("Tài liệu được bảo vệ".into());
         }
@@ -2948,6 +3095,32 @@ impl WordDoc {
         last.xml.push_str(&suffix.xml);
         last.runs.extend(suffix.runs);
         last.xml.push_str(tail);
+        if soft {
+            // Keep writable text nodes on both sides, including a new empty
+            // start/end line. Existing untouched physical runs remain exact.
+            let mut after = pieces.pop().ok_or("Thiếu mảnh sau ngắt dòng")?;
+            let before = pieces.first_mut().ok_or("Thiếu mảnh trước ngắt dòng")?;
+            if before.runs.last().is_none_or(|(t, _)| t == "\n") {
+                before.push(
+                    &cloned_run_xml(&base.original, template, "")?,
+                    String::new(),
+                    template.style,
+                );
+            }
+            if after.runs.first().is_none_or(|(t, _)| t == "\n") {
+                after
+                    .xml
+                    .insert_str(0, &cloned_run_xml(&base.original, template, "")?);
+                after.runs.insert(0, (String::new(), template.style));
+            }
+            before.push(
+                &cloned_break_xml(&base.original, template)?,
+                "\n".into(),
+                template.style,
+            );
+            before.xml.push_str(&after.xml);
+            before.runs.append(&mut after.runs);
+        }
         let mut replacement = String::new();
         for (i, piece) in pieces.iter_mut().enumerate() {
             if piece.runs.is_empty() {
@@ -2985,7 +3158,7 @@ impl WordDoc {
             return Err("Kết quả tách đoạn quá lớn".into());
         }
         let mut next = parse_part(old.name.clone(), old.kind, xml)?;
-        let extra = lines.len() - 1;
+        let extra = if soft { 0 } else { lines.len() - 1 };
         let mut tables = base.tables.clone();
         let mut occurrences = 0;
         for t in &mut tables {
@@ -3026,11 +3199,9 @@ impl WordDoc {
                     if !same_paragraph_structure(before, after)
                         || !after.editable()
                         || after.runs.len() != piece.runs.len()
-                        || !after
-                            .runs
-                            .iter()
-                            .zip(&piece.runs)
-                            .all(|(r, (t, s))| r.text == *t && r.style == *s)
+                        || !after.runs.iter().zip(&piece.runs).all(|(r, (t, s))| {
+                            r.text == *t && r.style == *s && r.soft_break == (t == "\n")
+                        })
                     {
                         return Err("Nội dung/định dạng đoạn tách không khớp".into());
                     }
@@ -3053,6 +3224,124 @@ impl WordDoc {
         self.format_target = None;
         self.search_hit = None;
         Ok(extra)
+    }
+    // Remove precisely one direct text-wrapping break selected by caret.
+    // Mixed w:t/w:br runs keep their original envelope and all other leaves.
+    pub fn remove_soft_break(
+        &mut self,
+        part: usize,
+        paragraph: usize,
+        position: usize,
+    ) -> Result<usize> {
+        if self.locked_reason.is_some() {
+            return Err("Tài liệu được bảo vệ".into());
+        }
+        let old = self.parts.get(part).ok_or("Không còn phần Word")?;
+        if old.original.len() > SPLIT_PART_LIMIT || old.snapshot_size() > SNAPSHOT_LIMIT {
+            return Err("Phần Word quá lớn".into());
+        }
+        let source = old.patched(false)?.unwrap_or_else(|| old.original.clone());
+        if source.len() > SPLIT_PART_LIMIT {
+            return Err("Phần Word quá lớn".into());
+        }
+        let base = parse_part(old.name.clone(), old.kind, source)?;
+        if !same_part_content(old, &base) {
+            return Err("Dữ liệu trước xóa không khớp".into());
+        }
+        let p = base.paragraphs.get(paragraph).ok_or("Không còn đoạn")?;
+        if !p.continuous_editable() {
+            return Err("Đoạn chỉ đọc".into());
+        }
+        let mut offset = 0;
+        let index = p
+            .runs
+            .iter()
+            .position(|r| {
+                let found = r.soft_break && offset == position;
+                offset += r.text.chars().count();
+                found
+            })
+            .ok_or("Không có ngắt dòng mềm tại vị trí chọn")?;
+        let run = &p.runs[index];
+        let mut xml = base.original.clone();
+        let mut expected = p
+            .runs
+            .iter()
+            .map(|r| (r.text.clone(), r.style, r.soft_break))
+            .collect::<Vec<_>>();
+        // A standalone simple run may be removed entirely. If it is the
+        // only node, transform it into an empty writable w:t instead.
+        if let Some(anchor) = run.style_anchor.as_ref().filter(|a| a.split_safe) {
+            let replacement = if p.runs.len() == 1 {
+                cloned_run_xml(&base.original, run, "")?
+            } else {
+                String::new()
+            };
+            xml.replace_range(anchor.run_range.clone(), &replacement);
+            if p.runs.len() == 1 {
+                expected[index] = (String::new(), run.style, false);
+            } else {
+                expected.remove(index);
+            }
+        } else {
+            // Inline break leaf was validated by parser; keep the entire
+            // physical run and every other child. Unknown attributes lock
+            // paragraph, so no unsafe break reaches here.
+            xml.replace_range(run.tag.clone(), "");
+            expected.remove(index);
+            if expected.is_empty() {
+                return Err("Không còn mảnh chữ an toàn".into());
+            }
+        }
+        use unicode_segmentation::UnicodeSegmentation;
+        let joined = expected
+            .iter()
+            .map(|(t, _, _)| t.as_str())
+            .collect::<String>();
+        if position != 0
+            && !joined
+                .graphemes(true)
+                .scan(0usize, |n, g| {
+                    *n += g.chars().count();
+                    Some(*n)
+                })
+                .any(|n| n == position)
+        {
+            return Err("Không xóa qua ranh giới cụm Unicode".into());
+        }
+        let mut next = parse_part(old.name.clone(), old.kind, xml)?;
+        if next.tables != base.tables
+            || next.sections != base.sections
+            || next.paragraphs.len() != base.paragraphs.len()
+        {
+            return Err("Cấu trúc Word thay đổi".into());
+        }
+        for (i, (a, b)) in base.paragraphs.iter().zip(&next.paragraphs).enumerate() {
+            if !same_paragraph_structure(a, b)
+                || if i == paragraph {
+                    !b.editable()
+                        || b.runs.len() != expected.len()
+                        || !b.runs.iter().zip(&expected).all(|(r, (t, s, br))| {
+                            r.text == *t && r.style == *s && r.soft_break == *br
+                        })
+                } else {
+                    !same_runs(a, b)
+                }
+            {
+                return Err("Nội dung sau xóa ngắt dòng không khớp".into());
+            }
+        }
+        if next.snapshot_size() > SNAPSHOT_LIMIT {
+            return Err("Phần Word quá lớn để hoàn tác".into());
+        }
+        next.title = old.title.clone();
+        next.baseline_modified = true;
+        let other = Box::new(std::mem::replace(&mut self.parts[part], next));
+        Self::push_history(&mut self.undo, History::Part { index: part, other });
+        self.redo.clear();
+        self.format_target = None;
+        self.search_hit = None;
+        Ok(position)
     }
     // Delete one real paragraph separator without rewriting either set of runs.
     // Reject incompatible paragraph properties, identity-bearing second tags,
@@ -3422,6 +3711,9 @@ impl WordDoc {
                     continue;
                 }
                 for (k, r) in p.runs.iter().enumerate() {
+                    if r.soft_break {
+                        continue;
+                    }
                     let n = r.text.matches(&self.query).count();
                     if n == 0 {
                         continue;
@@ -3488,11 +3780,9 @@ impl WordDoc {
                         || after.has_equation != before.has_equation
                         || after.equation_tokens != before.equation_tokens
                         || after.runs.len() != before.runs.len()
-                        || after
-                            .runs
-                            .iter()
-                            .zip(&before.runs)
-                            .any(|(a, b)| a.text != b.text || a.style != b.style)
+                        || after.runs.iter().zip(&before.runs).any(|(a, b)| {
+                            a.text != b.text || a.style != b.style || a.soft_break != b.soft_break
+                        })
                     {
                         return Err("Nội dung Word sau ghi không khớp".into());
                     }
@@ -4578,6 +4868,309 @@ mod tests {
         assert_eq!(save(&w).unwrap(), bytes);
     }
     #[test]
+    fn soft_break_insert_edit_remove_and_undo_preserve_styles() {
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let tables = w.parts[0].tables.clone();
+        let sections = w.parts[0].sections.clone();
+        assert_eq!(w.insert_soft_break(0, 0, 3..3).unwrap(), 0);
+        let p = &w.parts[0].paragraphs[0];
+        assert_eq!(p.plain(), "Tiê\nu đề Việt Nam");
+        assert!(p.editable() && p.runs[1].soft_break && p.runs[1].style.bold);
+        let split = save(&w).unwrap();
+        assert_eq!(w.parts[0].tables, tables);
+        assert_eq!(w.parts[0].sections, sections);
+        assert!(
+            w.edit_paragraph(0, 0, "Tiê\n!u đề Việt Nam".into(), Some(4..4), Some(5))
+                .unwrap()
+        );
+        assert!(w.parts[0].paragraphs[0].runs[2].text.starts_with('!'));
+        let edited = save(&w).unwrap();
+        assert_eq!(member(&edited, "word/headerCustom.xml"), HEADER);
+        assert_eq!(w.remove_soft_break(0, 0, 3).unwrap(), 3);
+        assert_eq!(w.parts[0].paragraphs[0].plain(), "Tiê!u đề Việt Nam");
+        let joined = save(&w).unwrap();
+        assert!(w.undo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&edited, MAIN));
+        assert!(w.undo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&split, MAIN));
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        for _ in 0..3 {
+            assert!(w.redo());
+        }
+        assert_eq!(member(&save(&w).unwrap(), MAIN), member(&joined, MAIN));
+    }
+    #[test]
+    fn inline_soft_break_edits_preserve_leaf_and_shared_rpr() {
+        let doc = r#"<q:document xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><q:body><q:p><q:r><q:rPr><q:b/></q:rPr><q:t>AB</q:t><q:br q:type="textWrapping"/><q:t>CD</q:t></q:r></q:p><q:sectPr/></q:body></q:document>"#;
+        let bytes = fixture(doc, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.parts[0].paragraphs[0].editable());
+        assert_eq!(w.parts[0].paragraphs[0].plain(), "AB\nCD");
+        assert!(
+            w.edit_paragraph(0, 0, "AB!\nCD".into(), Some(2..2), Some(3))
+                .unwrap()
+        );
+        assert!(
+            w.edit_paragraph(0, 0, "AB!\n?CD".into(), Some(4..4), Some(5))
+                .unwrap()
+        );
+        let before = save(&w).unwrap();
+        let expected = doc
+            .replace(">AB</q:t>", ">AB!</q:t>")
+            .replace(">CD</q:t>", ">?CD</q:t>");
+        assert_eq!(member(&before, MAIN), expected);
+        assert!(
+            w.edit_paragraph(0, 0, "ABCD".into(), Some(2..5), Some(2))
+                .is_err()
+        );
+        assert!(w.edit_run(0, 0, 1, "oops".into()).is_err());
+        assert!(
+            w.format_range(0, 0, 2..4, StyleEdit::Underline(true))
+                .is_err()
+        );
+        assert_eq!(member(&save(&w).unwrap(), MAIN), expected);
+        assert_eq!(w.remove_soft_break(0, 0, 3).unwrap(), 3);
+        assert_eq!(
+            member(&save(&w).unwrap(), MAIN),
+            expected.replace(r#"<q:br q:type="textWrapping"/>"#, "")
+        );
+        assert!(w.undo());
+        assert_eq!(member(&save(&w).unwrap(), MAIN), expected);
+        assert!(w.undo() && w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        for attr in [
+            r#"q:clear="all""#,
+            r#"q:unknown="thing""#,
+            r#"q:type="page""#,
+        ] {
+            let source = doc.replace(r#"q:type="textWrapping""#, attr);
+            let raw = fixture(&source, None);
+            let mut x = WordDoc::open(raw.clone()).unwrap();
+            assert!(!x.parts[0].paragraphs[0].editable());
+            assert!(x.remove_soft_break(0, 0, 2).is_err());
+            assert_eq!(save(&x).unwrap(), raw);
+        }
+    }
+    #[test]
+    fn terminal_and_consecutive_soft_breaks_have_writable_empty_lines() {
+        let bytes = fixture(DOC, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let end = w.parts[0].paragraphs[0].plain().chars().count();
+        w.insert_soft_break(0, 0, end..end).unwrap();
+        w.insert_soft_break(0, 0, end + 1..end + 1).unwrap();
+        let original = w.parts[0].paragraphs[0].plain();
+        assert!(original.ends_with("\n\n"));
+        let inserted = original.clone() + "X";
+        assert!(
+            w.edit_paragraph(0, 0, inserted, Some(end + 2..end + 2), Some(end + 3))
+                .unwrap()
+        );
+        let expected = original[..original.len() - 1].to_owned() + "Y\nX";
+        assert!(
+            w.edit_paragraph(
+                0,
+                0,
+                expected.clone(),
+                Some(end + 1..end + 1),
+                Some(end + 2)
+            )
+            .unwrap()
+        );
+        assert_eq!(w.parts[0].paragraphs[0].plain(), expected);
+        // True Enter and join around existing standalone breaks.
+        w.split_paragraph(0, 0, end + 2..end + 2, "\n").unwrap();
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            expected.chars().take(end + 2).collect::<String>()
+        );
+        w.join_paragraphs(0, 0).unwrap();
+        assert_eq!(w.parts[0].paragraphs[0].plain(), expected);
+        for _ in 0..6 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn imported_soft_break_gui_insert_type_delete_save_and_reopen() {
+        use crate::composer::{Format, Target};
+        use eframe::egui::{
+            self, Event, Id, Key, Modifiers, RawInput, Rect, TextEdit,
+            text::{CCursor, CCursorRange},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.docx");
+        let split = dir.path().join("soft.docx");
+        let joined = dir.path().join("joined.docx");
+        let mut doc = crate::document::Document::new(131, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.edit_text(c.active, "ABCDEFGHIJKL".into());
+        for (range, format) in [
+            (
+                0..4,
+                Format {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                4..8,
+                Format {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                8..12,
+                Format {
+                    underline: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            c.selection = Some(range);
+            c.apply_ribbon(Format::default(), format, false);
+        }
+        c.selection = None;
+        c.select_header();
+        c.edit_text(c.active, "Đầu trang nguyên".into());
+        c.active = Target::Paragraph(0);
+        c.insert_table(1, 1);
+        c.edit_text(Target::Cell(1, 0), "Bảng nguyên".into());
+        doc.save(&source).unwrap();
+        let bytes = std::fs::read(&source).unwrap();
+        let mut doc = crate::document::Document::open(132, &source).unwrap();
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, events, modifiers| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 900.),
+                )),
+                events,
+                modifiers,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 1., true).unwrap()
+            });
+            assert!(!out.shapes.is_empty());
+        };
+        let widget = Id::new(("word-paragraph", 132u64, 0usize, 0usize, false));
+        let focus = |doc: &mut crate::document::Document, caret| {
+            render(doc, vec![], Modifiers::NONE);
+            let mut state = TextEdit::load_state(&ctx, widget).unwrap();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::one(CCursor::new(caret))));
+            state.store(&ctx, widget);
+            ctx.memory_mut(|m| m.request_focus(widget));
+            render(doc, vec![], Modifiers::NONE);
+        };
+        let press = |doc: &mut crate::document::Document, key, modifiers| {
+            render(
+                doc,
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                modifiers,
+            );
+            render(doc, vec![], Modifiers::NONE);
+        };
+        focus(&mut doc, 6);
+        press(&mut doc, Key::Enter, Modifiers::SHIFT);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            "ABCDEF\nGHIJKL",
+            "{}",
+            w.tool_notice
+        );
+        assert!(w.parts[0].paragraphs[0].editable());
+        assert_eq!(
+            TextEdit::load_state(&ctx, widget)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+                .primary
+                .index,
+            7
+        );
+        render(&mut doc, vec![Event::Text("!".into())], Modifiers::NONE);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            "ABCDEF\n!GHIJKL",
+            "{}",
+            w.tool_notice
+        );
+        doc.save(&split).unwrap();
+        focus(&mut doc, 7);
+        press(&mut doc, Key::Backspace, Modifiers::NONE);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            "ABCDEF!GHIJKL",
+            "{}",
+            w.tool_notice
+        );
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        focus(&mut doc, 6);
+        press(&mut doc, Key::Delete, Modifiers::NONE);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            "ABCDEF!GHIJKL",
+            "{}",
+            w.tool_notice
+        );
+        doc.save(&joined).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo() && w.undo() && w.undo());
+        assert_eq!(save(w).unwrap(), bytes);
+        assert!(w.redo() && w.redo() && w.redo());
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let crate::document::Content::Word(w) = crate::document::Document::open(133, &split)
+            .unwrap()
+            .content
+        else {
+            panic!()
+        };
+        assert_eq!(w.parts[0].paragraphs[0].plain(), "ABCDEF\n!GHIJKL");
+        assert!(w.parts[0].paragraphs[0].editable());
+        if let Some(dest) = std::env::var_os("DT_SOFT_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            for (p, n) in [
+                (&source, "source.docx"),
+                (&split, "soft.docx"),
+                (&joined, "joined.docx"),
+            ] {
+                std::fs::copy(p, dest.join(n)).unwrap();
+            }
+        }
+    }
+    #[test]
     fn imported_enter_and_multiline_paste_gui_save_reopen() {
         use crate::composer::{Format, Target};
         use eframe::egui::{
@@ -4953,7 +5546,13 @@ mod tests {
             panic!()
         };
         assert_eq!(w.parts[0].paragraphs.len(), 32);
-        assert_eq!(w.parts[0].paragraphs[29].plain(), "Đoạn 30");
+        assert_eq!(w.parts[0].paragraphs[29].plain(), "Đoạn 30\n");
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        render(&mut doc, vec![]);
+        focus(&mut doc, 29usize, false, "Đoạn 30".chars().count());
         enter(&mut doc, Modifiers::NONE);
         let crate::document::Content::Word(w) = &doc.content else {
             panic!()

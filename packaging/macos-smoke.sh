@@ -220,3 +220,8 @@ python3 packaging/imported-split-check.py "$work/imported-split"
 run_case imported_split_after "$work/imported-split/split.docx"
 run_case imported_paste_after "$work/imported-split/pasted.docx"
 run_case imported_join_after "$work/imported-split/joined.docx"
+mkdir -p "$work/imported-soft"
+DT_SOFT_SMOKE_DIR="$work/imported-soft" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::imported_soft_break_gui_insert_type_delete_save_and_reopen -- --nocapture
+python3 packaging/imported-soft-check.py "$work/imported-soft"
+run_case imported_soft_after "$work/imported-soft/soft.docx"
+run_case imported_soft_deleted "$work/imported-soft/joined.docx"
