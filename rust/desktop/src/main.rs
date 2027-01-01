@@ -190,6 +190,47 @@ impl Office {
                         d.dirty = true;
                     }
                 }
+            } else if path == "--body-docx-preview" {
+                o.new("docx");
+                o.zoom = 0.60;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Composer(c) = &mut d.content {
+                        use composer::{Format, Target};
+                        c.set_layout(composer::Paper::A5, false, 720);
+                        c.select_header();
+                        c.edit_text(c.active, "Bài học Vật lí".into());
+                        c.active = Target::Paragraph(0);
+                        if c.split_body(0, 0..0, "THÍ NGHIỆM ĐO LỰC\nLần đo thứ nhất\nKết luận")
+                            .is_ok()
+                        {
+                            c.active = Target::Paragraph(0);
+                            c.selection = Some(0..16);
+                            c.apply_ribbon(
+                                Format::default(),
+                                Format {
+                                    bold: true,
+                                    size: 16,
+                                    ..Default::default()
+                                },
+                                false,
+                            );
+                            c.active = Target::Paragraph(1);
+                            c.selection = None;
+                            c.edit_text(
+                                c.active,
+                                "Lần đo thứ nhất\nLần đo thứ hai (ngắt dòng mềm)".into(),
+                            );
+                            c.active = Target::Paragraph(2);
+                            c.insert_table(2, 2);
+                            c.edit_text(Target::Cell(3, 0), "Lực (N)".into());
+                            c.edit_text(Target::Cell(3, 1), "Thời gian (s)".into());
+                            c.active = Target::Paragraph(1);
+                            c.fragment_focus = None;
+                            c.selection = None;
+                            d.dirty = true;
+                        }
+                    }
+                }
             } else if path == "--wrapped-docx-preview" {
                 o.new("docx");
                 o.zoom = 0.45;
@@ -943,7 +984,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α23");
+                        ui.weak("DT Office   /   Rust 2.0 α24");
                     });
                 });
             });

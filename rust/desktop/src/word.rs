@@ -1458,6 +1458,37 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                         }
                     }
                 }
+                if word
+                    && local == "br"
+                    && empty
+                    && path.last().is_some_and(|s| s == "r")
+                    && path.iter().rev().nth(1).is_some_and(|s| s == "p")
+                    && matches!(
+                        local_attr(&e, b"type")?.as_deref(),
+                        None | Some("textWrapping")
+                    )
+                {
+                    if let Some(&p) = stack.last() {
+                        paragraphs[p].protected = true;
+                        // Represent a line break for read-only preview/body text.
+                        // It is not a writable w:t and never receives a style anchor.
+                        if let Some(anchor) = style_anchor.as_mut() {
+                            anchor.valid = false;
+                            anchor.split_safe = false;
+                        }
+                        paragraphs[p].runs.push(Run {
+                            tag: start..end,
+                            span: end..end,
+                            original: "\n".into(),
+                            text: "\n".into(),
+                            style: run_style,
+                            original_style: run_style,
+                            overrides: [None; 6],
+                            style_anchor: None,
+                            space: None,
+                        });
+                    }
+                }
                 if word && local == "br" && local_attr(&e, b"type")?.as_deref() == Some("page") {
                     if let Some(&p) = stack.last() {
                         paragraphs[p].has_page_break = true;

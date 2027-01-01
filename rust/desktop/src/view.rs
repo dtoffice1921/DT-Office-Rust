@@ -1402,6 +1402,13 @@ fn composer_view(
     if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
         *dirty |= doc.insert_page_break();
     }
+    if std::mem::take(&mut doc.reset_body_focus) {
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+    }
     let bg = if ctx.style().visuals.dark_mode {
         Color32::from_rgb(15, 22, 34)
     } else {
@@ -1432,7 +1439,8 @@ fn composer_view(
         ui.horizontal_wrapped(|ui|{
             let (tw,th)=doc.active_props().width_height();
             ui.weak(format!("{} trang xem trước · phần đang chỉnh {:.1} × {:.1} cm · lề {:.2} cm",plan.len(),tw as f32*2.54/1440.,th as f32*2.54/1440.,doc.active_props().margin as f32*2.54/1440.));
-            ui.weak("Phân trang theo dòng văn bản; bảng/ảnh vẫn theo khối. Word có thể phân trang lại.");
+            ui.weak("Thân bài: Enter tạo đoạn · Shift+Enter xuống dòng mềm. Ô bảng và đầu/chân trang chỉnh theo khối; Word có thể phân trang lại.");
+            if !doc.body_notice.is_empty(){ui.colored_label(Color32::DARK_RED,&doc.body_notice);}
             if plan.iter().any(|p|!p.fragments.is_empty()){ui.weak("Đoạn dài: chọn và sửa chữ trong từng trang; chưa chọn xuyên trang.");}
         });
         let sid=doc.active_section();
@@ -1482,12 +1490,14 @@ fn composer_view(
                                         if i>=doc.state.blocks.len(){continue;}
                                         let y=ui.cursor().min.y;
                                         if let Some(range)=page.fragments.get(&i){
-                                            edit_composer_fragment(ui,doc,id,i,range.clone(),zoom,content_w,&mut pending_fragment);
+                                            edit_composer_fragment(ui,doc,id,i,range.clone(),false,zoom,content_w,&mut pending_fragment);
                                         }else{
-                                            if matches!(doc.state.blocks[i],Block::Paragraph(_)){
-                                                restore_fragment_cursor(ui,doc,i,0..doc.state.para(Target::Paragraph(i)).map_or(0,|p|p.text.chars().count()),Id::new(("compose_text",id,Target::Paragraph(i))));
+                                            if let Some(p)=doc.state.para(Target::Paragraph(i)){
+                                                let len=p.text.chars().count();
+                                                edit_composer_fragment(ui,doc,id,i,0..len,true,zoom,content_w,&mut pending_fragment);
+                                            }else{
+                                                edit_composer_block(ui,doc,id,i,zoom,content_w,dirty);
                                             }
-                                            edit_composer_block(ui,doc,id,i,zoom,content_w,dirty);
                                             measured[i]=(ui.cursor().min.y-y).max(1.);
                                         }
                                     }
@@ -1521,9 +1531,16 @@ fn composer_view(
             });
         });
         if let Some(edit)=pending_fragment{
-            if doc.edit_fragment(edit.block,edit.range,&edit.expected,edit.text,edit.selection,edit.caret){
-                *dirty=true;ctx.memory_mut(|m|{if let Some(f)=m.focused(){m.surrender_focus(f);}});ctx.request_repaint();
-            }else{ui.colored_label(Color32::DARK_RED,"Không thể sửa đoạn: dữ liệu đã thay đổi hoặc vượt giới hạn.");}
+            let result=match edit {
+                BodyEdit::Text(edit)=>if doc.edit_fragment(edit.block,edit.range,&edit.expected,edit.text,edit.selection,edit.caret){Ok(())}else{Err("Không thể sửa đoạn: dữ liệu đã thay đổi hoặc vượt giới hạn.".into())},
+                BodyEdit::Split {block,range,insert}=>doc.split_body(block,range,&insert),
+                BodyEdit::Delete {block,caret,backward}=>doc.body_boundary_delete(block,caret,backward),
+            };
+            match result {
+                Ok(())=>{*dirty=true;doc.body_notice.clear();ctx.memory_mut(|m|{if let Some(f)=m.focused(){m.surrender_focus(f);}});}
+                Err(e)=>doc.body_notice=e,
+            }
+            ctx.request_repaint();
         }
         if let Some(i)=remove_break{
             // Deferred until the layout pass ends so indices remain stable.
@@ -1531,7 +1548,7 @@ fn composer_view(
                 doc.active=Target::PageBreak(i);*dirty|=doc.delete_block();
             }
         }
-        if measured.len()==doc.state.blocks.len(){
+        if measured.len()==doc.state.blocks.len() && doc.preview_geometry.is_some(){
             if doc.state.preview_pages_with_lines(&measured,&lines,|sid|geometry(doc.state.section(sid)).4)!=plan{ctx.request_repaint();}
             doc.preview_heights=measured;
         }else{doc.preview_heights.clear();ctx.request_repaint();}
@@ -1990,6 +2007,19 @@ struct FragmentEdit {
     selection: Option<std::ops::Range<usize>>,
     caret: Option<usize>,
 }
+enum BodyEdit {
+    Text(FragmentEdit),
+    Split {
+        block: usize,
+        range: std::ops::Range<usize>,
+        insert: String,
+    },
+    Delete {
+        block: usize,
+        caret: usize,
+        backward: bool,
+    },
+}
 fn restore_fragment_cursor(
     ui: &Ui,
     doc: &mut crate::composer::Composer,
@@ -2024,9 +2054,10 @@ fn edit_composer_fragment(
     id: u64,
     block: usize,
     range: std::ops::Range<usize>,
+    whole: bool,
     zoom: f32,
     width: f32,
-    pending: &mut Option<FragmentEdit>,
+    pending: &mut Option<BodyEdit>,
 ) {
     use crate::composer::{Align as PAlign, Target};
     let target = Target::Paragraph(block);
@@ -2037,16 +2068,55 @@ fn edit_composer_fragment(
     else {
         return;
     };
-    let widget = Id::new(("compose_fragment", id, block, range.start));
+    let widget = if whole {
+        Id::new(("compose_text", id, target))
+    } else {
+        Id::new(("compose_fragment", id, block, range.start))
+    };
     restore_fragment_cursor(ui, doc, block, range.clone(), widget);
-    let local = if doc.active == target && ui.memory(|m| m.has_focus(widget)) {
-        doc.selection
-            .clone()
-            .filter(|s| s.start >= range.start && s.end <= range.end)
-            .map(|s| s.start - range.start..s.end - range.start)
+    let focused = ui.memory(|m| m.has_focus(widget));
+    let local = if focused {
+        TextEdit::load_state(ui.ctx(), widget)
+            .and_then(|state| state.cursor.char_range())
+            .map(|r| {
+                let a = r.primary.index.min(range.len());
+                let b = r.secondary.index.min(range.len());
+                a.min(b)..a.max(b)
+            })
+            .or_else(|| (range.is_empty()).then_some(0..0))
     } else {
         None
     };
+    if pending.is_none() {
+        if let Some(r) = local.as_ref() {
+            // Handle a single composing action only; a frame with a pointer,
+            // IME or multiple actions is delivered to TextEdit unchanged.
+            let action=ui.input_mut(|i|{
+                let candidates:Vec<_>=i.events.iter().enumerate().filter(|(_,event)|matches!(event,
+                    egui::Event::Key{pressed:true,..}|egui::Event::Paste(_)|egui::Event::Text(_)|egui::Event::Ime(_)|egui::Event::PointerButton{..}
+                )).map(|(n,_)|n).collect();
+                let n = if candidates.len()==1 { candidates[0] } else {
+                    // Some platforms deliver Cmd/Ctrl+V and Paste together.
+                    let paste=candidates.iter().copied().find(|&n|matches!(&i.events[n],egui::Event::Paste(_)))?;
+                    if !candidates.iter().all(|&n|n==paste || matches!(&i.events[n],egui::Event::Key{key:Key::V,modifiers,..} if modifiers.command || modifiers.ctrl)){return None;}
+                    paste
+                };
+                let edit=match &i.events[n] {
+                    egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if *modifiers==Modifiers::NONE => Some(BodyEdit::Split{block,range:range.start+r.start..range.start+r.end,insert:"\n".into()}),
+                    egui::Event::Paste(value) if value.contains(['\n','\r'])=>Some(BodyEdit::Split{block,range:range.start+r.start..range.start+r.end,insert:value.clone()}),
+                    egui::Event::Key{key:Key::Backspace,pressed:true,modifiers,..} if *modifiers==Modifiers::NONE && r.is_empty() && r.start==0 =>Some(BodyEdit::Delete{block,caret:range.start,backward:true}),
+                    egui::Event::Key{key:Key::Delete,pressed:true,modifiers,..} if *modifiers==Modifiers::NONE && r.is_empty() && r.start==range.len() =>Some(BodyEdit::Delete{block,caret:range.end,backward:false}),
+                    _=>None,
+                };
+                if edit.is_some(){i.events.remove(n);}
+                edit
+            });
+            if action.is_some() {
+                *pending = action;
+            }
+        }
+    }
+    let ambiguous_structural = focused && pending.is_none() && ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if *modifiers==Modifiers::NONE)||matches!(e,egui::Event::Paste(value) if value.contains(['\n','\r']))));
     let mut text = p.text.clone();
     let mut layouter = |ui: &Ui, text: &str, w: f32| {
         let preview;
@@ -2058,7 +2128,7 @@ fn edit_composer_fragment(
         };
         composer_galley(ui, para, w, zoom)
     };
-    let editing = doc.active == target && ui.memory(|m| m.has_focus(widget));
+    let editing = doc.active == target && (whole || focused);
     let align = match p.format.align {
         PAlign::Center => Align::Center,
         PAlign::Right => Align::Max,
@@ -2082,13 +2152,18 @@ fn edit_composer_fragment(
                 .desired_width(width.max(42.) - 6.)
                 .desired_rows(1)
                 .horizontal_align(align)
+                .hint_text(if whole { "Nhập nội dung…" } else { "" })
                 .show(ui)
         })
         .inner;
     #[cfg(test)]
     ui.ctx().data_mut(|d| {
         d.insert_temp(
-            Id::new(("fragment-rect", id, block, range.start)),
+            if whole {
+                Id::new(("compose-rect", id, target))
+            } else {
+                Id::new(("fragment-rect", id, block, range.start))
+            },
             response.response.rect,
         )
     });
@@ -2096,16 +2171,29 @@ fn edit_composer_fragment(
     if focused || response.response.changed() {
         doc.active = target;
         let cursor = response.cursor_range;
-        if response.response.changed() && pending.is_none() {
+        if response.response.changed() && pending.is_none() && ambiguous_structural {
+            doc.body_notice = "Không xác định được vùng tách đoạn, giữ nguyên. Hãy thử lại.".into();
+            if let Some(r) = local {
+                let mut state = response.state;
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(r.start),
+                        egui::text::CCursor::new(r.end),
+                    )));
+                state.store(ui.ctx(), widget);
+            }
+            ui.ctx().request_repaint();
+        } else if response.response.changed() && pending.is_none() {
             // Defer any edit until all pages are drawn with this immutable plan.
-            *pending = Some(FragmentEdit {
+            *pending = Some(BodyEdit::Text(FragmentEdit {
                 block,
                 range: range.clone(),
                 expected: p.text.clone(),
                 text,
                 selection: local,
                 caret: cursor.map(|r| r.primary.ccursor.index),
-            });
+            }));
         } else if focused {
             doc.selection = cursor.map(|r| {
                 let a = range.start + r.primary.ccursor.index.min(range.len());

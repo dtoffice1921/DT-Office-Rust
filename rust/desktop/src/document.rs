@@ -361,7 +361,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join(format!("Tài liệu.{ext}"));
             let mut d = Document::new(1, ext).unwrap();
-            *new_text(&mut d) = "Đà Nẵng & Huế <2026>\n\nĐổi mới".into();
+            if let Content::Composer(c) = &mut d.content {
+                c.split_body(0, 0..0, "Đà Nẵng & Huế <2026>\n\nĐổi mới")
+                    .unwrap();
+            } else {
+                *new_text(&mut d) = "Đà Nẵng & Huế <2026>\n\nĐổi mới".into();
+            }
             if ext == "pptx" {
                 text(&mut d).push("Lịch trình\nThứ bảy".into());
             }

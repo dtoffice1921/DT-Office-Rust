@@ -151,6 +151,17 @@ fn push_span(out: &mut Vec<Span>, len: usize, style: CharStyle) {
         out.push(Span { len, style });
     }
 }
+fn grapheme_boundary(text: &str, index: usize) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    index == 0
+        || text
+            .graphemes(true)
+            .scan(0usize, |n, g| {
+                *n += g.chars().count();
+                Some(*n)
+            })
+            .any(|n| n == index)
+}
 impl Para {
     fn runs(&self) -> Vec<Span> {
         if self.spans.is_empty() {
@@ -1112,6 +1123,8 @@ pub struct Composer {
     pub preview_heights: Vec<f32>,
     pub preview_geometry: Option<(f32, f32)>,
     pub fragment_focus: Option<(usize, usize)>,
+    pub reset_body_focus: bool,
+    pub body_notice: String,
     pub picture_textures: HashMap<usize, (std::sync::Arc<Vec<u8>>, eframe::egui::TextureHandle)>,
     pub ribbon: usize,
     pub rows: usize,
@@ -1130,6 +1143,8 @@ impl Default for Composer {
             preview_heights: vec![],
             preview_geometry: None,
             fragment_focus: None,
+            reset_body_focus: false,
+            body_notice: String::new(),
             picture_textures: HashMap::new(),
             ribbon: 0,
             rows: 2,
@@ -1185,6 +1200,7 @@ impl Composer {
         let Some(prev) = self.undo.pop() else {
             return false;
         };
+        self.reset_body_focus |= self.state.blocks.len() != prev.blocks.len();
         Self::push(&mut self.redo, std::mem::replace(&mut self.state, prev));
         self.preview_geometry = None;
         self.fragment_focus = None;
@@ -1196,6 +1212,7 @@ impl Composer {
         let Some(next) = self.redo.pop() else {
             return false;
         };
+        self.reset_body_focus |= self.state.blocks.len() != next.blocks.len();
         Self::push(&mut self.undo, std::mem::replace(&mut self.state, next));
         self.preview_geometry = None;
         self.fragment_focus = None;
@@ -1299,6 +1316,166 @@ impl Composer {
             self.preview_geometry = None;
         }
         changed && edited
+    }
+    fn set_body_caret(&mut self, block: usize, caret: usize) {
+        self.active = Target::Paragraph(block);
+        self.selection = Some(caret..caret);
+        self.fragment_focus = Some((block, caret));
+        self.preview_geometry = None;
+        self.preview_heights.clear();
+    }
+    // A real paragraph separator is a Block boundary, not a character in
+    // a paragraph. Retain the exact text/style on either side of the selection.
+    pub fn split_body(&mut self, block: usize, range: Range<usize>, insert: &str) -> Result<()> {
+        let insert = insert.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<&str> = insert.split('\n').collect();
+        if !(2..=64).contains(&lines.len())
+            || !insert.chars().all(xml_char)
+            || self.state.blocks.len() + lines.len() - 1 > MAX_BLOCKS
+            || insert.len() > MAX_BYTES
+        {
+            return Err("Vượt giới hạn đoạn hoặc ký tự không hợp lệ".into());
+        }
+        let p = self
+            .state
+            .para(Target::Paragraph(block))
+            .ok_or("Không còn đoạn")?;
+        let len = p.text.chars().count();
+        if range.start > range.end
+            || range.end > len
+            || !grapheme_boundary(&p.text, range.start)
+            || !grapheme_boundary(&p.text, range.end)
+        {
+            return Err("Vùng chọn đoạn không hợp lệ".into());
+        }
+        let prefix = p
+            .fragment(0..range.start)
+            .ok_or("Vùng trước không hợp lệ")?;
+        let suffix = p.fragment(range.end..len).ok_or("Vùng sau không hợp lệ")?;
+        let style = p.style_at(if range.is_empty() {
+            range.start.saturating_sub(1)
+        } else {
+            range.start
+        });
+        let mut parts = Vec::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            let mut next = Para {
+                text: String::new(),
+                format: p.format,
+                spans: vec![],
+            };
+            style.put(&mut next.format);
+            let mut runs = vec![];
+            if i == 0 {
+                next.text.push_str(&prefix.text);
+                for r in prefix.runs() {
+                    push_span(&mut runs, r.len, r.style);
+                }
+            }
+            next.text.push_str(line);
+            push_span(&mut runs, line.chars().count(), style);
+            if i + 1 == lines.len() {
+                next.text.push_str(&suffix.text);
+                for r in suffix.runs() {
+                    push_span(&mut runs, r.len, r.style);
+                }
+            }
+            next.set_runs(runs);
+            parts.push(Block::Paragraph(next));
+        }
+        let next = block + parts.len() - 1;
+        let caret = lines.last().unwrap().chars().count();
+        if !self.change(|s| {
+            s.blocks.splice(block..=block, parts);
+        }) {
+            return Err("Không thể tách đoạn: vượt giới hạn tài liệu".into());
+        }
+        self.set_body_caret(next, caret);
+        Ok(())
+    }
+    // Join only adjacent real body paragraphs. Keep the first paragraph's
+    // alignment and spacing; reject incompatible paragraph-level properties.
+    pub fn join_body(&mut self, first: usize) -> Result<()> {
+        let second = first.checked_add(1).ok_or("Không có đoạn kế")?;
+        let a = self
+            .state
+            .para(Target::Paragraph(first))
+            .ok_or("Không ghép qua bảng, ảnh hoặc ngắt phần/trang")?;
+        let b = self
+            .state
+            .para(Target::Paragraph(second))
+            .ok_or("Không ghép qua bảng, ảnh hoặc ngắt phần/trang")?;
+        if a.format.align != b.format.align || a.format.spacing != b.format.spacing {
+            return Err("Hai đoạn khác căn/giãn dòng; giữ nguyên".into());
+        }
+        let caret = a.text.chars().count();
+        let mut p = a.clone();
+        p.text.push_str(&b.text);
+        if !grapheme_boundary(&p.text, caret) {
+            return Err("Không ghép giữa cụm Unicode".into());
+        }
+        let mut runs = a.runs();
+        for r in b.runs() {
+            push_span(&mut runs, r.len, r.style);
+        }
+        p.set_runs(runs);
+        if !self.change(|s| {
+            s.blocks.splice(first..=second, [Block::Paragraph(p)]);
+        }) {
+            return Err("Không thể ghép đoạn".into());
+        }
+        self.set_body_caret(first, caret);
+        Ok(())
+    }
+    // At a preview-fragment seam, delete the real neighboring grapheme in
+    // the same paragraph. Only true paragraph start/end can join blocks.
+    pub fn body_boundary_delete(
+        &mut self,
+        block: usize,
+        caret: usize,
+        backward: bool,
+    ) -> Result<()> {
+        let p = self
+            .state
+            .para(Target::Paragraph(block))
+            .ok_or("Không còn đoạn")?;
+        let len = p.text.chars().count();
+        if caret > len || !grapheme_boundary(&p.text, caret) {
+            return Err("Vị trí con trỏ không hợp lệ".into());
+        }
+        if backward && caret == 0 {
+            return self.join_body(block.checked_sub(1).ok_or("Đầu tài liệu")?);
+        }
+        if !backward && caret == len {
+            return self.join_body(block);
+        }
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut boundaries = vec![0];
+        for g in p.text.graphemes(true) {
+            boundaries.push(boundaries.last().unwrap() + g.chars().count());
+        }
+        let i = boundaries
+            .binary_search(&caret)
+            .map_err(|_| "Vị trí con trỏ không hợp lệ")?;
+        let range = if backward {
+            boundaries[i - 1]..caret
+        } else {
+            caret..boundaries[i + 1]
+        };
+        let expected = p.fragment(range.clone()).ok_or("Không còn cụm chữ")?.text;
+        let size = range.len();
+        if self.edit_fragment(
+            block,
+            range,
+            &expected,
+            String::new(),
+            Some(0..size),
+            Some(0),
+        ) {
+            Ok(())
+        } else {
+            Err("Không thể xóa cụm chữ".into())
+        }
     }
     pub fn active_section(&self) -> u32 {
         self.state.section_for(self.active)
@@ -1861,7 +2038,7 @@ impl Composer {
             let (w, h) = props.width_height();
             let width = w.saturating_sub(props.margin * 2);
             match block {
-                Block::Paragraph(p) => body.push_str(&paragraphs(p)?),
+                Block::Paragraph(p) => body.push_str(&body_paragraph(p)?),
                 Block::Equation(source) => body.push_str(&crate::equation::paragraph(source)?),
                 Block::Picture(pic) => {
                     let n = index + 1;
@@ -2009,6 +2186,9 @@ fn xml_char(c: char) -> bool {
     matches!(c as u32,0x9|0xA|0xD|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF)
 }
 fn run_xml(text: &str, f: CharStyle) -> Result<String> {
+    run_xml_content(text, f, false)
+}
+fn run_xml_content(text: &str, f: CharStyle, line_break: bool) -> Result<String> {
     let font = FONTS.get(f.font).ok_or("Phông chữ không hợp lệ")?;
     let color = COLORS.get(f.color).ok_or("Màu không hợp lệ")?.1;
     let size = f.size.clamp(8, 72) * 2;
@@ -2028,16 +2208,61 @@ fn run_xml(text: &str, f: CharStyle) -> Result<String> {
         fmt.push_str(r#"<w:u w:val="single"/>"#);
     }
     let mut out = format!("<w:r><w:rPr>{fmt}</w:rPr>");
-    for (i, segment) in text.split('\t').enumerate() {
-        if i > 0 {
-            out.push_str("<w:tab/>");
+    if line_break {
+        out.push_str("<w:br/>");
+    } else {
+        for (i, segment) in text.split('\t').enumerate() {
+            if i > 0 {
+                out.push_str("<w:tab/>");
+            }
+            out.push_str(&format!(
+                r#"<w:t xml:space="preserve">{}</w:t>"#,
+                escape(segment)
+            ));
         }
-        out.push_str(&format!(
-            r#"<w:t xml:space="preserve">{}</w:t>"#,
-            escape(segment)
-        ));
     }
     out.push_str("</w:r>");
+    Ok(out)
+}
+// New body blocks are true paragraphs. Embedded line breaks in a block
+// come from Shift+Enter and are written as w:br, not a second w:p.
+fn body_paragraph(p: &Para) -> Result<String> {
+    if !p.text.chars().all(xml_char) {
+        return Err("Văn bản chứa ký tự XML không hợp lệ".into());
+    }
+    let align = p.format.align.xml();
+    let spacing = p.format.spacing.clamp(240, 480);
+    let mut out = format!(
+        r#"<w:p><w:pPr><w:spacing w:line="{spacing}" w:lineRule="auto"/><w:jc w:val="{align}"/></w:pPr>"#
+    );
+    let mut prev_cr = false;
+    for (text, style) in p.styled_text() {
+        let mut pending = String::new();
+        for c in text.chars() {
+            if c == '\n' && prev_cr {
+                prev_cr = false;
+                continue;
+            }
+            prev_cr = c == '\r';
+            if c == '\r' || c == '\n' {
+                if !pending.is_empty() {
+                    out.push_str(&run_xml(&pending, style)?);
+                    pending.clear();
+                }
+                // Derive a run with the exact character style on the break.
+                out.push_str(&run_xml_content("", style, true)?);
+            } else {
+                pending.push(c);
+            }
+        }
+        if !pending.is_empty() {
+            out.push_str(&run_xml(&pending, style)?);
+        }
+    }
+    if p.text.is_empty() {
+        out.push_str(&run_xml("", p.format.into())?);
+    }
+    out.push_str("</w:p>");
     Ok(out)
 }
 fn paragraphs(p: &Para) -> Result<String> {
@@ -2780,6 +3005,301 @@ mod tests {
         assert_eq!(c.state.para(c.active).unwrap().text, "Đầu Việt Nam 🇻🇳 cuối");
     }
     #[test]
+    fn body_split_join_and_grapheme_delete_preserve_style_and_structure() {
+        let mut c = Composer::default();
+        c.edit_text(c.active, "ABáCD".into());
+        let p = c.state.para_mut(c.active).unwrap();
+        p.format.align = Align::Center;
+        p.format.spacing = 360;
+        p.apply_partial(
+            0..2,
+            Format::default(),
+            Format {
+                bold: true,
+                ..Default::default()
+            },
+            false,
+        );
+        p.apply_partial(
+            4..6,
+            Format::default(),
+            Format {
+                italic: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let initial = c.state.clone();
+        assert!(c.split_body(0, 3..3, "\n").is_err());
+        assert_eq!(c.state, initial);
+        c.split_body(0, 2..4, "Một\r\nHai\rBa").unwrap();
+        let texts: Vec<_> = c
+            .state
+            .blocks
+            .iter()
+            .filter_map(|b| {
+                if let Block::Paragraph(p) = b {
+                    Some(p.text.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(texts, ["ABMột", "Hai", "BaCD"]);
+        assert!(c.state.para(Target::Paragraph(0)).unwrap().style_at(0).bold);
+        assert!(
+            c.state
+                .para(Target::Paragraph(2))
+                .unwrap()
+                .style_at(3)
+                .italic
+        );
+        assert_eq!(c.fragment_focus, Some((2, 2)));
+        c.join_body(1).unwrap();
+        c.join_body(0).unwrap();
+        assert_eq!(c.state.para(c.active).unwrap().text, "ABMộtHaiBaCD");
+        assert!(c.state.para(c.active).unwrap().style_at(10).italic);
+        assert_eq!(c.state.para(c.active).unwrap().format.align, Align::Center);
+        assert_eq!(c.state.para(c.active).unwrap().format.spacing, 360);
+        for _ in 0..3 {
+            assert!(c.undo());
+        }
+        assert_eq!(c.state, initial);
+        c.body_boundary_delete(0, 4, true).unwrap();
+        assert_eq!(c.state.para(c.active).unwrap().text, "ABCD");
+        assert!(c.state.para(c.active).unwrap().style_at(2).italic);
+        assert_eq!(c.fragment_focus, Some((0, 2)));
+        assert!(c.undo());
+        assert_eq!(c.state, initial);
+        c.body_boundary_delete(0, 2, false).unwrap();
+        assert_eq!(c.state.para(c.active).unwrap().text, "ABCD");
+        assert!(c.undo());
+        assert_eq!(c.state, initial);
+        c.insert_table(1, 1);
+        let with_table = c.state.clone();
+        assert!(c.join_body(0).is_err());
+        assert_eq!(c.state, with_table);
+    }
+    #[test]
+    fn body_enter_paste_soft_break_join_gui_roundtrip() {
+        use eframe::egui::{
+            self, Event, Id, Key, Modifiers, RawInput, Rect, TextEdit,
+            text::{CCursor, CCursorRange},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let split = dir.path().join("split.docx");
+        let joined = dir.path().join("joined.docx");
+        let mut doc = crate::document::Document::new(124, "docx").unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        c.edit_text(c.active, "ABCDEFGHIJKL".into());
+        for (range, f) in [
+            (
+                0..4,
+                Format {
+                    bold: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                4..8,
+                Format {
+                    italic: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                8..12,
+                Format {
+                    underline: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            c.selection = Some(range);
+            c.apply_ribbon(Format::default(), f, false);
+        }
+        c.selection = None;
+        c.select_header();
+        c.edit_text(c.active, "Đầu trang nguyên".into());
+        c.active = Target::Paragraph(0);
+        c.insert_table(1, 1);
+        c.edit_text(Target::Cell(1, 0), "Bảng nguyên".into());
+        c.active = Target::Paragraph(0);
+        let initial = c.state.clone();
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("strong".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let render = |doc: &mut crate::document::Document, events, modifiers| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 1500.),
+                )),
+                events,
+                modifiers,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                crate::view::document(ctx, doc, 0.70, true).unwrap()
+            });
+            assert!(!out.shapes.is_empty());
+        };
+        let focus = |doc: &mut crate::document::Document, block, range: Range<usize>| {
+            render(doc, vec![], Modifiers::NONE);
+            let widget = Id::new(("compose_text", 124u64, Target::Paragraph(block)));
+            let mut state = TextEdit::load_state(&ctx, widget).unwrap();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(range.start),
+                CCursor::new(range.end),
+            )));
+            state.store(&ctx, widget);
+            ctx.memory_mut(|m| m.request_focus(widget));
+            render(doc, vec![], Modifiers::NONE);
+        };
+        let key = |doc: &mut crate::document::Document, key, modifiers| {
+            render(
+                doc,
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                modifiers,
+            );
+            render(doc, vec![], Modifiers::NONE);
+        };
+        focus(&mut doc, 0, 6..6);
+        key(&mut doc, Key::Enter, Modifiers::NONE);
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            c.state.para(Target::Paragraph(0)).unwrap().text,
+            "ABCDEF",
+            "{}",
+            c.body_notice
+        );
+        assert_eq!(c.state.para(Target::Paragraph(1)).unwrap().text, "GHIJKL");
+        assert_eq!(c.active, Target::Paragraph(1));
+        assert!(ctx.memory(|m| m.has_focus(Id::new((
+            "compose_text",
+            124u64,
+            Target::Paragraph(1)
+        )))));
+        render(
+            &mut doc,
+            vec![Event::Paste("Tiếng Việt\r\nMới".into())],
+            Modifiers::NONE,
+        );
+        render(&mut doc, vec![], Modifiers::NONE);
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            c.state.para(Target::Paragraph(1)).unwrap().text,
+            "Tiếng Việt",
+            "{}",
+            c.body_notice
+        );
+        assert_eq!(
+            c.state.para(Target::Paragraph(2)).unwrap().text,
+            "MớiGHIJKL"
+        );
+        key(&mut doc, Key::Enter, Modifiers::SHIFT);
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            c.state.para(Target::Paragraph(2)).unwrap().text,
+            "Mới\nGHIJKL",
+            "{}",
+            c.body_notice
+        );
+        assert_eq!(c.state.blocks.len(), 4);
+        let split_state = c.state.clone();
+        doc.save(&split).unwrap();
+        focus(&mut doc, 2, 0..0);
+        key(&mut doc, Key::Backspace, Modifiers::NONE);
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            c.state.para(Target::Paragraph(1)).unwrap().text,
+            "Tiếng ViệtMới\nGHIJKL"
+        );
+        focus(&mut doc, 0, 6..6);
+        key(&mut doc, Key::Delete, Modifiers::NONE);
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            c.state.para(Target::Paragraph(0)).unwrap().text,
+            "ABCDEFTiếng ViệtMới\nGHIJKL",
+            "{}",
+            c.body_notice
+        );
+        assert_eq!(
+            c.state.para(Target::Cell(1, 0)).unwrap().text,
+            "Bảng nguyên"
+        );
+        let joined_state = c.state.clone();
+        doc.save(&joined).unwrap();
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        for _ in 0..2 {
+            assert!(c.undo());
+        }
+        assert_eq!(c.state, split_state);
+        for _ in 0..3 {
+            assert!(c.undo());
+        }
+        assert_eq!(c.state, initial);
+        for _ in 0..5 {
+            assert!(c.redo());
+        }
+        assert_eq!(c.state, joined_state);
+        for (file, n) in [(&split, 3usize), (&joined, 1)] {
+            let xml = ooxml::read(
+                &mut ZipArchive::new(File::open(file).unwrap()).unwrap(),
+                "word/document.xml",
+            )
+            .unwrap();
+            assert_eq!(xml.matches("<w:p>").count(), n + 1); // one table paragraph
+            assert_eq!(xml.matches("<w:br/>").count(), 1);
+            assert!(!xml.contains("w:type=\"page\""));
+        }
+        let crate::document::Content::Word(w) = crate::document::Document::open(125, &joined)
+            .unwrap()
+            .content
+        else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            "ABCDEFTiếng ViệtMới\nGHIJKL"
+        );
+        assert!(!w.parts[0].paragraphs[0].editable()); // soft break import remains protected
+        let raw = std::fs::read(&joined).unwrap();
+        let mut reopened = crate::document::Document::open(126, &joined).unwrap();
+        let copy = dir.path().join("copy.docx");
+        reopened.save(&copy).unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), raw);
+        if let Some(dest) = std::env::var_os("DT_BODY_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            std::fs::copy(&split, dest.join("split.docx")).unwrap();
+            std::fs::copy(&joined, dest.join("joined.docx")).unwrap();
+        }
+    }
+    #[test]
     fn wrapped_docx_gui_edits_second_page_and_saves_one_paragraph() {
         use eframe::egui::{self, Event, Id, Key, Modifiers, PointerButton, RawInput, Rect};
         let dir = tempfile::tempdir().unwrap();
@@ -2995,7 +3515,123 @@ mod tests {
         if let Some(dest) = std::env::var_os("DT_WRAPPED_SMOKE_DIR") {
             let dest = std::path::PathBuf::from(dest);
             std::fs::copy(&path, dest.join("wrapped.docx")).unwrap();
-            std::fs::write(dest.join("expected.txt"), expected).unwrap();
+            std::fs::write(dest.join("expected.txt"), &expected).unwrap();
+        }
+        // Body editing across the page seam is not a physical paragraph join.
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert!(c.undo() && c.undo());
+        assert_eq!(c.state, old_state);
+        render(&mut doc, RawInput::default());
+        render(&mut doc, RawInput::default());
+        let plan = ctx
+            .data(|d| d.get_temp::<Vec<PreviewPage>>(Id::new(("composer-plan", 31u64))))
+            .unwrap();
+        let seam = plan[1].fragments[&0].start;
+        let focus = |doc: &mut crate::document::Document, start, caret| {
+            render(doc, RawInput::default());
+            let widget = Id::new(("compose_fragment", 31u64, 0usize, start));
+            let mut state = egui::TextEdit::load_state(&ctx, widget).unwrap();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(caret),
+                )));
+            state.store(&ctx, widget);
+            ctx.memory_mut(|m| m.request_focus(widget));
+            render(doc, RawInput::default());
+        };
+        let key = |doc: &mut crate::document::Document, key| {
+            render(
+                doc,
+                RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+            );
+            render(doc, RawInput::default());
+        };
+        let before = boundaries
+            .iter()
+            .copied()
+            .filter(|&i| i < seam)
+            .max()
+            .unwrap_or(0);
+        let after = boundaries
+            .iter()
+            .copied()
+            .filter(|&i| i > seam)
+            .min()
+            .unwrap();
+        focus(&mut doc, seam, 0);
+        key(&mut doc, Key::Backspace);
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.blocks.len(), 1);
+        assert_eq!(
+            c.state.para(Target::Paragraph(0)).unwrap().text,
+            original
+                .chars()
+                .take(before)
+                .chain(original.chars().skip(seam))
+                .collect::<String>(),
+            "{}",
+            c.body_notice
+        );
+        assert!(c.undo());
+        assert_eq!(c.state, old_state);
+        render(&mut doc, RawInput::default());
+        focus(&mut doc, 0, seam);
+        key(&mut doc, Key::Delete);
+        let crate::document::Content::Composer(c) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.blocks.len(), 1);
+        assert_eq!(
+            c.state.para(Target::Paragraph(0)).unwrap().text,
+            original
+                .chars()
+                .take(seam)
+                .chain(original.chars().skip(after))
+                .collect::<String>()
+        );
+        assert!(c.undo());
+        assert_eq!(c.state, old_state);
+        render(&mut doc, RawInput::default());
+        focus(&mut doc, seam, 0);
+        key(&mut doc, Key::Enter);
+        let crate::document::Content::Composer(c) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(c.state.blocks.len(), 2, "{}", c.body_notice);
+        assert_eq!(
+            c.state.para(Target::Paragraph(0)).unwrap().text,
+            original.chars().take(seam).collect::<String>()
+        );
+        assert_eq!(
+            c.state.para(Target::Paragraph(1)).unwrap().text,
+            original.chars().skip(seam).collect::<String>()
+        );
+        assert!(c.state.para(Target::Paragraph(0)).unwrap().style_at(0).bold);
+        assert!(
+            c.state
+                .para(Target::Paragraph(1))
+                .unwrap()
+                .style_at(len - seam - 1)
+                .italic
+        );
+        assert_eq!(c.active, Target::Paragraph(1));
+        if let Some(dest) = std::env::var_os("DT_WRAPPED_SMOKE_DIR") {
+            let dest = std::path::PathBuf::from(dest);
+            doc.save(&dest.join("wrapped_split.docx")).unwrap();
         }
     }
     #[test]

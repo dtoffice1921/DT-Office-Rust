@@ -182,6 +182,13 @@ DT_WRAPPED_SMOKE_DIR="$work/wrapped" cargo +stable test --locked --manifest-path
 python3 packaging/wrapped-docx-check.py "$work/wrapped"
 run_case wrapped_docx_saved "$work/wrapped/wrapped.docx"
 run_case wrapped_docx_composer --wrapped-docx-preview
+mkdir -p "$work/composer-body"
+DT_BODY_SMOKE_DIR="$work/composer-body" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace composer::tests::body_enter_paste_soft_break_join_gui_roundtrip -- --nocapture
+python3 packaging/composer-body-check.py "$work/composer-body" "$work/wrapped"
+run_case composer_body_editor --body-docx-preview
+run_case composer_body_split "$work/composer-body/split.docx"
+run_case composer_body_joined "$work/composer-body/joined.docx"
+run_case composer_wrapped_split "$work/wrapped/wrapped_split.docx"
 mkdir -p "$work/imported-paragraph"
 DT_IMPORTED_SMOKE_DIR="$work/imported-paragraph" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::imported_continuous_gui_cross_run_save_copy_and_reopen -- --nocapture
 python3 packaging/imported-paragraph-check.py "$work/imported-paragraph"
