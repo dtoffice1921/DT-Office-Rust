@@ -182,3 +182,8 @@ DT_WRAPPED_SMOKE_DIR="$work/wrapped" cargo +stable test --locked --manifest-path
 python3 packaging/wrapped-docx-check.py "$work/wrapped"
 run_case wrapped_docx_saved "$work/wrapped/wrapped.docx"
 run_case wrapped_docx_composer --wrapped-docx-preview
+mkdir -p "$work/imported-paragraph"
+DT_IMPORTED_SMOKE_DIR="$work/imported-paragraph" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::imported_continuous_gui_cross_run_save_copy_and_reopen -- --nocapture
+python3 packaging/imported-paragraph-check.py "$work/imported-paragraph"
+run_case imported_paragraph_before "$work/imported-paragraph/source.docx"
+run_case imported_paragraph_after "$work/imported-paragraph/edited.docx"

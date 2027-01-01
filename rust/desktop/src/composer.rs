@@ -977,7 +977,7 @@ impl State {
                 // Verify full coverage; malformed/overlarge measured layouts
                 // fall back to the intact, unsplit editor rather than lose text.
                 let len = p.text.chars().count();
-                const PAD: f32 = 12.;
+                const PAD: f32 = 24.;
                 let total = rows.iter().map(|r| r.height).sum::<f32>() + PAD;
                 if rows.len() > 1
                     && rows.len() <= 20_000
@@ -2658,7 +2658,7 @@ mod tests {
         ];
         let pages = c
             .state
-            .preview_pages_with_lines(&[50., 0., 12., 0., 12.], &lines, |_| 35.);
+            .preview_pages_with_lines(&[50., 0., 12., 0., 12.], &lines, |_| 47.);
         assert_eq!(
             pages.iter().map(|p| p.number).collect::<Vec<_>>(),
             vec![7, 8, 9, 10, 11]
@@ -2686,7 +2686,7 @@ mod tests {
         ]];
         let plan = c
             .state
-            .preview_pages_with_lines(&[50., 0., 12., 0., 12.], &wrong, |_| 35.);
+            .preview_pages_with_lines(&[50., 0., 12., 0., 12.], &wrong, |_| 47.);
         assert_eq!(plan[0].blocks, vec![0]);
         assert!(plan[0].fragments.is_empty());
         let mut hard = Composer::default();
@@ -2713,7 +2713,7 @@ mod tests {
                 newline: false,
             },
         ]];
-        let hard_pages = hard.state.preview_pages_with_lines(&[40.], &rows, |_| 35.);
+        let hard_pages = hard.state.preview_pages_with_lines(&[40.], &rows, |_| 47.);
         let p = hard.state.para(hard.active).unwrap();
         let joined = hard_pages
             .iter()
@@ -2820,11 +2820,30 @@ mod tests {
         c.selection = None;
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
-        fonts.families.insert(
-            egui::FontFamily::Name("strong".into()),
-            fonts.families[&egui::FontFamily::Proportional].clone(),
+        fonts.font_data.insert(
+            "text".into(),
+            egui::FontData::from_static(include_bytes!("../assets/OpenSans-Regular.ttf")).into(),
         );
+        fonts.font_data.insert(
+            "bold".into(),
+            egui::FontData::from_static(include_bytes!("../assets/OpenSans-Semibold.ttf")).into(),
+        );
+        fonts
+            .families
+            .get_mut(&egui::FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "text".into());
+        let mut bold = fonts.families[&egui::FontFamily::Proportional].clone();
+        bold.insert(0, "bold".into());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("strong".into()), bold);
         ctx.set_fonts(fonts);
+        ctx.style_mut(|s| {
+            s.spacing.button_padding = egui::vec2(11., 6.);
+            s.spacing.interact_size.y = 28.;
+        });
+
         let render = |doc: &mut crate::document::Document, mut input: RawInput| {
             input.screen_rect = Some(Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -2841,6 +2860,13 @@ mod tests {
             .data(|d| d.get_temp::<Vec<PreviewPage>>(Id::new(("composer-plan", 31u64))))
             .unwrap();
         assert!(plan.len() >= 3, "{} pages", plan.len());
+        for page in 0..2 {
+            let extra = ctx
+                .data(|d| d.get_temp::<f32>(Id::new(("page-overflow", 31u64, page))))
+                .unwrap();
+            assert!(extra <= 1., "visual page {page} overflow {extra}");
+        }
+
         let ranges: Vec<_> = plan.iter().map(|p| p.fragments[&0].clone()).collect();
         assert_eq!(ranges[0].start, 0);
         assert_eq!(ranges.last().unwrap().end, len);

@@ -391,8 +391,8 @@ pub fn document(ctx: &Context, d: &mut Document, zoom: f32, sidebar: bool) -> Re
     Ok(())
 }
 
-// Each field maps to one original Word text node, not to a flattened line.
-// This avoids moving content across cells, paragraphs or formatting runs.
+// Continuous paragraph text edits map back to independent original text nodes.
+// Complex paragraphs remain locked, and original run-level editing is available.
 fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32, dirty: &mut bool) {
     const PER_PAGE: usize = 30;
     TopBottomPanel::top("word_safe_tools").show(ctx,|ui|{
@@ -413,7 +413,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
     });
     CentralPanel::default().show(ctx, |ui| {
         ui.heading("Docs · Chỉnh sửa bảo toàn tệp gốc");
-        ui.weak("Tách đoạn chữ theo định dạng gốc; giữ nguyên bảng, ảnh, công thức, ngắt phần. Chưa phải chế độ bố cục Word; tạo tài liệu mới để dùng thanh định dạng.");
+        ui.weak("Sửa liên tục trong đoạn; giữ nguyên các run định dạng, bảng, ảnh, công thức và ngắt phần. Hiển thị kiểu chữ trực tiếp gần đúng; chưa phải bố cục Word.");
         if let Some(reason) = &word.locked_reason {ui.colored_label(Color32::from_rgb(190, 110, 30), reason);}
         ui.horizontal_wrapped(|ui|{
             for (i,part) in word.parts.iter().enumerate(){
@@ -433,6 +433,8 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                 });
             }
             if !word.parts[part_index].sections.is_empty(){ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy");}
+            ui.toggle_value(&mut word.show_runs,"Mảnh chữ gốc").on_hover_text("Sửa riêng từng thẻ chữ khi cần kiểm soát định dạng tại ranh giới.");
+
         });
         if word.show_sections {
             let mut jump=None;
@@ -502,6 +504,8 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                             if has_page_break{ui.label("Ngắt trang thủ công · giữ nguyên");}
                             if has_picture{ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");}
                             if has_equation {ui.label("Công thức Equation · giữ nguyên");if !tokens.is_empty(){ui.weak(format!("Ký hiệu gốc (không phải bố cục): {tokens}"));}}
+                        }else if !word.show_runs&&word.parts[part_index].paragraphs[idx].continuous_editable(){
+                            word_paragraph_editor(ui,word,id,part_index,idx,zoom,false,dirty);
                         }else{
                             if runs>1{ui.label(RichText::new(plain).size(15.*zoom));ui.weak("Các mảnh chữ/định dạng gốc:");}
                             for n in 0..runs{
@@ -559,7 +563,7 @@ fn word_table_view(
             word.table_page += 1;
         }
     });
-    ui.weak("Lưới ô gốc, sửa từng mảnh chữ. Gộp dọc được đánh dấu; bảng lồng mở riêng. Không đổi cấu trúc bảng.");
+    ui.weak("Lưới ô gốc, sửa đoạn liên tục hoặc mảnh chữ. Gộp dọc được đánh dấu; bảng lồng mở riêng. Không đổi cấu trúc bảng.");
     let start = word.table_page * ROWS;
     let end = (start + ROWS).min(rows);
     let widths = word.parts[part].tables[table].widths.clone();
@@ -659,6 +663,129 @@ fn word_table_view(
             }
         });
 }
+fn word_paragraph_editor(
+    ui: &mut Ui,
+    word: &mut crate::word::WordDoc,
+    id: u64,
+    part: usize,
+    idx: usize,
+    zoom: f32,
+    grid: bool,
+    dirty: &mut bool,
+) {
+    let p = &word.parts[part].paragraphs[idx];
+    let widget = Id::new(("word-paragraph", id, part, idx, grid));
+    let previous =
+        TextEdit::load_state(ui.ctx(), widget).and_then(|state| state.cursor.char_range());
+    let selection = if ui.memory(|m| m.has_focus(widget)) {
+        previous.map(|r| {
+            let a = r.primary.index;
+            let b = r.secondary.index;
+            a.min(b)..a.max(b)
+        })
+    } else {
+        None
+    };
+    let original = p.plain();
+    let mut text = original.clone();
+    let mut layouter = |ui: &Ui, value: &str, width: f32| {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = width;
+        let preview = if value == original {
+            None
+        } else {
+            p.proposed_texts(value, selection.clone(), None).ok()
+        };
+        if value != original && preview.is_none() {
+            job.append(
+                value,
+                0.,
+                TextFormat {
+                    font_id: FontId::proportional(16. * zoom),
+                    color: Color32::BLACK,
+                    ..Default::default()
+                },
+            );
+        } else {
+            for (n, run) in p.runs.iter().enumerate() {
+                let st = run.style;
+                let size = st.half_points.map_or(16., |v| v as f32 * 2. / 3.) * zoom;
+                let color = st
+                    .color
+                    .map_or(Color32::BLACK, |[r, g, b]| Color32::from_rgb(r, g, b));
+                let strong = st.bold
+                    && ui.fonts(|f| f.families().contains(&FontFamily::Name("strong".into())));
+                let format = TextFormat {
+                    font_id: if strong {
+                        font(size)
+                    } else {
+                        FontId::proportional(size)
+                    },
+                    color,
+                    italics: st.italic,
+                    underline: if st.underline {
+                        Stroke::new(1.0_f32, color)
+                    } else {
+                        Stroke::NONE
+                    },
+                    ..Default::default()
+                };
+                let segment = preview
+                    .as_ref()
+                    .map_or(run.text.as_str(), |runs| runs[n].as_str());
+                job.append(segment, 0., format);
+            }
+        }
+        ui.fonts(|fonts| fonts.layout_job(job))
+    };
+    let width = ui.available_width().max(40.);
+    let response = ui
+        .scope(|ui| {
+            ui.visuals_mut().extreme_bg_color = Color32::WHITE;
+            TextEdit::multiline(&mut text)
+                .id(widget)
+                .desired_rows(1)
+                .desired_width(width)
+                .return_key(None::<KeyboardShortcut>)
+                .font(FontId::proportional(16. * zoom))
+                .text_color(Color32::BLACK)
+                .layouter(&mut layouter)
+                .show(ui)
+        })
+        .inner;
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            Id::new(("word-paragraph-rect", id, part, idx, grid)),
+            response.response.rect,
+        );
+        if grid {
+            d.insert_temp(Id::new(("grid-test", id, part, idx, 0usize)), widget);
+        }
+    });
+    if response.response.changed() {
+        match word.edit_paragraph(
+            part,
+            idx,
+            text,
+            selection,
+            response.cursor_range.map(|r| r.primary.ccursor.index),
+        ) {
+            Ok(changed) => {
+                *dirty |= changed;
+                if changed {
+                    word.tool_notice.clear();
+                }
+            }
+            Err(e) => {
+                word.tool_notice = e;
+                let mut state = response.state;
+                state.cursor.set_char_range(previous);
+                state.store(ui.ctx(), widget);
+            }
+        }
+    }
+}
 fn word_cell_paragraph(
     ui: &mut Ui,
     word: &mut crate::word::WordDoc,
@@ -684,6 +811,10 @@ fn word_cell_paragraph(
             }
         }
         ui.weak("Chỉ đọc · giữ nguyên");
+        return;
+    }
+    if !word.show_runs && p.continuous_editable() {
+        word_paragraph_editor(ui, word, id, part, idx, zoom, true, dirty);
         return;
     }
     let runs = p.runs.len();
@@ -1002,6 +1133,8 @@ fn composer_view(
                                         }
                                     }
                                     let used=ui.cursor().min.y-body_top;
+                                    #[cfg(test)]
+                                    ctx.data_mut(|d|d.insert_temp(Id::new(("page-overflow",id,page_no)),used-body_h));
                                     if used>body_h+1.{ui.weak("Khối vượt vùng nội dung; không cắt mất khi xem.");}
                                     ui.add_space((body_h-used).max(0.));
                                     let footer=doc.state.page_hf(page,false);
@@ -1453,7 +1586,7 @@ fn composer_lines(
     if p.text.is_empty() {
         return vec![];
     }
-    let galley = composer_galley(ui, p, width.max(42.) - 6., zoom);
+    let galley = composer_galley(ui, p, width.max(42.) - 8., zoom);
     if galley.rows.len() > 20_000 {
         return vec![];
     }
@@ -1463,9 +1596,13 @@ fn composer_lines(
     let mut lines = vec![];
     let mut end = 0;
     let mut height = 0.;
+    let mut previous_bottom = 0.0_f32;
     for row in &galley.rows {
         end += row.char_count_including_newline();
-        height += row.rect.height().max(1.);
+        height += (row.max_y() - previous_bottom)
+            .max(row.rect.height())
+            .max(1.);
+        previous_bottom = row.max_y();
         while boundary < end {
             let Some(cluster) = graphemes.next() else {
                 return vec![];
