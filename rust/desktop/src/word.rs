@@ -6810,6 +6810,29 @@ impl WordDoc {
         }
         Ok(count)
     }
+    // Called only on the reopened, verified current DOCX snapshot for PDF.
+    pub fn print_story_xml(&self, part: usize) -> Result<&str> {
+        self.parts
+            .get(part)
+            .map(|p| p.original.as_str())
+            .ok_or("Thiếu phần Word".into())
+    }
+    pub fn print_aux_xml(&self, leaf: &str, fallback: &str) -> Result<Option<String>> {
+        let mut zip = ZipArchive::new(Cursor::new(&self.bytes)).map_err(err)?;
+        let names = zip
+            .file_names()
+            .map(|n| n.map(|s| s.into_owned()))
+            .collect::<std::result::Result<HashSet<_>, _>>()
+            .map_err(err)?;
+        let relationship = if names.contains(REL) {
+            Some(xml(&mut zip, REL)?)
+        } else {
+            None
+        };
+        styles::relationship_part(relationship.as_deref(), leaf, &names, fallback)?
+            .map(|p| xml(&mut zip, &p))
+            .transpose()
+    }
     pub fn has_complex_embedded_content(&self) -> bool {
         self.parts.iter().any(|part| {
             part.paragraphs

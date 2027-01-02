@@ -273,7 +273,7 @@ pub(super) fn attach_hints(source: &str, paragraphs: &mut [Paragraph]) {
         }
     }
 }
-fn relationship_part(
+pub(super) fn relationship_part(
     rel: Option<&str>,
     kind: &str,
     names: &HashSet<String>,

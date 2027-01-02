@@ -12,6 +12,7 @@ mod view;
 mod word;
 mod word_fonts;
 mod word_layout;
+mod word_pdf;
 mod xlsx_preserve;
 use document::{Content, Document};
 use eframe::egui::{self, *};
@@ -415,6 +416,8 @@ impl Office {
                         w.find_next();
                     }
                 }
+            } else if path == "--word-print-preview" {
+                o.preview_word_pdf();
             } else if path == "--word-paper-inline-view" {
                 o.zoom = 0.85;
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
@@ -849,6 +852,27 @@ impl Office {
             self.save_to(p)
         }
     }
+    fn preview_word_pdf(&mut self) {
+        let Some(i) = self.current else { return };
+        if self.docs[i].ext != "docx" {
+            return;
+        }
+        let title = self.docs[i].title.clone();
+        match self.docs[i].pdf_bytes() {
+            Ok(bytes) => {
+                self.serial += 1;
+                match Document::pdf_preview(self.serial, &title, bytes) {
+                    Ok(d) => {
+                        self.docs.push(d);
+                        self.current = Some(self.docs.len() - 1);
+                        self.notice="Bản xem trước PDF là snapshot độc lập; dùng Open Sans thay phông Word. Lưu PDF giữ đúng các trang này.".into();
+                    }
+                    Err(e) => self.notice = e,
+                }
+            }
+            Err(e) => self.notice = e,
+        }
+    }
     fn export_pdf(&mut self) {
         let Some(i) = self.current else { return };
         let doc = &self.docs[i];
@@ -856,7 +880,7 @@ impl Office {
             self.notice = error.into();
             return;
         }
-        if doc.ext == "pdf" {
+        if doc.ext == "pdf" && doc.path.is_some() {
             return;
         }
         let stem = doc
@@ -874,7 +898,7 @@ impl Office {
     fn export_pdf_to(&mut self, p: PathBuf) {
         if let Some(i) = self.current {
             match self.docs[i].export_pdf(&p) {
-                Ok(()) => self.notice = "Đã xuất PDF nội dung; tài liệu gốc không thay đổi".into(),
+                Ok(()) => self.notice = if self.docs[i].ext=="docx" {"Đã xuất PDF bố cục thử nghiệm (Open Sans thay phông); kiểm tra trước khi in. DOCX không thay đổi."} else {"Đã xuất PDF; tài liệu gốc không thay đổi"}.into(),
                 Err(e) => self.notice = e,
             }
         }
@@ -1219,11 +1243,21 @@ impl Office {
                                 if self.docs[i].can_undo_whole_paste()&&ui.button("Hoàn tác dán DOCX").clicked(){self.undo_or_redo_whole(ctx,false);}
                                 if self.docs[i].can_redo_whole_paste()&&ui.button("Làm lại dán DOCX").clicked(){self.undo_or_redo_whole(ctx,true);}
                             }
+                            if ext=="docx" {
+                                let preview=ui.button("Xem PDF")
+                                    .on_hover_text("Dựng PDF theo khổ giấy, section, chữ và đầu/chân hỗ trợ; Open Sans thay phông, dạng ngoài phạm vi sẽ báo lỗi.");
+                                #[cfg(test)]
+                                ctx.data_mut(|d|d.insert_temp(egui::Id::new("word-pdf-preview-button"),preview.rect));
+                                if preview.clicked(){self.preview_word_pdf();}
+                            }
                             if ui.button("Xuất PDF…")
-                                .on_hover_text("Xuất nội dung dạng chữ/bảng cơ bản; chưa giữ bố cục, hình ảnh và biểu đồ Office")
+                                .on_hover_text(if ext=="docx"{"PDF bố cục thử nghiệm; dùng Open Sans, kiểm tra bản xem trước trước khi in."}else{"Xuất nội dung dạng chữ/bảng cơ bản; chưa giữ bố cục, hình ảnh và biểu đồ Office"})
                                 .clicked() {
                                 self.export_pdf()
                             }
+                        } else if self.docs[i].path.is_none() {
+                            ui.weak("Xem trước PDF · snapshot độc lập (Open Sans)");
+                            if ui.button("Lưu PDF này…").clicked(){self.export_pdf();}
                         } else {
                             ui.weak("PDF chỉ đọc");
                         }
@@ -1341,7 +1375,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α43");
+                        ui.weak("DT Office   /   Rust 2.0 α44");
                     });
                 });
             });
@@ -1507,6 +1541,73 @@ mod whole_clipboard_tests {
     use super::*;
     use std::fs;
     const EXAM: &[u8] = include_bytes!("../tests/data/exam-synthetic.docx");
+    #[test]
+    fn word_pdf_preview_toolbar_opens_independent_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("word.docx");
+        fs::write(&path, include_bytes!("../tests/data/word-print.docx")).unwrap();
+        let mut app = mock_app(Document::open(440, &path).unwrap(), dir.path());
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(
+            FontFamily::Name("strong".into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let render = |app: &mut Office, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400., 850.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.chrome(ctx),
+            );
+        };
+        render(&mut app, vec![]);
+        let pos = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("word-pdf-preview-button")))
+            .unwrap()
+            .center();
+        render(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &mut app,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.docs.len(), 2, "{}", app.notice);
+        assert_eq!(app.current, Some(1));
+        assert!(app.docs[1].path.is_none() && app.docs[1].ext == "pdf");
+        let Content::Pdf(pdf) = &app.docs[1].content else {
+            panic!()
+        };
+        let expected = pdf.bytes().to_vec();
+        app.export_pdf();
+        assert!(app.picker.is_some() && app.exporting_pdf);
+        let out = dir.path().join("preview.pdf");
+        app.export_pdf_to(out.clone());
+        assert_eq!(fs::read(out).unwrap(), expected);
+        assert_eq!(
+            app.docs[0].path.as_ref(),
+            Some(&path.canonicalize().unwrap())
+        );
+        assert!(!app.docs[0].dirty);
+    }
     fn mock_app(doc: Document, dir: &std::path::Path) -> Office {
         Office {
             docs: vec![doc],

@@ -378,6 +378,38 @@ impl Document {
             self.whole_paste = None;
         }
     }
+    pub fn pdf_preview(id: u64, source_title: &str, bytes: Vec<u8>) -> Result<Self> {
+        let name = source_title
+            .rsplit_once('.')
+            .map_or(source_title, |(stem, _)| stem);
+        Ok(Self {
+            id,
+            path: None,
+            ext: "pdf".into(),
+            title: format!("{name} - xem trước.pdf"),
+            dirty: false,
+            content: Content::Pdf(Box::new(PdfView::new(bytes)?)),
+            stamp: None,
+            copy_only: true,
+            whole_paste: None,
+        })
+    }
+    pub fn pdf_bytes(&mut self) -> Result<Vec<u8>> {
+        if self.ext == "docx" {
+            if let Some(error) = self.pdf_export_limitation() {
+                return Err(error.into());
+            }
+            let snapshot = self.serialize_docx_snapshot()?;
+            let opened = WordDoc::open(snapshot)?;
+            return crate::word_pdf::document(&opened);
+        }
+        match &mut self.content {
+            Content::Text { pages, .. } => pdf_export::text_pdf(pages, self.ext == "pptx"),
+            Content::Grid(grid) => pdf_export::grid_pdf(grid),
+            Content::Pdf(view) if self.path.is_none() => Ok(view.bytes().to_vec()),
+            _ => Err("Tài liệu PDF ở chế độ chỉ đọc".into()),
+        }
+    }
     pub fn pdf_export_limitation(&self) -> Option<&'static str> {
         matches!(&self.content,Content::Word(w) if w.has_complex_embedded_content())
             .then_some("Chưa thể xuất PDF đầy đủ DOCX có hình/vẽ, hộp văn bản hoặc Equation. Hãy lưu DOCX và dùng trình in tương thích; không tạo PDF thiếu nội dung.")
@@ -392,13 +424,7 @@ impl Document {
         if let Some(error) = self.pdf_export_limitation() {
             return Err(error.into());
         }
-        let bytes = match &mut self.content {
-            Content::Text { pages, .. } => pdf_export::text_pdf(pages, self.ext == "pptx")?,
-            Content::Word(word) => pdf_export::text_pdf(&[word.body_text()], false)?,
-            Content::Composer(doc) => pdf_export::text_pdf(&[doc.body_text()], false)?,
-            Content::Grid(grid) => pdf_export::grid_pdf(grid)?,
-            Content::Pdf(_) => return Err("Tài liệu PDF ở chế độ chỉ đọc".into()),
-        };
+        let bytes = self.pdf_bytes()?;
         let dir = path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())

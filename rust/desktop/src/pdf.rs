@@ -80,6 +80,10 @@ impl PdfView {
         })
     }
 
+    pub fn bytes(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
     fn request(&mut self, ctx: &Context) {
         if self.pending.is_some() {
             return;

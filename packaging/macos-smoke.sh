@@ -191,6 +191,13 @@ DT_WORD_MATH_SMOKE_DIR="$work/math" cargo +stable test --locked --manifest-path 
 python3 packaging/imported-math-check.py "$work/math/math-edited.docx"
 run_case math_paper "$work/math/math-edited.docx" --word-paper-inline-view
 run_case math_header "$work/math/math-edited.docx" --word-hf-last-header-view
+mkdir -p "$work/print"
+DT_WORD_PRINT_SMOKE_DIR="$work/print" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word_pdf -- --nocapture
+cmp rust/desktop/tests/data/word-print.docx "$work/print/word-after-undo.docx"
+swift packaging/word-print-check.swift "$work/print/word-print.pdf"
+run_case word_print_pdf "$work/print/word-print.pdf"
+run_case word_print_preview rust/desktop/tests/data/word-print.docx --word-print-preview
+
 
 
 python3 packaging/docx-smoke.py create "$work/sample.docx"
