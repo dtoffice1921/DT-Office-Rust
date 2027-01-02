@@ -116,6 +116,10 @@ run_case home
 export DT_PDF_TRACE=1
 run_case pdf "$work/sample.pdf"
 swift packaging/pdf-window-check.swift "$report/pdf.png"
+cp rust/desktop/tests/data/pdf-dense-tiles.pdf "$work/dense.pdf"
+run_case pdf_dense "$work/dense.pdf"
+grep -E '^PDF surface: tiles=[1-9][0-9]* edge=512' "$report/pdf_dense.log"
+swift packaging/pdf-window-check.swift "$report/pdf_dense.png" dense
 mkdir -p "$work/print"
 DT_WORD_PRINT_SMOKE_DIR="$work/print" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word_pdf -- --nocapture
 cmp rust/desktop/tests/data/word-print.docx "$work/print/word-after-undo.docx"

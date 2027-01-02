@@ -1,5 +1,5 @@
 //! Read-only PDF rendering. Parsing and rasterisation run off the egui thread;
-//! only a single raster/texture is kept per open PDF.
+//! only one bounded page surface is kept; inactive tabs retain PDF bytes.
 use eframe::egui::*;
 use hayro::{
     PixmapSettings, RenderCache, RenderSettings, hayro_interpret::InterpreterSettings,
@@ -69,13 +69,29 @@ fn raster(data: Arc<Vec<u8>>, index: usize) -> Result<Raster, String> {
             .iter()
             .filter(|p| p.r() < 110 && p.g() < 110 && p.b() < 110)
             .count();
+        let mut bbox = [size[0], size[1], 0, 0];
+        let mut top_dark = 0;
+        for (i, p) in image.pixels.iter().enumerate() {
+            if p.r() < 110 && p.g() < 110 && p.b() < 110 {
+                let (x, y) = (i % size[0], i / size[0]);
+                bbox[0] = bbox[0].min(x);
+                bbox[1] = bbox[1].min(y);
+                bbox[2] = bbox[2].max(x);
+                bbox[3] = bbox[3].max(y);
+                if y < size[1] / 3 {
+                    top_dark += 1;
+                }
+            }
+        }
         eprintln!(
-            "PDF raster: page={} size={:?} pixels={} white={} dark={}",
+            "PDF raster: page={} size={:?} pixels={} white={} dark={} top_third_dark={} dark_bbox={:?}",
             index + 1,
             size,
             image.pixels.len(),
             white,
-            dark
+            dark,
+            top_dark,
+            bbox
         );
     }
     Ok(Raster {
@@ -84,14 +100,189 @@ fn raster(data: Arc<Vec<u8>>, index: usize) -> Result<Raster, String> {
     })
 }
 
+// A macOS GL runner painted the page background but not the single large
+// texture, despite valid CPU pixels and visible geometry. Sparse pages use
+// the same actual raster pixels as compact solid-color spans, avoiding the
+// page texture altogether; dense pages use bounded power-of-two tiles.
+const MAX_SPANS: usize = 32_768;
+const TILE_EDGE: usize = 512;
+const TILE_CONTENT: usize = TILE_EDGE - 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelSpan {
+    x: usize,
+    y: usize,
+    len: usize,
+    color: Color32,
+}
+
+fn sparse_spans(image: &ColorImage) -> Option<Vec<PixelSpan>> {
+    let [w, h] = image.size;
+    let mut spans = Vec::new();
+    for y in 0..h {
+        let row = &image.pixels[y * w..(y + 1) * w];
+        let mut x = 0;
+        while x < w {
+            let color = row[x];
+            let start = x;
+            x += 1;
+            while x < w && row[x] == color {
+                x += 1;
+            }
+            if color != Color32::WHITE {
+                if spans.len() == MAX_SPANS {
+                    return None;
+                }
+                spans.push(PixelSpan {
+                    x: start,
+                    y,
+                    len: x - start,
+                    color,
+                });
+            }
+        }
+    }
+    Some(spans)
+}
+
+struct PageTile {
+    origin: [usize; 2],
+    size: [usize; 2],
+    texture: TextureHandle,
+}
+
+enum PagePixels {
+    Sparse(Vec<PixelSpan>),
+    Tiles(Vec<PageTile>),
+}
+
+struct PageSurface {
+    size: [usize; 2],
+    pixels: PagePixels,
+}
+
+impl PageSurface {
+    fn new(ctx: &Context, image: ColorImage) -> Self {
+        let size = image.size;
+        if let Some(spans) = sparse_spans(&image) {
+            if std::env::var_os("DT_PDF_TRACE").is_some() {
+                eprintln!("PDF surface: sparse spans={}", spans.len());
+            }
+            return Self {
+                size,
+                pixels: PagePixels::Sparse(spans),
+            };
+        }
+        let mut tiles = Vec::new();
+        for y in (0..size[1]).step_by(TILE_CONTENT) {
+            for x in (0..size[0]).step_by(TILE_CONTENT) {
+                let extent = [
+                    (size[0] - x).min(TILE_CONTENT),
+                    (size[1] - y).min(TILE_CONTENT),
+                ];
+                if (y..y + extent[1]).all(|row| {
+                    image.pixels[row * size[0] + x..row * size[0] + x + extent[0]]
+                        .iter()
+                        .all(|&p| p == Color32::WHITE)
+                }) {
+                    continue;
+                }
+                let tile = tile_image(&image, [x, y], extent);
+                let texture = ctx.load_texture("PDF tile", tile, TextureOptions::LINEAR);
+                tiles.push(PageTile {
+                    origin: [x, y],
+                    size: extent,
+                    texture,
+                });
+            }
+        }
+        if std::env::var_os("DT_PDF_TRACE").is_some() {
+            eprintln!("PDF surface: tiles={} edge={TILE_EDGE}", tiles.len());
+        }
+        Self {
+            size,
+            pixels: PagePixels::Tiles(tiles),
+        }
+    }
+
+    fn size_vec2(&self) -> Vec2 {
+        vec2(self.size[0] as f32, self.size[1] as f32)
+    }
+
+    fn paint(&self, painter: &Painter, page: Rect) -> usize {
+        painter.rect_filled(page, 0., Color32::WHITE);
+        let scale = page.width() / self.size[0] as f32;
+        let clip = page.intersect(painter.clip_rect());
+        let rect = |x: usize, y: usize, w: usize, h: usize| {
+            Rect::from_min_max(
+                pos2(page.min.x + x as f32 * scale, page.min.y + y as f32 * scale),
+                pos2(
+                    page.min.x + (x + w) as f32 * scale,
+                    page.min.y + (y + h) as f32 * scale,
+                ),
+            )
+        };
+        match &self.pixels {
+            PagePixels::Sparse(spans) => {
+                let mut mesh = eframe::egui::epaint::Mesh::default();
+                let mut count = 0;
+                for span in spans {
+                    let r = rect(span.x, span.y, span.len, 1);
+                    if r.intersects(clip) {
+                        mesh.add_colored_rect(r, span.color);
+                        count += 1;
+                    }
+                }
+                if !mesh.indices.is_empty() {
+                    painter.add(Shape::mesh(mesh));
+                }
+                count
+            }
+            PagePixels::Tiles(tiles) => {
+                let mut count = 0;
+                for tile in tiles {
+                    let r = rect(tile.origin[0], tile.origin[1], tile.size[0], tile.size[1]);
+                    if r.intersects(clip) {
+                        let uv = Rect::from_min_max(
+                            pos2(1. / TILE_EDGE as f32, 1. / TILE_EDGE as f32),
+                            pos2(
+                                (tile.size[0] + 1) as f32 / TILE_EDGE as f32,
+                                (tile.size[1] + 1) as f32 / TILE_EDGE as f32,
+                            ),
+                        );
+                        painter.image(tile.texture.id(), r, uv, Color32::WHITE);
+                        count += 1;
+                    }
+                }
+                count
+            }
+        }
+    }
+}
+
+// Include one source-pixel gutter around each tile. Replicate page edges,
+// not white padding, so linear filtering cannot introduce grid seams.
+fn tile_image(image: &ColorImage, origin: [usize; 2], extent: [usize; 2]) -> ColorImage {
+    let [w, h] = image.size;
+    let mut tile = ColorImage::new([TILE_EDGE, TILE_EDGE], Color32::WHITE);
+    for y in 0..extent[1] + 2 {
+        let sy = (origin[1] + y).saturating_sub(1).min(h - 1);
+        for x in 0..extent[0] + 2 {
+            let sx = (origin[0] + x).saturating_sub(1).min(w - 1);
+            tile.pixels[y * TILE_EDGE + x] = image.pixels[sy * w + sx];
+        }
+    }
+    tile
+}
+
 pub struct PdfView {
     data: Arc<Vec<u8>>,
     index: usize,
     total: Option<usize>,
-    texture: Option<TextureHandle>,
+    surface: Option<PageSurface>,
     pending: Option<mpsc::Receiver<Result<Raster, String>>>,
     error: Option<String>,
-    // After uploading a new GPU texture, settle layout and presentation across
+    // After preparing a new page surface, settle layout and presentation across
     // a bounded period even if no mouse or keyboard event wakes the window.
     settle_until: Option<Instant>,
 }
@@ -108,7 +299,7 @@ impl PdfView {
             data: Arc::new(bytes),
             index: 0,
             total: None,
-            texture: None,
+            surface: None,
             pending: None,
             error: None,
             settle_until: None,
@@ -123,7 +314,7 @@ impl PdfView {
         if self.pending.is_some() {
             return;
         }
-        self.texture = None;
+        self.surface = None;
         self.settle_until = None;
         self.error = None;
         let data = Arc::clone(&self.data);
@@ -154,8 +345,7 @@ impl PdfView {
                 match result {
                     Ok(r) => {
                         self.total = Some(r.total);
-                        self.texture =
-                            Some(ctx.load_texture("PDF page", r.image, TextureOptions::LINEAR));
+                        self.surface = Some(PageSurface::new(ctx, r.image));
                         self.settle_until = Some(Instant::now() + Duration::from_millis(360));
                     }
                     Err(e) => self.error = Some(e),
@@ -171,7 +361,7 @@ impl PdfView {
 
     // Inactive tabs retain the PDF bytes and page number, not the raster.
     pub fn release_inactive(&mut self) {
-        self.texture = None;
+        self.surface = None;
         self.settle_until = None;
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
@@ -200,7 +390,7 @@ impl PdfView {
                 self.settle_until = None;
             }
         }
-        if self.texture.is_none() && self.pending.is_none() && self.error.is_none() {
+        if self.surface.is_none() && self.pending.is_none() && self.error.is_none() {
             self.request(ctx);
         }
         CentralPanel::default().show(ctx, |ui| {
@@ -239,8 +429,8 @@ impl PdfView {
                 ui.weak("Chỉ đọc • dựng ảnh trang");
             });
             ui.separator();
-            if let Some(texture) = &self.texture {
-                let original = texture.size_vec2();
+            if let Some(surface) = &self.surface {
+                let original = surface.size_vec2();
                 // Allocate a finite scroll canvas and paint an exact page rect.
                 // Do not let an Image widget/centered auto layout resolve size
                 // against the potentially unbounded horizontal scroll content.
@@ -266,12 +456,10 @@ impl PdfView {
                             page_size,
                         );
                         let painter = ui.painter();
-                        painter.rect_filled(page, 0., Color32::WHITE);
-                        painter.image(texture.id(), page,
-                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+                        let painted = surface.paint(painter, page);
                         if self.settle_until.is_some() && std::env::var_os("DT_PDF_TRACE").is_some() {
-                            eprintln!("PDF canvas: page={} texture={:?} page_rect={:?} clip={:?} viewport={:?} visible={:?}",
-                                self.index + 1, texture.id(), page, painter.clip_rect(), viewport,
+                            eprintln!("PDF canvas: page={} painted={} page_rect={:?} clip={:?} viewport={:?} visible={:?}",
+                                self.index + 1, painted, page, painter.clip_rect(), viewport,
                                 page.intersect(painter.clip_rect()));
                         }
                     });
@@ -349,7 +537,7 @@ mod tests {
                     panic!()
                 };
                 assert!(view.error.is_none(), "{:?}", view.error);
-                if view.texture.is_some() {
+                if view.surface.is_some() {
                     assert_eq!(view.total, Some(2));
                     assert_eq!(view.index, target);
                     break;
@@ -362,7 +550,7 @@ mod tests {
             panic!()
         };
         view.release_inactive();
-        assert!(view.texture.is_none());
+        assert!(view.surface.is_none());
         assert!(view.pending.is_none());
     }
 
@@ -391,6 +579,20 @@ mod tests {
             let rendered = raster(data.clone(), index).unwrap();
             assert_eq!(rendered.total, 3);
             assert!(rendered.image.pixels.iter().all(|p| p.a() == 255));
+            if index == 0 {
+                let top = rendered.image.size[0] * (rendered.image.size[1] / 3);
+                assert!(
+                    rendered.image.pixels[..top]
+                        .iter()
+                        .filter(|p| p.r() < 110 && p.g() < 110 && p.b() < 110)
+                        .count()
+                        > 100
+                );
+                assert!(
+                    sparse_spans(&rendered.image).is_some(),
+                    "sparse Word page must avoid large GPU texture"
+                );
+            }
             assert!(
                 rendered
                     .image
@@ -438,16 +640,28 @@ mod tests {
                     panic!()
                 };
                 assert!(view.error.is_none(), "{:?}", view.error);
-                if let Some(texture) = &view.texture {
-                    let id = texture.id();
+                if let Some(surface) = &view.surface {
                     let meshes = ctx.tessellate(result.shapes, result.pixels_per_point);
-                    let visible = meshes.iter().any(|p| {
-                        matches!(&p.primitive, eframe::egui::epaint::Primitive::Mesh(m)
-                            if m.texture_id == id && m.vertices.len() >= 4
-                            && p.clip_rect.is_positive()
-                            && m.calc_bounds().intersect(p.clip_rect).width() > 700.
-                            && m.calc_bounds().intersect(p.clip_rect).height() > 350.)
-                    });
+                    let content = Rect::from_min_max(pos2(18., 122.), pos2(1000., 640.));
+                    let visible = match &surface.pixels {
+                        PagePixels::Sparse(spans) => {
+                            assert!(!spans.is_empty());
+                            meshes.iter().any(|p| {
+                                matches!(&p.primitive, eframe::egui::epaint::Primitive::Mesh(m)
+                                    if m.vertices.len() > 100
+                                    && m.calc_bounds().intersect(p.clip_rect).intersects(content)
+                                    && m.vertices.iter().any(|v| v.pos.y > 123. && v.color != Color32::WHITE))
+                            })
+                        }
+                        PagePixels::Tiles(tiles) => {
+                            !tiles.is_empty()
+                                && meshes.iter().any(|p| {
+                                    matches!(&p.primitive, eframe::egui::epaint::Primitive::Mesh(m)
+                                    if tiles.iter().any(|t| t.texture.id() == m.texture_id)
+                                    && m.calc_bounds().intersect(p.clip_rect).intersects(content))
+                                })
+                        }
+                    };
                     if visible {
                         painted += 1;
                     } else {
@@ -458,12 +672,151 @@ mod tests {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "PDF texture was not painted at page {}",
+                    "PDF page surface was not painted at page {}",
                     target + 1
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    #[test]
+    fn sparse_raster_spans_reconstruct_every_pixel_and_keep_bounded_complexity() {
+        let mut image = ColorImage::new([37, 21], Color32::WHITE);
+        for y in 2..17 {
+            for x in 3..24 {
+                image.pixels[y * 37 + x] = Color32::from_rgb((x * 7) as u8, (y * 11) as u8, 90);
+            }
+        }
+        let spans = sparse_spans(&image).unwrap();
+        let mut reconstructed = ColorImage::new(image.size, Color32::WHITE);
+        for span in spans {
+            for x in span.x..span.x + span.len {
+                reconstructed.pixels[span.y * image.size[0] + x] = span.color;
+            }
+        }
+        assert_eq!(reconstructed.pixels, image.pixels);
+        let dense = ColorImage {
+            size: [256, 256],
+            pixels: (0..256 * 256)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        Color32::BLACK
+                    } else {
+                        Color32::RED
+                    }
+                })
+                .collect(),
+        };
+        assert!(sparse_spans(&dense).is_none());
+    }
+
+    #[test]
+    fn dense_tiles_preserve_odd_sized_pixels_and_gutters() {
+        let size = [1019, 701];
+        let image = ColorImage {
+            size,
+            pixels: (0..size[0] * size[1])
+                .map(|i| Color32::from_rgb((i % 251) as u8, (i % 199) as u8, 70))
+                .collect(),
+        };
+        assert!(sparse_spans(&image).is_none());
+        let mut restored = ColorImage::new(size, Color32::WHITE);
+        for y in (0..size[1]).step_by(TILE_CONTENT) {
+            for x in (0..size[0]).step_by(TILE_CONTENT) {
+                let extent = [
+                    (size[0] - x).min(TILE_CONTENT),
+                    (size[1] - y).min(TILE_CONTENT),
+                ];
+                let tile = tile_image(&image, [x, y], extent);
+                assert_eq!(tile.size, [TILE_EDGE, TILE_EDGE]);
+                for row in 0..extent[1] + 2 {
+                    for col in 0..extent[0] + 2 {
+                        let sx = (x + col).saturating_sub(1).min(size[0] - 1);
+                        let sy = (y + row).saturating_sub(1).min(size[1] - 1);
+                        assert_eq!(
+                            tile.pixels[row * TILE_EDGE + col],
+                            image.pixels[sy * size[0] + sx]
+                        );
+                        if row > 0 && row <= extent[1] && col > 0 && col <= extent[0] {
+                            restored.pixels[(y + row - 1) * size[0] + x + col - 1] =
+                                tile.pixels[row * TILE_EDGE + col];
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(restored.pixels, image.pixels);
+    }
+
+    #[test]
+    fn dense_pdf_file_uploads_bounded_tiles_and_paints_real_image_colors() {
+        let bytes = include_bytes!("../tests/data/pdf-dense-tiles.pdf").to_vec();
+        let rendered = raster(Arc::new(bytes.clone()), 0).unwrap();
+        assert_eq!(rendered.total, 1);
+        assert!(sparse_spans(&rendered.image).is_none());
+        for primary in 0..3 {
+            let n = rendered
+                .image
+                .pixels
+                .iter()
+                .filter(|p| {
+                    let c = [p.r() as i32, p.g() as i32, p.b() as i32];
+                    c[primary] > 130
+                        && c[primary] > c[(primary + 1) % 3] + 50
+                        && c[primary] > c[(primary + 2) % 3] + 50
+                })
+                .count();
+            assert!(n > 1000, "missing RGB region {}", primary);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense.pdf");
+        std::fs::write(&path, bytes).unwrap();
+        let mut doc = crate::document::Document::open(9, &path).unwrap();
+        let ctx = Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut frames = 0;
+        while frames < 3 {
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 674.))),
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, &mut doc, 1., true).unwrap(),
+            );
+            let crate::document::Content::Pdf(view) = &doc.content else {
+                panic!()
+            };
+            assert!(view.error.is_none());
+            if let Some(surface) = &view.surface {
+                let PagePixels::Tiles(tiles) = &surface.pixels else {
+                    panic!("dense surface did not tile")
+                };
+                assert!(!tiles.is_empty() && tiles.len() <= 16);
+                assert!(
+                    tiles
+                        .iter()
+                        .all(|t| t.texture.size() == [TILE_EDGE, TILE_EDGE])
+                );
+                let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+                let count = tiles.iter().filter(|t| meshes.iter().any(|p| {
+                    matches!(&p.primitive, eframe::egui::epaint::Primitive::Mesh(m)
+                        if m.texture_id == t.texture.id() && m.calc_bounds().intersect(p.clip_rect).is_positive())
+                })).count();
+                if count >= 2 {
+                    frames += 1;
+                } else {
+                    frames = 0;
+                }
+            }
+            assert!(Instant::now() < deadline, "dense PDF tile mesh not visible");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let crate::document::Content::Pdf(view) = &mut doc.content else {
+            panic!()
+        };
+        view.release_inactive();
+        assert!(view.surface.is_none());
     }
 
     #[test]
