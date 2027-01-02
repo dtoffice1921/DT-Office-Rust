@@ -2280,6 +2280,14 @@ fn ordinary_table<'a, 'i>(
     part: &Part,
     table: usize,
 ) -> Result<roxmltree::Node<'a, 'i>> {
+    simple_table(doc, part, table, false)
+}
+fn simple_table<'a, 'i>(
+    doc: &'a roxmltree::Document<'i>,
+    part: &Part,
+    table: usize,
+    horizontal: bool,
+) -> Result<roxmltree::Node<'a, 'i>> {
     let layout = part.tables.get(table).ok_or("Không có bảng")?;
     let cols = layout.widths.len();
     if part.kind != Kind::Body
@@ -2333,27 +2341,40 @@ fn ordinary_table<'a, 'i>(
         return Err("Bảng có cấu trúc bao ngoài không hỗ trợ".into());
     }
     // Revisions and nonordinary grid/row controls are kept untouched.
+    if horizontal
+        && tbl.descendants().any(|n| {
+            n.is_element()
+                && n.tag_name().name() == "gridSpan"
+                && !(n.has_tag_name((ns, "gridSpan"))
+                    && n.parent().is_some_and(|p| {
+                        p.has_tag_name((ns, "tcPr"))
+                            && p.parent().is_some_and(|c| c.has_tag_name((ns, "tc")))
+                    }))
+        })
+    {
+        return Err("gridSpan ngoài thuộc tính ô được hỗ trợ".into());
+    }
     if tbl.descendants().any(|n| {
         n.is_element()
-            && matches!(
-                n.tag_name().name(),
-                "tblPrChange"
-                    | "tblGridChange"
-                    | "trPrChange"
-                    | "tcPrChange"
-                    | "cellIns"
-                    | "cellDel"
-                    | "cellMerge"
-                    | "ins"
-                    | "del"
-                    | "moveFrom"
-                    | "moveTo"
-                    | "hMerge"
-                    | "vMerge"
-                    | "gridSpan"
-                    | "gridBefore"
-                    | "gridAfter"
-            )
+            && ((!horizontal && n.tag_name().name() == "gridSpan")
+                || matches!(
+                    n.tag_name().name(),
+                    "tblPrChange"
+                        | "tblGridChange"
+                        | "trPrChange"
+                        | "tcPrChange"
+                        | "cellIns"
+                        | "cellDel"
+                        | "cellMerge"
+                        | "ins"
+                        | "del"
+                        | "moveFrom"
+                        | "moveTo"
+                        | "hMerge"
+                        | "vMerge"
+                        | "gridBefore"
+                        | "gridAfter"
+                ))
     }) {
         return Err("Bảng gộp, lệch lưới hoặc theo dõi thay đổi: giữ nguyên".into());
     }
@@ -2364,7 +2385,8 @@ fn ordinary_table<'a, 'i>(
     for (r, row) in rows.iter().zip(&layout.rows) {
         if row.before != 0
             || row.after != 0
-            || row.cells.len() != cols
+            || row.cells.iter().map(|c| c.span).sum::<usize>() != cols
+            || (!horizontal && row.cells.len() != cols)
             || direct(*r, "trPr").len() > 1
             || r.children().filter(|n| n.is_element()).any(|n| {
                 n.tag_name().namespace() != Some(ns)
@@ -2374,11 +2396,13 @@ fn ordinary_table<'a, 'i>(
             return Err("Chỉ hỗ trợ lưới chữ nhật thông thường".into());
         }
         let cells = direct(*r, "tc");
-        if cells.len() != cols {
+        if cells.len() != row.cells.len() {
             return Err("Số ô XML không khớp".into());
         }
         for (c, cell) in cells.iter().zip(&row.cells) {
-            if cell.span != 1
+            if (cell.span != 1 && !horizontal)
+                || cell.span == 0
+                || cell.span > cols
                 || cell.vertical.is_some()
                 || direct(*c, "tcPr").len() > 1
                 || c.children().filter(|n| n.is_element()).any(|n| {
@@ -2448,6 +2472,9 @@ fn row_identity(a: roxmltree::Attribute<'_, '_>) -> bool {
         && a.value().bytes().all(|c| c.is_ascii_hexdigit())
 }
 fn row_template_safe(row: roxmltree::Node<'_, '_>, ns: &str) -> bool {
+    table_template_safe(row, ns, false)
+}
+fn table_template_safe(row: roxmltree::Node<'_, '_>, ns: &str, horizontal: bool) -> bool {
     row.descendants().all(|n| {
         if n.is_text() {
             return n.parent().is_some_and(|p| p.has_tag_name((ns, "t")))
@@ -2457,56 +2484,59 @@ fn row_template_safe(row: roxmltree::Node<'_, '_>, ns: &str) -> bool {
             return false;
         }
         n.tag_name().namespace() == Some(ns)
-            && matches!(
-                n.tag_name().name(),
-                "tr" | "trPr"
-                    | "cantSplit"
-                    | "trHeight"
-                    | "jc"
-                    | "tc"
-                    | "tcPr"
-                    | "tcW"
-                    | "shd"
-                    | "tcBorders"
-                    | "top"
-                    | "left"
-                    | "bottom"
-                    | "right"
-                    | "start"
-                    | "end"
-                    | "insideH"
-                    | "insideV"
-                    | "tcMar"
-                    | "vAlign"
-                    | "noWrap"
-                    | "p"
-                    | "pPr"
-                    | "pStyle"
-                    | "spacing"
-                    | "ind"
-                    | "keepNext"
-                    | "keepLines"
-                    | "widowControl"
-                    | "contextualSpacing"
-                    | "r"
-                    | "rPr"
-                    | "rStyle"
-                    | "rFonts"
-                    | "b"
-                    | "bCs"
-                    | "i"
-                    | "iCs"
-                    | "u"
-                    | "color"
-                    | "sz"
-                    | "szCs"
-                    | "strike"
-                    | "dstrike"
-                    | "vertAlign"
-                    | "highlight"
-                    | "lang"
-                    | "t"
-            )
+            && ((horizontal
+                && n.has_tag_name((ns, "gridSpan"))
+                && n.parent().is_some_and(|p| p.has_tag_name((ns, "tcPr"))))
+                || matches!(
+                    n.tag_name().name(),
+                    "tr" | "trPr"
+                        | "cantSplit"
+                        | "trHeight"
+                        | "jc"
+                        | "tc"
+                        | "tcPr"
+                        | "tcW"
+                        | "shd"
+                        | "tcBorders"
+                        | "top"
+                        | "left"
+                        | "bottom"
+                        | "right"
+                        | "start"
+                        | "end"
+                        | "insideH"
+                        | "insideV"
+                        | "tcMar"
+                        | "vAlign"
+                        | "noWrap"
+                        | "p"
+                        | "pPr"
+                        | "pStyle"
+                        | "spacing"
+                        | "ind"
+                        | "keepNext"
+                        | "keepLines"
+                        | "widowControl"
+                        | "contextualSpacing"
+                        | "r"
+                        | "rPr"
+                        | "rStyle"
+                        | "rFonts"
+                        | "b"
+                        | "bCs"
+                        | "i"
+                        | "iCs"
+                        | "u"
+                        | "color"
+                        | "sz"
+                        | "szCs"
+                        | "strike"
+                        | "dstrike"
+                        | "vertAlign"
+                        | "highlight"
+                        | "lang"
+                        | "t"
+                ))
             && n.attributes().all(|a| {
                 if row_identity(a) {
                     return n.has_tag_name((ns, "p"));
@@ -2614,6 +2644,155 @@ fn fixed_width_span(
         return Err("Độ rộng ô và lưới không khớp".into());
     }
     Ok(span)
+}
+// Verify the physical grid and each horizontal span before the new merge/split
+// operation. Existing ordinary row/column tools keep their stricter validator.
+fn horizontal_grid(
+    base: &Part,
+    tbl: roxmltree::Node<'_, '_>,
+    layout: &TableLayout,
+    ns: &str,
+) -> Result<()> {
+    let cols = layout.widths.len();
+    let pr = unique_child(tbl, ns, "tblPr")?;
+    if unique_child(pr, ns, "tblLayout")?.attribute((ns, "type")) != Some("fixed") {
+        return Err("Chỉ gộp/tách bảng có lưới cố định".into());
+    }
+    let grid = unique_child(tbl, ns, "tblGrid")?;
+    let xs = grid
+        .children()
+        .filter(|n| n.has_tag_name((ns, "gridCol")))
+        .collect::<Vec<_>>();
+    if xs.len() != cols || grid.children().filter(|n| n.is_element()).count() != cols {
+        return Err("Lưới không khớp".into());
+    }
+    for (n, width) in xs.into_iter().zip(&layout.widths) {
+        if !(240..=14400).contains(width) {
+            return Err("Độ rộng lưới ngoài giới hạn".into());
+        }
+        fixed_width_span(&base.original, n, ns, *width)?;
+    }
+    for (row, model) in tbl
+        .children()
+        .filter(|n| n.has_tag_name((ns, "tr")))
+        .zip(&layout.rows)
+    {
+        let mut col = 0;
+        for (cell, c) in row
+            .children()
+            .filter(|n| n.has_tag_name((ns, "tc")))
+            .zip(&model.cells)
+        {
+            let end = col + c.span;
+            let width: u32 = layout
+                .widths
+                .get(col..end)
+                .ok_or("Ô vượt lưới")?
+                .iter()
+                .sum();
+            if !(240..=14400).contains(&width) {
+                return Err("Độ rộng ô ngoài giới hạn".into());
+            }
+            let cp = unique_child(cell, ns, "tcPr")?;
+            let cw = unique_child(cp, ns, "tcW")?;
+            if cw.attribute((ns, "type")) != Some("dxa") {
+                return Err("Ô chưa có độ rộng dxa".into());
+            }
+            fixed_width_span(&base.original, cw, ns, width)?;
+            let spans = cp
+                .children()
+                .filter(|n| n.has_tag_name((ns, "gridSpan")))
+                .collect::<Vec<_>>();
+            if c.span == 1 {
+                if !spans.is_empty() {
+                    return Err("gridSpan dư hoặc không hợp lệ".into());
+                }
+            } else if spans.len() != 1
+                || spans[0].attributes().count() != 1
+                || spans[0]
+                    .attribute((ns, "val"))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    != Some(c.span)
+                || spans[0]
+                    .children()
+                    .any(|n| !n.is_text() || !n.text().unwrap_or("").trim().is_empty())
+            {
+                return Err("gridSpan không khớp lưới".into());
+            }
+            col = end;
+        }
+        if col != cols {
+            return Err("Hàng lệch lưới".into());
+        }
+    }
+    Ok(())
+}
+// Modify only tcW and gridSpan. Other raw properties remain untouched.
+// A normalized width/span is also used to ensure both merge cells have
+// identical remaining properties, so shading/borders are not silently lost.
+fn horizontal_cell_props(
+    source: &str,
+    cell: roxmltree::Node<'_, '_>,
+    ns: &str,
+    old_width: u32,
+    new_width: u32,
+    new_span: usize,
+) -> Result<String> {
+    let pr = unique_child(cell, ns, "tcPr")?;
+    let w = unique_child(pr, ns, "tcW")?;
+    let width = fixed_width_span(source, w, ns, old_width)?;
+    let mut patches = vec![(width, new_width.to_string())];
+    let span = pr.children().find(|n| n.has_tag_name((ns, "gridSpan")));
+    if let Some(span) = span {
+        if new_span == 1 {
+            patches.push((span.range(), String::new()));
+        } else {
+            let a = span.attribute_node((ns, "val")).ok_or("Thiếu gridSpan")?;
+            if source.get(a.range_value()) != Some(a.value()) {
+                return Err("gridSpan không có giá trị XML trực tiếp".into());
+            }
+            patches.push((a.range_value(), new_span.to_string()));
+        }
+    } else if new_span > 1 {
+        // Determine the tag and attribute names from the existing width,
+        // with the namespace binding verified in tcPr (not a local tcW binding).
+        let (pr_name, _, _) = xml_opening(&source[pr.range()])?;
+        let name = word_child_name(&pr_name, "gridSpan");
+        let a = w.attribute_node((ns, "w")).ok_or("Thiếu độ rộng")?;
+        let raw = &source[a.range()];
+        let attr = raw.split('=').next().unwrap_or("").trim();
+        let (prefix, local) = attr
+            .rsplit_once(':')
+            .ok_or("Thiếu tiền tố thuộc tính Word")?;
+        if local != "w" || pr.lookup_namespace_uri(Some(prefix)) != Some(ns) {
+            return Err("Namespace thuộc tính Word không an toàn".into());
+        }
+        let end = w.range().end;
+        patches.push((end..end, format!("<{name} {prefix}:val=\"{new_span}\"/>")));
+    }
+    patch_xml_fragment(source, pr.range(), patches)
+}
+fn horizontal_cell_bounds(
+    source: &str,
+    cell: roxmltree::Node<'_, '_>,
+    ns: &str,
+) -> Result<(usize, usize)> {
+    if cell.attributes().count() != 0 || !table_template_safe(cell, ns, true) {
+        return Err("Ô có thuộc tính/đối tượng phức tạp; giữ nguyên".into());
+    }
+    let raw = &source[cell.range()];
+    let (_, open, empty) = xml_opening(raw)?;
+    let close = raw.rfind("</").ok_or("Thiếu thẻ đóng ô")?;
+    if empty
+        || close < open
+        || !cell
+            .children()
+            .find(|n| n.is_element())
+            .is_some_and(|n| n.has_tag_name((ns, "tcPr")))
+    {
+        return Err("Cấu trúc ô không hỗ trợ".into());
+    }
+    Ok((cell.range().start + open, cell.range().start + close))
 }
 fn cell_indices(cell: &CellLayout) -> Result<Range<usize>> {
     let first = *cell.paragraphs.first().ok_or("Ô thiếu đoạn")?;
@@ -3855,6 +4034,215 @@ impl WordDoc {
             }
         }
         Ok(next)
+    }
+    // Merge with the next physical cell or split the selected horizontal span
+    // along its original grid columns. Move original paragraphs byte-for-byte,
+    // keep all content in the first cell on split, and clone only one blank
+    // styled paragraph per new cell. No vertical/nested or irregular grids.
+    pub fn edit_table_horizontal(
+        &mut self,
+        part: usize,
+        table: usize,
+        row: usize,
+        col: usize,
+        merge: bool,
+    ) -> Result<bool> {
+        let base = self.table_base(part)?;
+        let layout = base.tables.get(table).ok_or("Không có bảng")?;
+        let model = layout.rows.get(row).ok_or("Không có hàng")?;
+        // The selected logical grid column must be the beginning of a cell.
+        let mut start = 0;
+        let mut chosen = None;
+        for (i, c) in model.cells.iter().enumerate() {
+            if start == col {
+                chosen = Some(i);
+                break;
+            }
+            start += c.span;
+        }
+        let ci = chosen.ok_or("Chọn cột đầu của ô cần gộp/tách")?;
+        let cell = &model.cells[ci];
+        let ids = cell_indices(cell)?;
+        let doc = roxmltree::Document::parse(&base.original).map_err(err)?;
+        let tbl = simple_table(&doc, &base, table, true)?;
+        let ns = tbl.tag_name().namespace().unwrap();
+        horizontal_grid(&base, tbl, layout, ns)?;
+        let xr = tbl
+            .children()
+            .filter(|n| n.has_tag_name((ns, "tr")))
+            .nth(row)
+            .ok_or("Không có hàng XML")?;
+        let cells = xr
+            .children()
+            .filter(|n| n.has_tag_name((ns, "tc")))
+            .collect::<Vec<_>>();
+        let node = cells[ci];
+        let source = &base.original;
+        let (opening, closing) = horizontal_cell_bounds(source, node, ns)?;
+        let prop = unique_child(node, ns, "tcPr")?;
+        let width: u32 = layout.widths[col..col + cell.span].iter().sum();
+        let mut expected = base.tables.clone();
+        let mut sections = base.sections.clone();
+        let mut insert_at = ids.end;
+        let mut added = 0;
+        let mut blank = String::new();
+        let output = if merge {
+            let right = model.cells.get(ci + 1).ok_or("Không còn ô bên phải")?;
+            let rids = cell_indices(right)?;
+            if ids.end != rids.start {
+                return Err("Đoạn hai ô không liên tiếp".into());
+            }
+            let rn = cells[ci + 1];
+            let (ropen, rclose) = horizontal_cell_bounds(source, rn, ns)?;
+            let rprop = unique_child(rn, ns, "tcPr")?;
+            let rw: u32 = layout.widths[col + cell.span..col + cell.span + right.span]
+                .iter()
+                .sum();
+            let whole = width + rw;
+            if !(240..=14400).contains(&whole) {
+                return Err("Ô gộp quá rộng".into());
+            }
+            // Identical outer tags ensure the moved paragraphs retain the
+            // original namespace scope; compare raw cell properties ignoring
+            // the width/span only. Refuse unlike borders, shading or margins.
+            if source[node.range().start..opening] != source[rn.range().start..ropen]
+                || source[closing..node.range().end] != source[rclose..rn.range().end]
+                || horizontal_cell_props(source, node, ns, width, 0, 1)?
+                    != horizontal_cell_props(source, rn, ns, rw, 0, 1)?
+            {
+                return Err(
+                    "Hai ô khác thuộc tính/namespace; không gộp để tránh mất định dạng".into(),
+                );
+            }
+            let new_prop =
+                horizontal_cell_props(source, node, ns, width, whole, cell.span + right.span)?;
+            let moved = source[rprop.range().end..rclose].to_owned();
+            let c = &mut expected[table].rows[row].cells;
+            let removed = c.remove(ci + 1);
+            c[ci].span += removed.span;
+            c[ci].paragraphs.extend(removed.paragraphs);
+            patch_xml_fragment(
+                source,
+                0..source.len(),
+                vec![
+                    (prop.range(), new_prop),
+                    (closing..closing, moved),
+                    (rn.range(), String::new()),
+                ],
+            )?
+        } else {
+            if cell.span < 2 {
+                return Err("Ô chưa gộp ngang".into());
+            }
+            added = cell.span - 1;
+            insert_at = ids.end;
+            // New cells have precisely one blank paragraph with the same style
+            // as the first existing paragraph. Never clone paragraph IDs.
+            let first = node
+                .children()
+                .find(|n| n.has_tag_name((ns, "p")))
+                .ok_or("Ô thiếu đoạn")?;
+            let before = &base.paragraphs[ids.start];
+            let mut patches = before
+                .runs
+                .iter()
+                .map(|r| (r.span.clone(), String::new()))
+                .collect::<Vec<_>>();
+            patches.extend(
+                first
+                    .attributes()
+                    .filter(|a| row_identity(*a))
+                    .map(|a| (a.range(), String::new())),
+            );
+            blank = patch_xml_fragment(source, first.range(), patches)?;
+            let first_prop = horizontal_cell_props(source, node, ns, width, layout.widths[col], 1)?;
+            let mut new_cells = String::new();
+            for offset in 1..cell.span {
+                let cp =
+                    horizontal_cell_props(source, node, ns, width, layout.widths[col + offset], 1)?;
+                new_cells.push_str(&source[node.range().start..opening]);
+                new_cells.push_str(&cp);
+                new_cells.push_str(&blank);
+                new_cells.push_str(&source[closing..node.range().end]);
+            }
+            let map = |i: usize| if i >= insert_at { i + added } else { i };
+            for t in &mut expected {
+                for r in &mut t.rows {
+                    for c in &mut r.cells {
+                        for i in &mut c.paragraphs {
+                            *i = map(*i);
+                        }
+                    }
+                }
+            }
+            for sec in &mut sections {
+                if let Some(i) = sec.end_paragraph {
+                    sec.end_paragraph = Some(map(i));
+                }
+            }
+            let c = &mut expected[table].rows[row].cells;
+            c[ci].span = 1;
+            for k in 0..added {
+                c.insert(
+                    ci + 1 + k,
+                    CellLayout {
+                        span: 1,
+                        vertical: None,
+                        paragraphs: vec![insert_at + k],
+                    },
+                );
+            }
+            let end = node.range().end;
+            patch_xml_fragment(
+                source,
+                0..source.len(),
+                vec![(prop.range(), first_prop), (end..end, new_cells)],
+            )?
+        };
+        let next = parse_part(base.name.clone(), base.kind, output)?;
+        if next.tables != expected
+            || next.sections != sections
+            || next.paragraphs.len() != base.paragraphs.len() + added
+        {
+            return Err("Cấu trúc sau gộp/tách không khớp".into());
+        }
+        // Raw XML comparison of each original paragraph, independent of its
+        // physical cell index. No original paragraph/run/ID may be discarded.
+        for (i, a) in base.paragraphs.iter().enumerate() {
+            let j = if i >= insert_at { i + added } else { i };
+            let b = &next.paragraphs[j];
+            if source[a.split_anchor.range.clone()] != next.original[b.split_anchor.range.clone()]
+                || !same_paragraph_metadata(a, b)
+                || !same_runs(a, b)
+            {
+                return Err("Đoạn gốc sau gộp/tách bị đổi".into());
+            }
+        }
+        for j in insert_at..insert_at + added {
+            let a = &base.paragraphs[ids.start];
+            let b = &next.paragraphs[j];
+            if next.original[b.split_anchor.range.clone()] != blank
+                || !b.plain().is_empty()
+                || !same_paragraph_metadata(a, b)
+                || b.runs.len() != a.runs.len()
+                || b.runs
+                    .iter()
+                    .zip(&a.runs)
+                    .any(|(b, a)| b.style != a.style || b.soft_break || b.page_field.is_some())
+            {
+                return Err("Ô tách không giữ định dạng mẫu hoặc không trống".into());
+            }
+        }
+        // Revalidate geometry of generated table with same strict validator.
+        let check = roxmltree::Document::parse(&next.original).map_err(err)?;
+        let tbl = simple_table(&check, &next, table, true)?;
+        horizontal_grid(
+            &next,
+            tbl,
+            &next.tables[table],
+            tbl.tag_name().namespace().unwrap(),
+        )?;
+        self.install_verified_part(part, next)
     }
     // Precompute the same strictly checked XML patch that blank deletion uses,
     // but do not install it. Only a confirmation on this exact source may
@@ -5925,6 +6313,294 @@ mod tests {
         assert!(w.edit_table_column(0, 0, 0, Some(true)).is_err());
         assert_eq!(save(&w).unwrap(), bytes);
         assert!(!w.can_undo());
+    }
+    #[test]
+    fn ordinary_horizontal_merge_split_preserves_all_paragraphs() {
+        let bytes = include_bytes!("../tests/data/ordinary-table.docx").to_vec();
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let original_count = w.parts[0].paragraphs.len();
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, true).unwrap());
+        let merged = save(&w).unwrap();
+        let c = &w.parts[0].tables[0].rows[0].cells;
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].span, 2);
+        assert_eq!(
+            c[0].paragraphs
+                .iter()
+                .map(|i| w.parts[0].paragraphs[*i].plain())
+                .collect::<Vec<_>>(),
+            ["Đại lượng", "Đơn vị"]
+        );
+        assert_eq!(w.parts[0].paragraphs.len(), original_count);
+        assert_eq!(w.parts[0].tables[0].widths, [2592, 3168]);
+        assert!(w.edit_table_horizontal(0, 0, 0, 1, false).is_err()); // interior
+        assert!(w.edit_table_row(0, 0, 0, Some(true)).is_err()); // legacy guard intact
+        assert!(w.edit_table_column(0, 0, 0, Some(true)).is_err());
+        assert_eq!(save(&w).unwrap(), merged);
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, false).unwrap());
+        let split = save(&w).unwrap();
+        let c = &w.parts[0].tables[0].rows[0].cells;
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].span, 1);
+        assert_eq!(
+            c[0].paragraphs
+                .iter()
+                .map(|i| w.parts[0].paragraphs[*i].plain())
+                .collect::<Vec<_>>(),
+            ["Đại lượng", "Đơn vị"]
+        );
+        let blank = &w.parts[0].paragraphs[c[1].paragraphs[0]];
+        assert!(blank.plain().is_empty());
+        assert!(blank.runs[0].style.bold);
+        assert_eq!(w.parts[0].paragraphs.len(), original_count + 1);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), merged);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(save(&w).unwrap(), merged);
+        assert!(w.redo());
+        assert_eq!(save(&w).unwrap(), split);
+        let reopened = WordDoc::open(split).unwrap();
+        assert_eq!(reopened.parts[0].tables[0].rows[0].cells.len(), 2);
+        let mut reopened_merge = WordDoc::open(merged).unwrap();
+        assert!(
+            reopened_merge
+                .edit_table_horizontal(0, 0, 0, 0, false)
+                .unwrap()
+        );
+        assert_eq!(
+            member(&save(&reopened_merge).unwrap(), MAIN),
+            member(&save(&reopened).unwrap(), MAIN)
+        );
+    }
+    #[test]
+    fn horizontal_merge_split_multiple_columns_ids_and_prior_edit() {
+        let source = include_bytes!("../tests/data/ordinary-table.docx").to_vec();
+        let mut xml = member(&source, MAIN);
+        for (needle, id) in [("Đại lượng", "ABCDEF12"), ("Đơn vị", "87654321")] {
+            let at = xml.find(needle).unwrap();
+            let p = xml[..at].rfind("<w:p>").unwrap();
+            xml.replace_range(p..p + 5, &format!("<w:p w14:paraId=\"{id}\">"));
+        }
+        let bytes = fixture(&xml, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        w.edit_run(0, 0, 0, "Tiêu đề riêng".into()).unwrap();
+        let prior = save(&w).unwrap();
+        assert!(w.edit_table_column(0, 0, 0, Some(true)).unwrap());
+        let inserted = save(&w).unwrap();
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, true).unwrap());
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, true).unwrap());
+        let merged = save(&w).unwrap();
+        assert_eq!(w.parts[0].tables[0].rows[0].cells[0].span, 3);
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, false).unwrap());
+        let split = save(&w).unwrap();
+        let cells = &w.parts[0].tables[0].rows[0].cells;
+        assert_eq!(cells.len(), 3);
+        assert!(cells[1..].iter().all(|c| c.paragraphs.len() == 1
+            && w.parts[0].paragraphs[c.paragraphs[0]].plain().is_empty()));
+        for key in ["ABCDEF12", "87654321"] {
+            assert_eq!(member(&split, MAIN).matches(key).count(), 1);
+        }
+        assert_eq!(w.parts[0].paragraphs[0].plain(), "Tiêu đề riêng");
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), merged);
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), inserted);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), prior);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn horizontal_merge_split_refuses_unlike_properties_unsafe_grids() {
+        let bytes = include_bytes!("../tests/data/ordinary-table.docx").to_vec();
+        let xml = member(&bytes, MAIN);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.edit_table_horizontal(0, 1, 0, 0, false).is_err()); // nested
+        assert!(w.edit_table_horizontal(0, 0, 0, 1, true).is_err()); // last
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, false).is_err()); // not merged
+        assert_eq!(save(&w).unwrap(), bytes);
+        for broken in [
+            xml.replacen("E9F0F7", "FFFFFF", 1),
+            xml.replacen(
+                "w:type=\"dxa\" w:w=\"2592\"",
+                "w:type=\"dxa\" w:w=\"2500\"",
+                1,
+            ),
+            xml.replacen("w:type=\"fixed\"", "w:type=\"autofit\"", 1),
+            xml.replacen(
+                "<w:shd w:fill=\"E9F0F7\"/>",
+                "<w:shd w:fill=\"E9F0F7\"/><w:vMerge w:val=\"restart\"/>",
+                1,
+            ),
+            xml.replacen(
+                "Đại lượng</w:t></w:r>",
+                "Đại lượng</w:t></w:r><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
+                1,
+            ),
+        ] {
+            assert_ne!(broken, xml);
+            let bytes = fixture(&broken, None);
+            let mut w = WordDoc::open(bytes.clone()).unwrap();
+            assert!(w.edit_table_horizontal(0, 0, 0, 0, true).is_err());
+            assert_eq!(save(&w).unwrap(), bytes);
+            assert!(!w.can_undo());
+        }
+    }
+    #[test]
+    fn horizontal_merge_split_prefixed_and_strict_default_namespace() {
+        let source = include_bytes!("../tests/data/ordinary-table.docx").to_vec();
+        let xml = member(&source, MAIN);
+        let alias = xml
+            .replace("xmlns:w=", "xmlns:q=")
+            .replace("<w:", "<q:")
+            .replace("</w:", "</q:")
+            .replace(" w:", " q:");
+        let bytes = fixture(&alias, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, true).unwrap());
+        assert!(member(&save(&w).unwrap(), MAIN).contains("<q:gridSpan q:val=\"2\"/>"));
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, false).unwrap());
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        let strict = r#"<document xmlns="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:q="http://purl.oclc.org/ooxml/wordprocessingml/main"><body><tbl><tblPr><tblLayout q:type="fixed"/></tblPr><tblGrid><gridCol q:w="1440"/><gridCol q:w="1440"/></tblGrid><tr><tc><tcPr><tcW q:type="dxa" q:w="1440"/></tcPr><p><r><t>A</t></r></p></tc><tc><tcPr><tcW q:type="dxa" q:w="1440"/></tcPr><p><r><t>B</t></r></p></tc></tr></tbl><sectPr/></body></document>"#;
+        let bytes = fixture(strict, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, true).unwrap());
+        assert!(member(&save(&w).unwrap(), MAIN).contains("<gridSpan q:val=\"2\"/>"));
+        assert!(w.edit_table_horizontal(0, 0, 0, 0, false).unwrap());
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn horizontal_merge_split_gui_save() {
+        use eframe::egui;
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        let td = tempfile::tempdir().unwrap();
+        let source = td.path().join("table.docx");
+        let bytes = include_bytes!("../tests/data/ordinary-table.docx");
+        std::fs::write(&source, bytes).unwrap();
+        let mut doc = crate::document::Document::open(361, &source).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        w.table_view = Some(0);
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, doc, 1., true).unwrap(),
+            );
+        };
+        let click = |doc: &mut crate::document::Document, label: &str| {
+            render(doc, vec![]);
+            render(doc, vec![]);
+            let pos = ctx
+                .data(|d| d.get_temp::<Rect>(Id::new(("word-table-horizontal", 361u64, label))))
+                .unwrap()
+                .center();
+            render(doc, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            render(doc, vec![]);
+        };
+        click(&mut doc, "Gộp với ô phải");
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].tables[0].rows[0].cells.len(),
+            1,
+            "{}",
+            w.tool_notice
+        );
+        assert!(doc.dirty);
+        let merged = td.path().join("horizontal-merged.docx");
+        doc.save(&merged).unwrap();
+        let merged_bytes = std::fs::read(&merged).unwrap();
+        click(&mut doc, "Tách ô theo lưới");
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].tables[0].rows[0].cells.len(),
+            2,
+            "{}",
+            w.tool_notice
+        );
+        assert!(doc.dirty);
+        let split = td.path().join("horizontal-split.docx");
+        doc.save(&split).unwrap();
+        let split_bytes = std::fs::read(&split).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        assert_eq!(save(w).unwrap(), merged_bytes);
+        assert!(w.undo());
+        assert_eq!(save(w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(save(w).unwrap(), merged_bytes);
+        assert!(w.redo());
+        assert_eq!(save(w).unwrap(), split_bytes);
+        let idx = w.parts[0].tables[0].rows[0].cells[1].paragraphs[0];
+        render(&mut doc, vec![]);
+        let widget = Id::new(("word-paragraph", 361u64, 0usize, idx, true));
+        let mut state = egui::TextEdit::load_state(&ctx, widget).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(0),
+            )));
+        state.store(&ctx, widget);
+        ctx.memory_mut(|m| m.request_focus(widget));
+        render(&mut doc, vec![]);
+        render(&mut doc, vec![Event::Text("Thời gian".into())]);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[idx].plain(),
+            "Thời gian",
+            "{}",
+            w.tool_notice
+        );
+        assert!(w.undo());
+        assert_eq!(save(w).unwrap(), split_bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        if let Ok(dir) = std::env::var("DT_WORD_HORIZONTAL_SMOKE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join("horizontal-merged.docx"),
+                merged_bytes,
+            )
+            .unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join("horizontal-split.docx"),
+                split_bytes,
+            )
+            .unwrap();
+        }
     }
     #[test]
     fn confirmed_table_deletion_is_atomic_and_target_bound() {

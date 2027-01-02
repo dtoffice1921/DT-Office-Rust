@@ -156,6 +156,10 @@ python3 packaging/ordinary-delete-check.py "$work/delete"
 run_case table_delete_preview rust/desktop/tests/data/ordinary-table.docx --word-table-delete-preview
 run_case row_deleted "$work/delete/row-deleted.docx" --word-table-view
 run_case column_deleted "$work/delete/column-deleted.docx" --word-table-view
+DT_WORD_HORIZONTAL_SMOKE_DIR="$work/horizontal" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::horizontal_merge_split_gui_save -- --nocapture
+python3 packaging/ordinary-horizontal-check.py "$work/horizontal"
+run_case horizontal_merged "$work/horizontal/horizontal-merged.docx" --word-table-view
+run_case horizontal_split "$work/horizontal/horizontal-split.docx" --word-table-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
   cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture
