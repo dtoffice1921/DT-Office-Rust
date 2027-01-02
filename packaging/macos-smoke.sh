@@ -186,6 +186,12 @@ DT_WORD_INLINE_SMOKE_DIR="$work/inline" cargo +stable test --locked --manifest-p
 python3 packaging/imported-inline-check.py "$work/inline/inline-edited.docx"
 run_case inline_paper "$work/inline/inline-edited.docx" --word-paper-inline-view
 run_case inline_header "$work/inline/inline-edited.docx" --word-hf-last-header-view
+mkdir -p "$work/math"
+DT_WORD_MATH_SMOKE_DIR="$work/math" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::math::tests -- --nocapture
+python3 packaging/imported-math-check.py "$work/math/math-edited.docx"
+run_case math_paper "$work/math/math-edited.docx" --word-paper-inline-view
+run_case math_header "$work/math/math-edited.docx" --word-hf-last-header-view
+
 
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \

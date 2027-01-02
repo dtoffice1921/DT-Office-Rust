@@ -1,10 +1,12 @@
 # DT Office Rust
 
-DT Office 2.0 alpha 42 (phát triển nội bộ) là ứng dụng desktop viết bằng Rust. Giao diện tiếng Việt chạy bằng egui và OpenGL qua eframe. Ứng dụng mở tệp trên máy, không khởi động Electron, Node.js hay WebView.
+DT Office 2.0 alpha 43 (phát triển nội bộ) là ứng dụng desktop viết bằng Rust. Giao diện tiếng Việt chạy bằng egui và OpenGL qua eframe. Ứng dụng mở tệp trên máy, không khởi động Electron, Node.js hay WebView.
 
 ![Trang chủ DT Office](docs/home.png)
 
 Alpha 42 xem trước ảnh PNG/JPEG inline thông thường trong DOCX nhập, cả thân bài, ô bảng và đầu/chân trang; đọc kích thước Word và quan hệ đúng part từ snapshot, không tải ảnh ngoài. Ảnh phức tạp (crop, neo, xoay, VML) vẫn giữ nguyên và báo chưa hỗ trợ; chữ/ảnh cùng dòng hiện theo khối, chưa đạt bố cục Word hay in đúng.
+
+Alpha 43 dựng cấu trúc Equation/OMML cơ bản của DOCX nhập (phân số ngang, căn bậc hai, mũ/chỉ số, ký hiệu Unicode) bằng cùng bộ đo/vẽ; giữ XML gốc, công thức khóa sửa. Nội dung chữ/ảnh/công thức theo thứ tự nhưng xếp khối, dạng ma trận/căn bậc khác/tích phân và kiểu nâng cao chưa dựng, thông báo rõ. Chưa đạt bố cục hoặc in như Word.
 
 ## Chạy từ mã nguồn
 
@@ -48,7 +50,7 @@ DOCX nhập vào luôn lưu thành **bản sao mới**, kể cả sau khi lưu l
 
 Nút **Xuất PDF…** tạo một tệp PDF nội dung cơ bản từ Docs, Sheets hoặc Slides (và tệp chữ UTF-8). PDF được nhúng phông Open Sans, hỗ trợ tiếng Việt và có thể chọn/sao chép chữ trong trình đọc PDF hỗ trợ văn bản. Xuất bảng tính gồm các trang tính hiển thị và giá trị đã tính, chia hàng/cột theo trang. Không ghi đè tệp đã tồn tại hoặc thay đổi trạng thái lưu của nguồn. DOCX nhập có ảnh/hình vẽ/hộp văn bản/Equation bị chặn xuất PDF thiếu nội dung. Bản xuất **chưa** tái tạo bố cục trang, ảnh, biểu đồ, hiệu ứng, kiểu ô hoặc công thức gốc như Office. Giới hạn: 50.000 ô trong vùng xuất, 2 MiB chữ và 1.000 trang. Hãy mở bản PDF để đối chiếu trước khi sử dụng.
 
-Ứng dụng đang phát triển. In ấn, AI, định dạng qua vùng Word phức tạp trong tệp nhập, chèn ảnh/công thức giữa dòng chữ, đối tượng nâng cao, dựng bố cục trang chính xác và khôi phục tự động chưa có trong bản này. Xem [kiến trúc và cách kiểm thử](rust/README.md), [chuẩn nghiệm thu trước phát hành](docs/RELEASE_GATE.md), [handoff Alpha 42](docs/DOCX_ALPHA42_HANDOFF.md), [bàn giao tổng](HANDOFF.md) và [hướng dẫn Claude/Codex](CLAUDE.md).
+Ứng dụng đang phát triển. In ấn, AI, định dạng qua vùng Word phức tạp trong tệp nhập, chèn ảnh/công thức giữa dòng chữ, đối tượng nâng cao, dựng bố cục trang chính xác và khôi phục tự động chưa có trong bản này. Xem [kiến trúc và cách kiểm thử](rust/README.md), [chuẩn nghiệm thu trước phát hành](docs/RELEASE_GATE.md), [handoff Alpha 43](docs/DOCX_ALPHA43_HANDOFF.md), [bàn giao tổng](HANDOFF.md) và [hướng dẫn Claude/Codex](CLAUDE.md).
 
 ## Nguồn gốc
 

@@ -318,9 +318,11 @@ fn node_box(ui: &Ui, n: &Node, size: f32) -> MathBox {
         Node::Fraction(a, b) => {
             let num = seq_box(ui, a, size * 0.85);
             let den = seq_box(ui, b, size * 0.85);
-            let w = num.w.max(den.w) + 8.;
-            let line = num.h + 3.;
-            let h = line + 3. + den.h;
+            let pad = size * 0.44;
+            let gap = size * 0.17;
+            let w = num.w.max(den.w) + pad;
+            let line = num.h + gap;
+            let h = line + gap + den.h;
             let mut out = MathBox {
                 w,
                 h,
@@ -330,28 +332,36 @@ fn node_box(ui: &Ui, n: &Node, size: f32) -> MathBox {
             let x = (w - num.w) / 2.;
             out.add(num, x, 0.);
             let x = (w - den.w) / 2.;
-            out.add(den, x, line + 3.);
+            out.add(den, x, line + gap);
             out
         }
         Node::Root(v) => {
             let child = seq_box(ui, v, size);
-            let radical = text_box(ui, "√".into(), size * 1.3);
-            let x = radical.w;
-            let base = (child.base + 3.).max(radical.base);
-            let h = (base + child.h - child.base).max(base + radical.h - radical.base);
+            // A scalable radical, rather than a fixed glyph that would not
+            // span a nested fraction. The bar and check are in the same box.
+            let x = (size * 0.65).max(3.);
+            let gap = size * 0.17;
+            let edge = size * 0.11;
+            let y = gap + edge;
+            let h = y + child.h.max(size * 0.65);
+            let w = x + child.w + edge;
+            let base = y + child.base;
             let mut out = MathBox {
-                w: x + child.w + 2.,
+                w,
                 h,
                 base,
                 marks: vec![],
             };
-            let y = base - child.base;
-            out.marks.push(Mark::Line(
-                egui::vec2(x, y - 2.),
-                egui::vec2(x + child.w + 2., y - 2.),
-            ));
-            let ry = base - radical.base;
-            out.add(radical, 0., ry);
+            let points = [
+                egui::vec2(0., h * 0.72),
+                egui::vec2(x * 0.25, h * 0.68),
+                egui::vec2(x * 0.48, h - edge),
+                egui::vec2(x, edge),
+                egui::vec2(w, edge),
+            ];
+            for pair in points.windows(2) {
+                out.marks.push(Mark::Line(pair[0], pair[1]));
+            }
             out.add(child, x, y);
             out
         }
@@ -387,22 +397,51 @@ fn node_box(ui: &Ui, n: &Node, size: f32) -> MathBox {
         }
     }
 }
-pub fn preview(ui: &mut Ui, nodes: &[Node], size: f32) {
-    let b = seq_box(ui, nodes, size.max(4.));
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(b.w.max(1.), b.h.max(1.)), egui::Sense::hover());
+fn paint(ui: &mut Ui, b: MathBox, width: f32) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(b.w.min(width).max(1.), b.h.max(1.)),
+        egui::Sense::hover(),
+    );
     let color = ui.visuals().text_color();
+    let painter = ui.painter().with_clip_rect(rect);
     for m in b.marks {
         match m {
-            Mark::Text(p, g) => ui.painter().galley(rect.min + p, g, color),
+            Mark::Text(p, g) => {
+                painter.galley(rect.min + p, g, color);
+            }
             Mark::Line(a, b) => {
-                ui.painter().line_segment(
+                painter.line_segment(
                     [rect.min + a, rect.min + b],
                     egui::Stroke::new(1.0_f32, color),
                 );
             }
-        }
+        };
     }
+    rect
+}
+pub fn preview(ui: &mut Ui, nodes: &[Node], size: f32) {
+    let b = seq_box(ui, nodes, size.max(4.));
+    let _ = paint(ui, b, f32::MAX);
+}
+fn fitted_box(ui: &Ui, nodes: &[Node], size: f32, width: f32) -> (MathBox, bool) {
+    let size = size.max(4.);
+    let width = width.max(1.);
+    let b = seq_box(ui, nodes, size);
+    if b.w <= width {
+        return (b, false);
+    }
+    let fit = (size * width / b.w * 0.96).max(4.);
+    (seq_box(ui, nodes, fit), true)
+}
+/// Measure and paint use exactly the same structural box builder. At a narrow
+/// viewport only the preview scales/clips, never the source OMML.
+pub fn measure_fitted(ui: &Ui, nodes: &[Node], size: f32, width: f32) -> (egui::Vec2, bool) {
+    let (b, reduced) = fitted_box(ui, nodes, size, width);
+    (egui::vec2(b.w.min(width), b.h), reduced)
+}
+pub fn preview_fitted(ui: &mut Ui, nodes: &[Node], size: f32, width: f32) -> (egui::Rect, bool) {
+    let (b, reduced) = fitted_box(ui, nodes, size, width);
+    (paint(ui, b, width), reduced)
 }
 #[cfg(test)]
 mod tests {

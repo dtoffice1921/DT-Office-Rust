@@ -237,6 +237,7 @@ pub(super) fn attach_hints(source: &str, paragraphs: &mut [Paragraph]) {
             continue;
         };
         super::images::attach(p, pn, ns);
+        super::math::attach(p, pn, ns);
         let pp = child(pn, ns, "pPr");
         p.preview_hint = Some(ParaHint {
             style: pp
@@ -557,6 +558,9 @@ impl StyleSheet {
         }
         merge_spacing(&mut out.spacing, p.spacing.as_deref());
         out
+    }
+    pub fn paragraph_font_size(&self, p: &EffectiveParagraph) -> Option<u16> {
+        p.base.half_points
     }
     pub fn run(&self, p: &EffectiveParagraph, r: &Run) -> EffectiveRun {
         let Some(hint) = &r.preview_hint else {

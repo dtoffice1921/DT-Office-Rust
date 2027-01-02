@@ -105,6 +105,13 @@ impl MeasuredParagraph {
             |n, l| n.saturating_add(l.height),
         )
     }
+    fn valid_whole(&self, p: &Paragraph) -> bool {
+        self.valid(p)
+            || (p.has_equation
+                && self.lines.len() == 1
+                && self.lines[0].end == p.plain().chars().count()
+                && self.lines[0].height > 0)
+    }
     fn valid(&self, p: &Paragraph) -> bool {
         let text = p.plain();
         if self.lines.is_empty()
@@ -248,7 +255,7 @@ fn row_height(
             .filter_map(|i| body.paragraphs.get(*i))
             .map(|p| {
                 measure(p, cw)
-                    .filter(|m| m.valid(p))
+                    .filter(|m| m.valid_whole(p))
                     .map_or_else(|| text_height(word, p, cw), |m| m.total())
             })
             .fold(180u32, u32::saturating_add);
@@ -487,7 +494,16 @@ pub fn pages_measured(
             continue;
         }
         let h = match item {
-            Item::Text(p) => text_height(word, &b.paragraphs[p], g.body_width()),
+            Item::Text(p) => {
+                let para = &b.paragraphs[p];
+                if para.has_equation {
+                    measure(para, g.body_width())
+                        .filter(|m| m.valid_whole(para))
+                        .map_or_else(|| text_height(word, para, g.body_width()), |m| m.total())
+                } else {
+                    text_height(word, para, g.body_width())
+                }
+            }
             Item::Row { table, row } => row_height(word, table, row, g.body_width(), &mut measure),
             Item::Fragment { .. } => unreachable!(),
         };

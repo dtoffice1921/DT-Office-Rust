@@ -1,0 +1,14 @@
+# Alpha 43 — xem trước cấu trúc Equation/OMML của DOCX nhập
+## Phạm vi
+- `word_math.rs`: từ đúng anchor đoạn Word xác định m:oMath trực tiếp, hoặc m:oMath trong m:oMathPara; namespace Transitional và Strict. Phân số nằm ngang, căn bậc hai (gạch căn co theo chiều cao khối), mũ, chỉ số dưới và đồng thời hai chỉ số, nhóm lồng và ký tự Unicode. Mở đúng thứ tự tương đối với chữ và ảnh của Alpha42; thân bài/ô bảng/đầu và chân trang. Căn của khối công thức lấy từ m:oMathParaPr hoặc đoạn.
+- Đọc cấu trúc hẹp, giới hạn 512 nút/4096 byte chữ/24 cấp/32 KiB XML mỗi công thức, tối đa 64 đối tượng/128 KiB XML mỗi đoạn. Không đoán ma trận, tích phân, căn bậc khác, phân số xiên, field, shape, nội dung lồng không rõ. Dạng không dựng được giữ nguyên, báo rõ; không chuyển thành chữ tuyến tính hay ảnh trong DOCX.
+- `equation.rs` dùng chung hộp đo/vẽ phân số, căn và chỉ số với composer; cùng hàm fit khi hẹp, có cảnh báo nếu thu nhỏ/cắt. `view.rs` đo cả khối chữ/ảnh/OMML ở đơn vị chuẩn, `word_layout.rs` giữ công thức thành khối không cắt fragment, dùng chiều cao đo được khi phân trang và tính hàng bảng. Phông math/style và baseline giữa chữ/ảnh/công thức cùng dòng vẫn gần đúng (xếp khối); không phải Word WYSIWYG.
+- Công thức nhập vẫn chỉ đọc. Save As, Undo/Redo của chỉnh chữ kế cận giữ nguyên XML OMML, mọi phần ảnh/bảng/header/footer và bản nguồn. Xuất/in DOCX có đối tượng vẫn chặn nếu thiếu bố cục; bước tiếp theo engine PDF/in dựa trên layout.
+## Kiểm thử
+- **502 kiểm thử Linux đạt, 0 lỗi** (172 desktop, 4 dt-sheets, 326 sidecar; native clipboard điều kiện chưa chạy trên Linux không màn hình). fmt, bash-n, git diff đạt.
+- Fixture tổng hợp `rust/desktop/tests/data/imported-math.docx` tạo bởi `packaging/imported-math-fixture.py` với công thức có phân số/căn/mũ/chỉ số, thứ tự chữ/ảnh/công thức, công thức trong bảng/HF và ma trận chưa hỗ trợ.
+- Nhóm test đọc cấu trúc và thứ tự, Strict và từ chối cấu trúc ngoài phạm vi, GUI vẽ công thức và giữ dữ liệu khi đổi tên nguồn/sửa đoạn kế cận/Save As/Undo/Redo, đo chiều cao và không cắt đoạn bảo vệ. Checker Python `packaging/imported-math-check.py` kiểm OMML và từng ZIP member.
+- Kết quả checker: đúng một chèn UTF-8 “ ĐÃ SỬA” và mọi XML/ZIP khác nguyên byte, đủ 7 OMML (5 thân bài/bảng, 2 HF), gồm cả ma trận chưa dựng; python-docx mở lại đủ. LibreOffice trước/sau 1 trang 681×945 px ở 96 dpi, vùng khác (165,321,215,337) đúng chữ thêm, công thức/ảnh gốc không đổi. File xuất cuối đúng byte với bản đã render. Không phải Word thật hay output PDF của Rust.
+- Thêm smoke Mac VM math_paper.png và math_header.png + kiểm ZIP; CI chờ Alpha41–42.
+## Gate tiếp theo
+Đưa bố cục hiện tại thành bản PDF/in có cùng mô hình trang, bắt đầu phạm vi có thể kiểm chứng (chữ, trang, bảng, ảnh và OMML hỗ trợ, bố cục ngoài phạm vi phải cảnh báo/chặn). Tiếp tục hoàn thiện căn lề/list/bảng, rich clipboard và các module Sheets/Slides/PDF trước khi bàn giao. Không gọi bản này hoàn chỉnh hoặc thay thế 1.1.10.

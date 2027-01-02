@@ -605,7 +605,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             for idx in start..end{
                 let p=&word.parts[part_index].paragraphs[idx];
                 let location=p.location.clone();let plain=p.plain();let editable=p.editable();let hits=word.search_hit==Some((part_index,idx));
-                let runs=p.runs.len();let has_equation=p.has_equation;let has_picture=p.has_picture;let has_page_break=p.has_page_break;let tokens=p.equation_tokens.join(" · ");
+                let runs=p.runs.len();let has_equation=p.has_equation;let has_picture=p.has_picture;let has_page_break=p.has_page_break;
                 ui.push_id((id,part_index,idx),|ui|{
                     ui.group(|ui|{
                         ui.set_width(ui.available_width());ui.horizontal_wrapped(|ui|{
@@ -615,9 +615,9 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                         if word_empty_button(ui,word,id,part_index,idx,false) {
                             // Explicit action; keep the original empty XML until clicked.
                         } else if locked||!editable||(word.body_range.is_some()&&!word.parts[part_index].paragraphs[idx].continuous_editable()){
-                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty()||has_picture{imported_readonly_label(ui,word,part_index,&word.parts[part_index].paragraphs[idx],None,zoom);}
+                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty()||has_picture||has_equation{imported_readonly_label(ui,word,part_index,&word.parts[part_index].paragraphs[idx],None,zoom);}
                             if has_page_break{ui.label("Ngắt trang thủ công · giữ nguyên");}
-                            if has_equation {ui.label("Công thức Equation · giữ nguyên");if !tokens.is_empty(){ui.weak(format!("Ký hiệu gốc (không phải bố cục): {tokens}"));}}
+
                         }else if !word.show_runs&&word.parts[part_index].paragraphs[idx].continuous_editable(){
                             word_paragraph_editor(ui,word,id,part_index,idx,zoom,false,dirty);
                         }else{
@@ -1192,6 +1192,110 @@ fn imported_gap(p: &crate::word::EffectiveParagraph, first: bool) -> u32 {
         .unwrap_or(0)
         .min(1440) as u32
 }
+enum ImportedObject<'a> {
+    Picture(&'a crate::word::PictureSlot),
+    Equation(&'a crate::word::EquationSlot),
+}
+impl ImportedObject<'_> {
+    fn order(&self) -> (usize, usize) {
+        match self {
+            Self::Picture(s) => (s.before_run, s.source_order),
+            Self::Equation(s) => (s.before_run, s.source_order),
+        }
+    }
+}
+fn imported_objects(p: &crate::word::Paragraph) -> Vec<ImportedObject<'_>> {
+    let mut objects = p
+        .picture_slots
+        .iter()
+        .map(ImportedObject::Picture)
+        .chain(p.equation_slots.iter().map(ImportedObject::Equation))
+        .collect::<Vec<_>>();
+    objects.sort_by_key(ImportedObject::order);
+    objects
+}
+fn imported_math_size(p: &crate::word::Paragraph, styles: &crate::word::StyleSheet) -> f32 {
+    let effective = styles.paragraph(p);
+    let size = p
+        .runs
+        .iter()
+        .filter_map(|r| styles.run(&effective, r).half_points)
+        .max()
+        .or_else(|| styles.paragraph_font_size(&effective))
+        .unwrap_or(24);
+    (size as f32 * 2. / 3.).clamp(6., 96.)
+}
+fn imported_eq_block_height(
+    ui: &Ui,
+    p: &crate::word::Paragraph,
+    styles: &crate::word::StyleSheet,
+    width: u32,
+) -> Option<crate::word_layout::MeasuredParagraph> {
+    use crate::word_layout::{MeasuredLine, MeasuredParagraph};
+    if p.embedded || !p.has_equation || p.has_page_break {
+        return None;
+    }
+    let plain = p.plain();
+    if plain.len() > 256 * 1024 {
+        return None;
+    }
+    let width_pt = (width as f32 / 15.).max(32.);
+    let size = imported_math_size(p, styles);
+    let offsets = std::iter::once(0)
+        .chain(p.runs.iter().scan(0usize, |n, r| {
+            *n += r.text.chars().count();
+            Some(*n)
+        }))
+        .collect::<Vec<_>>();
+    let spacing = ui.spacing().item_spacing.y.max(0.);
+    let text_height = |start, end| {
+        if start == end {
+            return 0.;
+        }
+        let job = imported_run_job(ui, p, styles, None, Some(start..end), None, width_pt, 1.);
+        if job.text.is_empty() {
+            return 0.;
+        }
+        ui.fonts(|f| f.layout_job(job)).size().y + spacing
+    };
+    let mut height = 0.;
+    let mut start = 0;
+    for object in imported_objects(p) {
+        let end = offsets[object.order().0.min(p.runs.len())];
+        height += text_height(start, end);
+        start = end;
+        height += match object {
+            ImportedObject::Picture(s) => s.picture.as_ref().map_or(24., |im| {
+                let (w, h) = im.fitted(width);
+                h as f32 / 15. + if w < im.width_twips { 24. } else { 0. }
+            }),
+            ImportedObject::Equation(s) => s.nodes.as_ref().map_or(24., |nodes| {
+                let (d, fit) = crate::equation::measure_fitted(ui, nodes, size, width_pt);
+                d.y + if fit { 24. } else { 0. }
+            }),
+        } + spacing;
+    }
+    height += text_height(start, offsets[p.runs.len()]);
+    if p.equation_other || (p.has_equation && p.equation_slots.is_empty()) {
+        height += 24. + spacing;
+    }
+    if p.picture_other || (p.has_picture && p.picture_slots.is_empty()) {
+        height += 24. + spacing;
+    }
+    if !height.is_finite() || height > 1_000_000. {
+        return None;
+    }
+    let para = styles.paragraph(p);
+    Some(MeasuredParagraph {
+        lines: vec![MeasuredLine {
+            end: plain.chars().count(),
+            height: (height * 15.).ceil().max(1.) as u32,
+        }],
+        before: imported_gap(&para, true),
+        after: imported_gap(&para, false),
+        padding: 90,
+    })
+}
 fn imported_measure(
     ui: &Ui,
     p: &crate::word::Paragraph,
@@ -1200,6 +1304,9 @@ fn imported_measure(
 ) -> Option<crate::word_layout::MeasuredParagraph> {
     use crate::word_layout::{MeasuredLine, MeasuredParagraph};
     use unicode_segmentation::UnicodeSegmentation;
+    if p.has_equation {
+        return imported_eq_block_height(ui, p, styles, width);
+    }
     if !p.continuous_editable()
         || p.has_picture
         || p.has_equation
@@ -1726,7 +1833,7 @@ fn word_paper_view(
             word.format_target = None;
         }
     });
-    ui.weak("Đo dòng theo style trực tiếp/kế thừa và phông trên máy; sửa đoạn dài qua trang. Ảnh inline PNG/JPEG hiện thật (text cùng đoạn xếp theo thứ tự), bảng phức tạp, thụt lề/danh sách, shape/Equation, chẵn-lẻ và ngắt mềm/phần liên tục vẫn ước lượng; chưa dùng làm bản in.");
+    ui.weak("Đo dòng theo style trực tiếp/kế thừa và phông trên máy; sửa đoạn dài qua trang. Ảnh inline và OMML phân số/căn/mũ/chỉ số hiện theo cấu trúc, xếp khối theo thứ tự; bảng phức tạp, danh sách, shape/công thức khác, chẵn-lẻ và ngắt mềm/phần liên tục chưa sát Word; chưa dùng làm bản in.");
     let scale = zoom.clamp(0.25, 2.5) / 15.;
     let mut jump_hf = None;
     let mut jump_table = None;
@@ -1780,9 +1887,9 @@ fn word_paper_view(
                                         else{
                                             let p=&word.parts[0].paragraphs[idx];
                                             let plain=p.plain();
-                                            if !plain.is_empty()||p.has_picture{imported_readonly_label(ui,word,0,p,None,zoom);}
+                                            if !plain.is_empty()||p.has_picture||p.has_equation{imported_readonly_label(ui,word,0,p,None,zoom);}
                                             if p.has_page_break||p.page_break_before{ui.weak("Ngắt trang gốc");}
-                                            if p.has_equation{ui.label(format!("Equation · {}",p.equation_tokens.join(" "))); }
+
                                             if p.runs.is_empty()&&!p.has_picture&&!p.has_equation&&!p.has_page_break{ui.add_space(10.*zoom);}
                                         }
                                     }
@@ -1923,10 +2030,47 @@ fn imported_readonly_label(
             }))
             .collect::<Vec<_>>();
         let mut start = 0usize;
-        for slot in &p.picture_slots {
-            let end = offsets[slot.before_run.min(p.runs.len())];
+        for object in imported_objects(p) {
+            let end = offsets[object.order().0.min(p.runs.len())];
             label(ui, start..end);
             start = end;
+            let slot = match object {
+                ImportedObject::Picture(s) => s,
+                ImportedObject::Equation(s) => {
+                    if let Some(nodes) = &s.nodes {
+                        let size = imported_math_size(p, &word.styles) * zoom;
+                        let eq_align = match s.align {
+                            Some(crate::composer::Align::Center) => egui::Align::Center,
+                            Some(crate::composer::Align::Right) => egui::Align::Max,
+                            Some(crate::composer::Align::Left) => egui::Align::Min,
+                            _ => align,
+                        };
+                        let (dimensions, _) =
+                            crate::equation::measure_fitted(ui, nodes, size, width);
+                        let (rect, reduced) = ui
+                            .allocate_ui_with_layout(
+                                vec2(width, dimensions.y.max(1.)),
+                                Layout::top_down(eq_align),
+                                |ui| crate::equation::preview_fitted(ui, nodes, size, width),
+                            )
+                            .inner;
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                Id::new(("word-equation-preview", part, s.source_order)),
+                                rect,
+                            )
+                        });
+                        let _ = rect;
+                        if reduced {
+                            ui.weak("Công thức rộng · xem trước thu nhỏ/cắt; OMML gốc giữ nguyên.");
+                        }
+                    } else {
+                        ui.weak("Công thức OMML phức tạp chưa dựng được · giữ nguyên dữ liệu");
+                    }
+                    continue;
+                }
+            };
             if let Some(im) = &slot.picture {
                 let available = (width * 15. / zoom.max(0.25)).round().clamp(1., 86400.) as u32;
                 let (w, h) = im.fitted(available);
@@ -1973,12 +2117,18 @@ fn imported_readonly_label(
             }
         }
         label(ui, start..offsets[p.runs.len()]);
+        if p.has_equation && (p.equation_other || p.equation_slots.is_empty()) {
+            ui.weak("Công thức OMML chưa hỗ trợ · giữ nguyên dữ liệu");
+        }
         if p.has_picture && (p.picture_other || p.picture_slots.is_empty()) {
             ui.weak("Đối tượng/hình ảnh chưa hỗ trợ · giữ nguyên dữ liệu");
         }
     };
     if ui.visuals().dark_mode && !word.show_paper {
-        Frame::new().fill(Color32::WHITE).show(ui, draw);
+        Frame::new().fill(Color32::WHITE).show(ui, |ui| {
+            ui.visuals_mut().override_text_color = Some(Color32::from_rgb(28, 38, 49));
+            draw(ui);
+        });
     } else {
         draw(ui);
     }
@@ -1994,11 +2144,8 @@ fn word_paper_hf(ui: &mut Ui, word: &crate::word::WordDoc, part: usize, number: 
         .take(20)
     {
         let values = p.preview_page_runs(number);
-        if values.iter().any(|v| !v.is_empty()) || p.has_picture {
+        if values.iter().any(|v| !v.is_empty()) || p.has_picture || p.has_equation {
             imported_readonly_label(ui, word, part, p, Some(&values), zoom);
-        }
-        if p.has_equation {
-            ui.weak("Đối tượng đầu/chân trang · giữ nguyên");
         }
     }
     if word.parts[part].paragraphs.len() > 20 {
@@ -3126,15 +3273,10 @@ fn word_cell_paragraph(
     let p = &word.parts[part].paragraphs[idx];
     if word.locked_reason.is_some() || !p.editable() || word.body_range.is_some() {
         let plain = p.plain();
-        if !plain.is_empty() || p.has_picture {
+        if !plain.is_empty() || p.has_picture || p.has_equation {
             imported_readonly_label(ui, word, part, p, None, zoom);
         }
-        if p.has_equation {
-            ui.label("Equation · giữ nguyên");
-            if !p.equation_tokens.is_empty() {
-                ui.weak(p.equation_tokens.join(" · "));
-            }
-        }
+
         ui.weak("Chỉ đọc · giữ nguyên");
         return;
     }
@@ -4799,5 +4941,38 @@ mod measured_import_tests {
             )
             .unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod imported_math_measure_tests {
+    use super::*;
+    #[test]
+    fn math_measure_uses_structural_height_without_splitting_protected_paragraphs() {
+        let word =
+            crate::word::WordDoc::open(include_bytes!("../tests/data/imported-math.docx").to_vec())
+                .unwrap();
+        let (idx, p) = word.parts[0]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.has_equation && p.plain().is_empty())
+            .unwrap();
+        let ctx = egui::Context::default();
+        let _=ctx.run(egui::RawInput::default(),|ctx| {egui::CentralPanel::default().show(ctx,|ui|{
+            let n=p.equation_slots[0].nodes.as_ref().unwrap();
+            let (dim,fit)=crate::equation::measure_fitted(ui,n,imported_math_size(p,&word.styles),400.);
+            assert!(!fit && dim.y > imported_math_size(p,&word.styles)*2.);
+            let m=imported_measure(ui,p,&word.styles,6000).unwrap();
+            assert_eq!(m.lines.len(),1);
+            assert_eq!(m.lines[0].end,0);
+            assert!(m.lines[0].height as f32 >= dim.y*15.);
+            let (narrow,reduced)=crate::equation::measure_fitted(ui,n,imported_math_size(p,&word.styles),15.);
+            assert!(reduced && narrow.x<=15.);
+            let pages=crate::word_layout::pages_measured(&word,|p,w|imported_measure(ui,p,&word.styles,w)).unwrap();
+            assert_eq!(pages.iter().flat_map(|p|&p.items).filter(|i|matches!(i,crate::word_layout::Item::Text(i) if *i==idx)).count(),1);
+            assert!(!pages.iter().flat_map(|p|&p.items).any(|i|matches!(i,crate::word_layout::Item::Fragment{paragraph,..} if *paragraph==idx)));
+            assert!(pages.iter().find(|p|p.contains(&word,idx)).unwrap().estimated_height>=m.lines[0].height);
+        });});
     }
 }

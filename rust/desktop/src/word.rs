@@ -23,6 +23,9 @@ pub use styles::{EffectiveParagraph, EffectiveRun, StyleSheet};
 #[path = "word_images.rs"]
 mod images;
 pub use images::PictureSlot;
+#[path = "word_math.rs"]
+mod math;
+pub use math::EquationSlot;
 use zip::{ZipArchive, ZipWriter};
 
 type Result<T> = std::result::Result<T, String>;
@@ -852,6 +855,8 @@ pub struct Paragraph {
     split_anchor: ParagraphSplitAnchor,
     pub protected: bool,
     pub runs: Vec<Run>,
+    pub equation_slots: Vec<EquationSlot>,
+    pub equation_other: bool,
     pub equation_tokens: Vec<String>,
     pub has_equation: bool,
     pub has_picture: bool,
@@ -2270,6 +2275,8 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             },
                             protected: embedded || !safe_ancestors || field_depth > 0 || empty,
                             runs: vec![],
+                            equation_slots: vec![],
+                            equation_other: false,
                             equation_tokens: vec![],
                             has_equation: false,
                             has_picture: false,

@@ -33,6 +33,7 @@ impl InlinePicture {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PictureSlot {
     pub before_run: usize,
+    pub source_order: usize,
     pub picture: Option<InlinePicture>,
 }
 fn one<'a, 'i>(
@@ -206,6 +207,7 @@ pub(super) fn attach(p: &mut Paragraph, pn: roxmltree::Node<'_, '_>, ns: &str) {
         };
         slots.push(PictureSlot {
             before_run,
+            source_order: n.range().start,
             picture,
         });
     }
