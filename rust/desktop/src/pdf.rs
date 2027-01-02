@@ -43,11 +43,41 @@ fn raster(data: Arc<Vec<u8>>, index: usize) -> Result<Raster, String> {
             bg_color: WHITE,
         },
     );
-    // The opaque white background makes premultiplied RGBA safe to use directly.
-    let image = ColorImage::from_rgba_premultiplied(
-        [pixmap.width() as usize, pixmap.height() as usize],
-        pixmap.data_as_u8_slice(),
-    );
+    // Always composite onto opaque white, including CPU renderer edge tiles.
+    // A transparent raster must never become a transparent GPU page.
+    let size = [pixmap.width() as usize, pixmap.height() as usize];
+    let mut image = ColorImage::from_rgba_premultiplied(size, pixmap.data_as_u8_slice());
+    for pixel in &mut image.pixels {
+        let a = pixel.a();
+        if a != 255 {
+            let white = 255 - a;
+            *pixel = Color32::from_rgb(
+                pixel.r().saturating_add(white),
+                pixel.g().saturating_add(white),
+                pixel.b().saturating_add(white),
+            );
+        }
+    }
+    if std::env::var_os("DT_PDF_TRACE").is_some() {
+        let white = image
+            .pixels
+            .iter()
+            .filter(|p| p.r() > 250 && p.g() > 250 && p.b() > 250)
+            .count();
+        let dark = image
+            .pixels
+            .iter()
+            .filter(|p| p.r() < 110 && p.g() < 110 && p.b() < 110)
+            .count();
+        eprintln!(
+            "PDF raster: page={} size={:?} pixels={} white={} dark={}",
+            index + 1,
+            size,
+            image.pixels.len(),
+            white,
+            dark
+        );
+    }
     Ok(Raster {
         total: pages.len(),
         image,
@@ -211,13 +241,39 @@ impl PdfView {
             ui.separator();
             if let Some(texture) = &self.texture {
                 let original = texture.size_vec2();
-                let width = (ui.available_width() - 20.).max(100.).min(original.x) * zoom;
+                // Allocate a finite scroll canvas and paint an exact page rect.
+                // Do not let an Image widget/centered auto layout resolve size
+                // against the potentially unbounded horizontal scroll content.
+                let panel_width = ui.available_width().max(1.);
                 ScrollArea::both()
                     .id_salt(("pdf", id, self.index))
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add(Image::new((texture.id(), original * (width / original.x))));
-                        });
+                    .auto_shrink([false, false])
+                    .show_viewport(ui, |ui, viewport| {
+                        let visible_width = if viewport.width().is_finite() && viewport.width() > 0. {
+                            viewport.width()
+                        } else {
+                            panel_width
+                        };
+                        let page_width = (visible_width - 20.).max(1.).min(original.x) * zoom;
+                        let page_size = original * (page_width / original.x);
+                        let canvas_width = visible_width.max(page_size.x + 20.);
+                        let (canvas, _) = ui.allocate_exact_size(
+                            vec2(canvas_width, page_size.y + 16.),
+                            Sense::hover(),
+                        );
+                        let page = Rect::from_min_size(
+                            pos2(canvas.min.x + (canvas_width - page_size.x) * 0.5, canvas.min.y + 4.),
+                            page_size,
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(page, 0., Color32::WHITE);
+                        painter.image(texture.id(), page,
+                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+                        if self.settle_until.is_some() && std::env::var_os("DT_PDF_TRACE").is_some() {
+                            eprintln!("PDF canvas: page={} texture={:?} page_rect={:?} clip={:?} viewport={:?} visible={:?}",
+                                self.index + 1, texture.id(), page, painter.clip_rect(), viewport,
+                                page.intersect(painter.clip_rect()));
+                        }
                     });
             } else if let Some(message) = &self.error {
                 ui.label(RichText::new(message).color(Color32::LIGHT_RED));
@@ -315,14 +371,26 @@ mod tests {
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("word-print.pdf");
-        let word =
-            crate::word::WordDoc::open(include_bytes!("../tests/data/word-print.docx").to_vec())
-                .unwrap();
-        let bytes = crate::word_pdf::document(&word).unwrap();
+        let source = dir.path().join("word-print.docx");
+        std::fs::write(&source, include_bytes!("../tests/data/word-print.docx")).unwrap();
+        let mut doc = crate::document::Document::open(7, &source).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        let idx = w.parts[0]
+            .paragraphs
+            .iter()
+            .position(|p| p.plain() == "DÒNG AN TOÀN")
+            .unwrap();
+        w.edit_paragraph(0, idx, "DÒNG AN TOÀN ĐÃ SỬA".into(), None, None)
+            .unwrap();
+        doc.dirty = true;
+        let bytes = doc.pdf_bytes().unwrap();
         let data = Arc::new(bytes.clone());
         for index in [0, 1, 2] {
             let rendered = raster(data.clone(), index).unwrap();
             assert_eq!(rendered.total, 3);
+            assert!(rendered.image.pixels.iter().all(|p| p.a() == 255));
             assert!(
                 rendered
                     .image
@@ -336,37 +404,65 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let mut document = crate::document::Document::open(8, &path).unwrap();
         let ctx = Context::default();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut painted = 0;
-        while painted < 3 {
-            let result = ctx.run(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 768.))),
-                    ..Default::default()
-                },
-                |ctx| crate::view::document(ctx, &mut document, 1., true).unwrap(),
-            );
-            let crate::document::Content::Pdf(view) = &document.content else {
-                panic!()
-            };
-            assert!(view.error.is_none(), "{:?}", view.error);
-            if let Some(texture) = &view.texture {
-                let id = texture.id();
-                let meshes = ctx.tessellate(result.shapes, result.pixels_per_point);
-                let visible = meshes.iter().any(|p| {
-                    matches!(&p.primitive, eframe::egui::epaint::Primitive::Mesh(m)
-                        if m.texture_id == id && m.vertices.len() >= 4
-                        && p.clip_rect.is_positive() && m.calc_bounds().intersects(p.clip_rect))
-                });
-                if visible {
-                    painted += 1;
-                } else {
-                    painted = 0;
-                }
-                assert_eq!(view.total, Some(3));
+        for (target, zoom) in [(0, 1.), (1, 1.5), (2, 1.)] {
+            if target != 0 {
+                let crate::document::Content::Pdf(view) = &mut document.content else {
+                    panic!()
+                };
+                view.index = target;
+                view.request(&ctx);
             }
-            assert!(Instant::now() < deadline, "PDF texture was not painted");
-            std::thread::sleep(Duration::from_millis(10));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut painted = 0;
+            while painted < 3 {
+                let result = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 674.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        TopBottomPanel::top("native_chrome")
+                            .exact_height(80.)
+                            .show(ctx, |ui| {
+                                ui.label("PDF");
+                            });
+                        TopBottomPanel::bottom("native_status")
+                            .exact_height(22.)
+                            .show(ctx, |ui| {
+                                ui.label("Ready");
+                            });
+                        crate::view::document(ctx, &mut document, zoom, true).unwrap();
+                    },
+                );
+                let crate::document::Content::Pdf(view) = &document.content else {
+                    panic!()
+                };
+                assert!(view.error.is_none(), "{:?}", view.error);
+                if let Some(texture) = &view.texture {
+                    let id = texture.id();
+                    let meshes = ctx.tessellate(result.shapes, result.pixels_per_point);
+                    let visible = meshes.iter().any(|p| {
+                        matches!(&p.primitive, eframe::egui::epaint::Primitive::Mesh(m)
+                            if m.texture_id == id && m.vertices.len() >= 4
+                            && p.clip_rect.is_positive()
+                            && m.calc_bounds().intersect(p.clip_rect).width() > 700.
+                            && m.calc_bounds().intersect(p.clip_rect).height() > 350.)
+                    });
+                    if visible {
+                        painted += 1;
+                    } else {
+                        painted = 0;
+                    }
+                    assert_eq!(view.total, Some(3));
+                    assert_eq!(view.index, target);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "PDF texture was not painted at page {}",
+                    target + 1
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
