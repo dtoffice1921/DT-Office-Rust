@@ -16,7 +16,7 @@ jobs:
       matrix:
         runner: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 75
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
     steps:

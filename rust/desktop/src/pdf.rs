@@ -8,6 +8,7 @@ use hayro::{
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
 };
 
 const MAX_RASTER_EDGE: f32 = 1800.0;
@@ -60,6 +61,9 @@ pub struct PdfView {
     texture: Option<TextureHandle>,
     pending: Option<mpsc::Receiver<Result<Raster, String>>>,
     error: Option<String>,
+    // After uploading a new GPU texture, settle layout and presentation across
+    // a bounded period even if no mouse or keyboard event wakes the window.
+    settle_until: Option<Instant>,
 }
 
 impl PdfView {
@@ -77,6 +81,7 @@ impl PdfView {
             texture: None,
             pending: None,
             error: None,
+            settle_until: None,
         })
     }
 
@@ -89,6 +94,7 @@ impl PdfView {
             return;
         }
         self.texture = None;
+        self.settle_until = None;
         self.error = None;
         let data = Arc::clone(&self.data);
         let index = self.index;
@@ -120,6 +126,7 @@ impl PdfView {
                         self.total = Some(r.total);
                         self.texture =
                             Some(ctx.load_texture("PDF page", r.image, TextureOptions::LINEAR));
+                        self.settle_until = Some(Instant::now() + Duration::from_millis(360));
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -135,6 +142,7 @@ impl PdfView {
     // Inactive tabs retain the PDF bytes and page number, not the raster.
     pub fn release_inactive(&mut self) {
         self.texture = None;
+        self.settle_until = None;
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok(result) => {
@@ -155,6 +163,13 @@ impl PdfView {
 
     pub fn show(&mut self, ctx: &Context, id: u64, zoom: f32) {
         self.poll(ctx);
+        if let Some(until) = self.settle_until {
+            if Instant::now() < until {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            } else {
+                self.settle_until = None;
+            }
+        }
         if self.texture.is_none() && self.pending.is_none() && self.error.is_none() {
             self.request(ctx);
         }
@@ -293,6 +308,66 @@ mod tests {
         view.release_inactive();
         assert!(view.texture.is_none());
         assert!(view.pending.is_none());
+    }
+
+    #[test]
+    fn generated_word_pdf_file_paints_visible_page_mesh_after_worker_upload() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("word-print.pdf");
+        let word =
+            crate::word::WordDoc::open(include_bytes!("../tests/data/word-print.docx").to_vec())
+                .unwrap();
+        let bytes = crate::word_pdf::document(&word).unwrap();
+        let data = Arc::new(bytes.clone());
+        for index in [0, 1, 2] {
+            let rendered = raster(data.clone(), index).unwrap();
+            assert_eq!(rendered.total, 3);
+            assert!(
+                rendered
+                    .image
+                    .pixels
+                    .iter()
+                    .filter(|c| c.r() < 160 && c.g() < 160 && c.b() < 160)
+                    .count()
+                    > 100
+            );
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let mut document = crate::document::Document::open(8, &path).unwrap();
+        let ctx = Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut painted = 0;
+        while painted < 3 {
+            let result = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 768.))),
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, &mut document, 1., true).unwrap(),
+            );
+            let crate::document::Content::Pdf(view) = &document.content else {
+                panic!()
+            };
+            assert!(view.error.is_none(), "{:?}", view.error);
+            if let Some(texture) = &view.texture {
+                let id = texture.id();
+                let meshes = ctx.tessellate(result.shapes, result.pixels_per_point);
+                let visible = meshes.iter().any(|p| {
+                    matches!(&p.primitive, eframe::egui::epaint::Primitive::Mesh(m)
+                        if m.texture_id == id && m.vertices.len() >= 4
+                        && p.clip_rect.is_positive() && m.calc_bounds().intersects(p.clip_rect))
+                });
+                if visible {
+                    painted += 1;
+                } else {
+                    painted = 0;
+                }
+                assert_eq!(view.total, Some(3));
+            }
+            assert!(Instant::now() < deadline, "PDF texture was not painted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

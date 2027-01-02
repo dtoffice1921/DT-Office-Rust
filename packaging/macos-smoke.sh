@@ -196,6 +196,7 @@ DT_WORD_PRINT_SMOKE_DIR="$work/print" cargo +stable test --locked --manifest-pat
 cmp rust/desktop/tests/data/word-print.docx "$work/print/word-after-undo.docx"
 swift packaging/word-print-check.swift "$work/print/word-print.pdf"
 run_case word_print_pdf "$work/print/word-print.pdf"
+swift packaging/pdf-window-check.swift "$report/word_print_pdf.png"
 run_case word_print_preview rust/desktop/tests/data/word-print.docx --word-print-preview
 
 
