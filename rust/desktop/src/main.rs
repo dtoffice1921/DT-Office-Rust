@@ -10,6 +10,7 @@ mod picker;
 mod picture;
 mod view;
 mod word;
+mod word_fonts;
 mod word_layout;
 mod xlsx_preserve;
 use document::{Content, Document};
@@ -93,6 +94,7 @@ impl Office {
         fonts
             .families
             .insert(FontFamily::Name("strong".into()), bold);
+        crate::word_fonts::remember_definitions(ctx, &fonts);
         ctx.set_fonts(fonts);
         ctx.style_mut(|s| {
             s.spacing.button_padding = vec2(11., 6.);
@@ -410,6 +412,15 @@ impl Office {
                     if let Content::Word(w) = &mut d.content {
                         w.show_paper = true;
                         w.query = "DÒNG THÂN BÀI SAU HỘP".into();
+                        w.find_next();
+                    }
+                }
+            } else if path == "--word-paper-style-view" {
+                o.zoom = 0.86;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        w.show_paper = true;
+                        w.query = "KẾ THỪA XANH".into();
                         w.find_next();
                     }
                 }
@@ -1323,7 +1334,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α40");
+                        ui.weak("DT Office   /   Rust 2.0 α41");
                     });
                 });
             });

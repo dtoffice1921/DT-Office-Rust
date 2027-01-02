@@ -208,6 +208,7 @@ pub fn document(ctx: &Context, d: &mut Document, zoom: f32, sidebar: bool) -> Re
         return Ok(());
     }
     if let Content::Word(word) = &mut d.content {
+        crate::word_fonts::load_pending(ctx);
         word_view(ctx, word, id, zoom, &mut d.dirty);
         return Ok(());
     }
@@ -503,7 +504,9 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
     }
     CentralPanel::default().show(ctx, |ui| {
         ui.heading("Docs · Chỉnh sửa bảo toàn tệp gốc");
-        ui.weak("Sửa chữ, Enter/dán nhiều dòng, Shift+Enter ngắt dòng mềm; Backspace đầu đoạn, Delete cuối đoạn ghép hai đoạn đơn giản cùng thuộc tính. Giữ bảng, ảnh, công thức và ngắt phần. Hiển thị kiểu chữ trực tiếp gần đúng; chưa phải bố cục Word.");
+        ui.weak("Sửa chữ, Enter/dán nhiều dòng, Shift+Enter ngắt dòng mềm; Backspace đầu đoạn, Delete cuối đoạn ghép hai đoạn đơn giản cùng thuộc tính. Giữ bảng, ảnh, công thức và ngắt phần. Hiển thị style kế thừa và phông trên máy (thay thế nếu thiếu); chưa phải bố cục Word.");
+        if word.styles.partial {ui.weak("Có style không xác định hoặc vòng kế thừa; dùng mặc định, không đổi dữ liệu.");}
+        if word.styles.loaded {if let Some((found,attempted))=crate::word_fonts::status(ctx){ui.weak(format!("Style kế thừa · phông tìm được trong phiên: {found}/{attempted} biến thể; thay thế khi thiếu."));}}
         if let Some(reason) = &word.locked_reason {ui.colored_label(Color32::from_rgb(190, 110, 30), reason);}
         ui.horizontal_wrapped(|ui|{
             for (i,part) in word.parts.iter().enumerate(){
@@ -612,7 +615,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                         if word_empty_button(ui,word,id,part_index,idx,false) {
                             // Explicit action; keep the original empty XML until clicked.
                         } else if locked||!editable||(word.body_range.is_some()&&!word.parts[part_index].paragraphs[idx].continuous_editable()){
-                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
+                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){imported_readonly_label(ui,word,&word.parts[part_index].paragraphs[idx],None,zoom);}
                             if has_page_break{ui.label("Ngắt trang thủ công · giữ nguyên");}
                             if has_picture{ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");}
                             if has_equation {ui.label("Công thức Equation · giữ nguyên");if !tokens.is_empty(){ui.weak(format!("Ký hiệu gốc (không phải bố cục): {tokens}"));}}
@@ -1046,7 +1049,7 @@ fn word_section_hf_tools(
             .filter(|(old, _)| *old == current)
             .is_some_and(|(_, v)| v);
         ui.horizontal_wrapped(|ui| {
-            let checkbox = ui.add_enabled(
+            let _checkbox = ui.add_enabled(
                 unlocked,
                 Checkbox::new(
                     &mut confirmed,
@@ -1055,7 +1058,7 @@ fn word_section_hf_tools(
             );
             #[cfg(test)]
             ctx.data_mut(|d| {
-                d.insert_temp(Id::new(("word-hf-action", id, "confirm")), checkbox.rect)
+                d.insert_temp(Id::new(("word-hf-action", id, "confirm")), _checkbox.rect)
             });
             let btn = ui.add_enabled(unlocked && confirmed, Button::new("Liên kết phần trước"));
             #[cfg(test)]
@@ -1113,6 +1116,7 @@ fn word_section_hf_tools(
 fn imported_run_job(
     ui: &Ui,
     p: &crate::word::Paragraph,
+    styles: &crate::word::StyleSheet,
     values: Option<&[String]>,
     range: Option<std::ops::Range<usize>>,
     highlight: Option<std::ops::Range<usize>>,
@@ -1121,9 +1125,10 @@ fn imported_run_job(
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width.max(32.);
-    job.justify = p.alignment == Some(crate::composer::Align::Justify);
+    let para = styles.paragraph(p);
+    job.justify = para.alignment == Some(crate::composer::Align::Justify);
     let mut offset = 0usize;
-    let spacing = p.spacing.as_deref();
+    let spacing = para.spacing.as_ref();
     for (i, r) in p.runs.iter().enumerate() {
         let s = values.map_or(r.text.as_str(), |v| v[i].as_str());
         let n = s.chars().count();
@@ -1134,24 +1139,18 @@ fn imported_run_job(
             .as_ref()
             .map_or(n, |r| r.end.saturating_sub(offset).min(n));
         if start < end {
-            let st = r.style;
+            let st = styles.run(&para, r);
             let size = st.half_points.map_or(16., |v| v as f32 * 2. / 3.) * zoom;
             let color = st
                 .color
                 .map_or(Color32::BLACK, |[r, g, b]| Color32::from_rgb(r, g, b));
-            let font_id = if st.bold
-                && ui.fonts(|f| f.families().contains(&FontFamily::Name("strong".into())))
-            {
-                font(size)
-            } else {
-                FontId::proportional(size)
-            };
+            let (font_id, italic) = crate::word_fonts::font(ui, &st, size);
             let mut fmt = TextFormat {
                 line_height: spacing
                     .and_then(|s| s.preview_height(ui.fonts(|f| f.row_height(&font_id)), zoom)),
                 font_id,
                 color,
-                italics: st.italic,
+                italics: italic,
                 underline: if st.underline {
                     Stroke::new(1_f32, color)
                 } else {
@@ -1184,8 +1183,8 @@ fn imported_run_job(
     }
     job
 }
-fn imported_gap(p: &crate::word::Paragraph, first: bool) -> u32 {
-    if p.contextual_spacing {
+fn imported_gap(p: &crate::word::EffectiveParagraph, first: bool) -> u32 {
+    if p.contextual {
         return 0;
     }
     p.spacing
@@ -1197,6 +1196,7 @@ fn imported_gap(p: &crate::word::Paragraph, first: bool) -> u32 {
 fn imported_measure(
     ui: &Ui,
     p: &crate::word::Paragraph,
+    styles: &crate::word::StyleSheet,
     width: u32,
 ) -> Option<crate::word_layout::MeasuredParagraph> {
     use crate::word_layout::{MeasuredLine, MeasuredParagraph};
@@ -1218,6 +1218,7 @@ fn imported_measure(
     let job = imported_run_job(
         ui,
         p,
+        styles,
         None,
         None,
         None,
@@ -1255,10 +1256,11 @@ fn imported_measure(
     if end != text.chars().count() || lines.is_empty() {
         return None;
     }
+    let para = styles.paragraph(p);
     Some(MeasuredParagraph {
         lines,
-        before: imported_gap(p, true),
-        after: imported_gap(p, false),
+        before: imported_gap(&para, true),
+        after: imported_gap(&para, false),
         padding: 90,
     })
 }
@@ -1327,6 +1329,8 @@ fn word_fragment_editor(
     pending: &mut Option<ImportedFragmentEdit>,
 ) {
     let p = &word.parts[0].paragraphs[idx];
+    let styles = &word.styles;
+    let para = styles.paragraph(p);
     let full = p.plain();
     let len = full.chars().count();
     if start >= end || end > len {
@@ -1336,18 +1340,18 @@ fn word_fragment_editor(
     let original = char_slice(&full, start..end);
     let left = char_slice(&full, 0..start);
     let right = char_slice(&full, end..len);
-    let align = match p.alignment {
+    let align = match para.alignment {
         Some(crate::composer::Align::Center) => egui::Align::Center,
         Some(crate::composer::Align::Right) => egui::Align::Max,
         _ => egui::Align::Min,
     };
     let before = if start == 0 {
-        imported_gap(p, true) as f32 * zoom / 15.
+        imported_gap(&para, true) as f32 * zoom / 15.
     } else {
         0.
     };
     let after = if end == len {
-        imported_gap(p, false) as f32 * zoom / 15.
+        imported_gap(&para, false) as f32 * zoom / 15.
     } else {
         0.
     };
@@ -1368,7 +1372,16 @@ fn word_fragment_editor(
         }
     });
     if word.body_range.is_some() || word.locked_reason.is_some() {
-        let mut job = imported_run_job(ui, p, None, Some(start..end), highlight, width - 8., zoom);
+        let mut job = imported_run_job(
+            ui,
+            p,
+            styles,
+            None,
+            Some(start..end),
+            highlight,
+            width - 8.,
+            zoom,
+        );
         job.halign = align;
         ui.label(job);
         ui.add_space(after);
@@ -1490,7 +1503,7 @@ fn word_fragment_editor(
     let mut text = original.clone();
     let mut layouter = |ui: &Ui, value: &str, w: f32| {
         let job = if value == original {
-            imported_run_job(ui, p, None, Some(start..end), None, w, zoom)
+            imported_run_job(ui, p, styles, None, Some(start..end), None, w, zoom)
         } else {
             let new_full = format!("{left}{value}{right}");
             let local = fragment_difference(&original, value, selection.clone(), None);
@@ -1499,6 +1512,7 @@ fn word_fragment_editor(
                 imported_run_job(
                     ui,
                     p,
+                    styles,
                     Some(&values),
                     Some(start..start + value.chars().count()),
                     None,
@@ -1593,7 +1607,9 @@ fn word_paper_view(
 ) {
     use crate::word_layout::{self, Item};
     const GROUP: usize = 8;
-    let pages = match word_layout::pages_measured(word, |p, width| imported_measure(ui, p, width)) {
+    let pages = match word_layout::pages_measured(word, |p, width| {
+        imported_measure(ui, p, &word.styles, width)
+    }) {
         Ok(p) => p,
         Err(e) => {
             ui.colored_label(Color32::DARK_RED, e);
@@ -1711,7 +1727,7 @@ fn word_paper_view(
             word.format_target = None;
         }
     });
-    ui.weak("Đo dòng chữ trực tiếp theo khổ giấy; đoạn dài thường chia qua trang, sửa chữ tại chỗ. Bố cục style kế thừa, bảng phức tạp, đối tượng/ảnh/Equation, chẵn-lẻ, ngắt mềm/phần liên tục vẫn ước lượng; chưa dùng làm bản in.");
+    ui.weak("Đo dòng theo style trực tiếp/kế thừa và phông trên máy; sửa đoạn dài qua trang. Bảng phức tạp, thụt lề/danh sách, đối tượng/ảnh/Equation, chẵn-lẻ và ngắt mềm/phần liên tục vẫn ước lượng; chưa dùng làm bản in.");
     let scale = zoom.clamp(0.25, 2.5) / 15.;
     let mut jump_hf = None;
     let mut jump_table = None;
@@ -1765,7 +1781,7 @@ fn word_paper_view(
                                         else{
                                             let p=&word.parts[0].paragraphs[idx];
                                             let plain=p.plain();
-                                            if !plain.is_empty(){ui.label(RichText::new(plain).size(15.*zoom));}
+                                            if !plain.is_empty(){imported_readonly_label(ui,word,p,None,zoom);}
                                             if p.has_page_break||p.page_break_before{ui.weak("Ngắt trang gốc");}
                                             if p.has_picture{ui.label("Ảnh/hình/hộp văn bản · giữ nguyên");}
                                             if p.has_equation{ui.label(format!("Equation · {}",p.equation_tokens.join(" "))); }
@@ -1867,6 +1883,45 @@ fn word_paper_view(
         word.format_target = None;
     }
 }
+fn imported_readonly_label(
+    ui: &mut Ui,
+    word: &crate::word::WordDoc,
+    p: &crate::word::Paragraph,
+    values: Option<&[String]>,
+    zoom: f32,
+) {
+    let para = word.styles.paragraph(p);
+    let before = imported_gap(&para, true) as f32 * zoom / 15.;
+    let after = imported_gap(&para, false) as f32 * zoom / 15.;
+    if before > 0. {
+        ui.add_space(before);
+    }
+    let mut job = imported_run_job(
+        ui,
+        p,
+        &word.styles,
+        values,
+        None,
+        None,
+        ui.available_width().max(32.),
+        zoom,
+    );
+    job.halign = match para.alignment {
+        Some(crate::composer::Align::Center) => egui::Align::Center,
+        Some(crate::composer::Align::Right) => egui::Align::Max,
+        _ => egui::Align::Min,
+    };
+    if ui.visuals().dark_mode && !word.show_paper {
+        Frame::new().fill(Color32::WHITE).show(ui, |ui| {
+            ui.label(job);
+        });
+    } else {
+        ui.label(job);
+    }
+    if after > 0. {
+        ui.add_space(after);
+    }
+}
 fn word_paper_hf(ui: &mut Ui, word: &crate::word::WordDoc, part: usize, number: u32, zoom: f32) {
     for p in word.parts[part]
         .paragraphs
@@ -1874,13 +1929,9 @@ fn word_paper_hf(ui: &mut Ui, word: &crate::word::WordDoc, part: usize, number: 
         .filter(|p| !p.embedded)
         .take(20)
     {
-        let text = p.preview_page_text(number);
-        if !text.is_empty() {
-            ui.label(
-                RichText::new(text)
-                    .size(12. * zoom)
-                    .color(Color32::DARK_GRAY),
-            );
+        let values = p.preview_page_runs(number);
+        if values.iter().any(|v| !v.is_empty()) {
+            imported_readonly_label(ui, word, p, Some(&values), zoom);
         }
         if p.has_picture || p.has_equation {
             ui.weak("Đối tượng đầu/chân trang · giữ nguyên");
@@ -2577,7 +2628,8 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
             let runs=check(word,kind);
             let all=runs.as_ref().ok().is_some_and(|runs|{
                 let (p,i,_,_)=target.as_ref().unwrap();
-                runs.iter().all(|&n|{let st=word.parts[*p].paragraphs[*i].runs[n].style;
+                let para=&word.parts[*p].paragraphs[*i];let effective=word.styles.paragraph(para);
+                runs.iter().all(|&n|{let st=word.styles.run(&effective,&para.runs[n]);
                     match kind{StyleKind::Bold=>st.bold,StyleKind::Italic=>st.italic,_=>st.underline}})
             });
             let response=ui.add_enabled(runs.is_ok(),Button::new(label).selected(all))
@@ -2594,12 +2646,13 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
             let current=fonts.as_ref().ok().and_then(|runs|{
                 let (p,i,_,_)=target.as_ref()?;
                 let para=&word.parts[*p].paragraphs[*i];
-                let font=para.runs[*runs.first()?].style.font?;
-                runs.iter().all(|&n|para.runs[n].style.font==Some(font)).then_some(font)
+                let effective=word.styles.paragraph(para);
+                let font=word.styles.run(&effective,&para.runs[*runs.first()?]).font?;
+                runs.iter().all(|&n|word.styles.run(&effective,&para.runs[n]).font.as_deref()==Some(font.as_str())).then_some(font)
             });
-            let font_menu=ui.menu_button(current.map_or("Phông chữ",|f|crate::composer::FONTS[f]),|ui|{
+            let font_menu=ui.menu_button(current.as_deref().unwrap_or("Phông chữ"),|ui|{
                 for (index,name) in crate::composer::FONTS.iter().enumerate(){
-                    let item=ui.selectable_label(current==Some(index),*name);
+                    let item=ui.selectable_label(current.as_deref()==Some(*name),*name);
                     #[cfg(test)]
                     ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-font-choice",id,index)),item.rect));
                     if item.clicked(){match apply(word,StyleEdit::Font(index)){Ok(changed)=>{*dirty|=changed;word.tool_notice.clear();},Err(e)=>word.tool_notice=e}ui.close_menu();}
@@ -2607,7 +2660,7 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
             });
             #[cfg(test)]
             ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-font-menu",id)),font_menu.response.rect));
-            font_menu.response.on_hover_text("Ghi phông trong DOCX; xem trước dùng phông cài sẵn, không mô phỏng phông Word.");
+            font_menu.response.on_hover_text("Ghi phông trực tiếp trong DOCX; xem trước tìm phông trên máy, dùng phông thay thế nếu thiếu.");
         }).response.on_disabled_hover_text(fonts.err().unwrap_or_default());
         let sizes=check(word,StyleKind::Size);
         ui.add_enabled_ui(sizes.is_ok(),|ui|{
@@ -2648,7 +2701,7 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
         use crate::composer::Align;
         let paragraph=target.as_ref().ok_or("Đặt con trỏ trong đoạn").and_then(|(p,i,_,_)|word.can_align(*p,*i).map_err(|_|"Đoạn không hỗ trợ căn an toàn"));
         for (align,label) in [(Align::Left,"Trái"),(Align::Center,"Giữa"),(Align::Right,"Phải"),(Align::Justify,"Đều")]{
-            let current=target.as_ref().and_then(|(p,i,_,_)|word.parts.get(*p)?.paragraphs.get(*i)?.alignment);
+            let current=target.as_ref().and_then(|(p,i,_,_)|word.styles.paragraph(word.parts.get(*p)?.paragraphs.get(*i)?).alignment);
             let response=ui.add_enabled(paragraph.is_ok(),Button::new(label).selected(current==Some(align)))
                 .on_disabled_hover_text(paragraph.as_ref().err().copied().unwrap_or_default());
             #[cfg(test)]
@@ -2660,7 +2713,7 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
             let edit_for=|n|match kind{0=>SpacingEdit::Line(n),1=>SpacingEdit::Before(n),_=>SpacingEdit::After(n)};
             let allowed=paragraph.is_ok()&&target.as_ref().is_some_and(|(p,i,_,_)|word.can_space(*p,*i,edit_for(if kind==0{240}else{0})).is_ok());
             let current=target.as_ref().and_then(|(p,i,_,_)| {
-                let s=word.parts.get(*p)?.paragraphs.get(*i)?.spacing.as_ref()?;
+                let s=word.styles.paragraph(word.parts.get(*p)?.paragraphs.get(*i)?).spacing?;
                 match kind{0=>s.auto_line(),1=>s.before(),_=>s.after()}
             });
             let label=match (kind,current) {
@@ -2707,14 +2760,16 @@ fn word_paragraph_editor(
         word.reveal_split_focus = None;
     }
     let p = &word.parts[part].paragraphs[idx];
-    let align = match p.alignment {
+    let styles = &word.styles;
+    let effective = styles.paragraph(p);
+    let align = match effective.alignment {
         Some(crate::composer::Align::Center) => egui::Align::Center,
         Some(crate::composer::Align::Right) => egui::Align::Max,
         _ => egui::Align::Min,
     };
-    let spacing = p.spacing.as_deref();
+    let spacing = effective.spacing.as_ref();
     let gap = |n: Option<u16>| {
-        if p.contextual_spacing {
+        if effective.contextual {
             0.
         } else {
             n.map_or(0., |v| (v as f32 * zoom / 15.).clamp(0., 96. * zoom))
@@ -2739,10 +2794,6 @@ fn word_paragraph_editor(
     let soft_break=ui.memory(|m|m.has_focus(widget))&&ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if *modifiers==Modifiers::SHIFT)));
     let original = p.plain();
     if let Some(range) = word.body_range {
-        let mut job = egui::text::LayoutJob::default();
-        job.halign = align;
-        job.justify = p.alignment == Some(crate::composer::Align::Justify);
-        job.wrap.max_width = ui.available_width().max(40.);
         let highlight = if part == 0 && !grid && (range.start.0..=range.end.0).contains(&idx) {
             Some(
                 (if idx == range.start.0 {
@@ -2758,53 +2809,17 @@ fn word_paragraph_editor(
         } else {
             None
         };
-        let mut offset = 0;
-        for run in &p.runs {
-            let st = run.style;
-            let size = st.half_points.map_or(16., |n| n as f32 * 2. / 3.) * zoom;
-            let color = st
-                .color
-                .map_or(Color32::BLACK, |[r, g, b]| Color32::from_rgb(r, g, b));
-            let mut format = TextFormat {
-                font_id: if st.bold
-                    && ui.fonts(|f| f.families().contains(&FontFamily::Name("strong".into())))
-                {
-                    font(size)
-                } else {
-                    FontId::proportional(size)
-                },
-                color,
-                italics: st.italic,
-                underline: if st.underline {
-                    Stroke::new(1.0_f32, color)
-                } else {
-                    Stroke::NONE
-                },
-                ..Default::default()
-            };
-            let count = run.text.chars().count();
-            let mut lo = 0;
-            let mut hi = 0;
-            if let Some(r) = &highlight {
-                lo = r.start.saturating_sub(offset).min(count);
-                hi = r.end.saturating_sub(offset).min(count);
-            }
-            if lo < hi {
-                let chars = run.text.chars().collect::<Vec<_>>();
-                job.append(&chars[..lo].iter().collect::<String>(), 0., format.clone());
-                format.background = Color32::from_rgb(172, 205, 255);
-                job.append(
-                    &chars[lo..hi].iter().collect::<String>(),
-                    0.,
-                    format.clone(),
-                );
-                format.background = Color32::TRANSPARENT;
-                job.append(&chars[hi..].iter().collect::<String>(), 0., format);
-            } else {
-                job.append(&run.text, 0., format);
-            }
-            offset += count;
-        }
+        let mut job = imported_run_job(
+            ui,
+            p,
+            styles,
+            None,
+            None,
+            highlight,
+            ui.available_width().max(40.),
+            zoom,
+        );
+        job.halign = align;
         if before > 0. {
             ui.add_space(before);
         }
@@ -2874,7 +2889,7 @@ fn word_paragraph_editor(
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = width;
         // Justification is approximate, not the Word layout engine.
-        job.justify = p.alignment == Some(crate::composer::Align::Justify);
+        job.justify = effective.alignment == Some(crate::composer::Align::Justify);
         let preview = if value == original {
             None
         } else {
@@ -2892,7 +2907,7 @@ fn word_paragraph_editor(
                 },
             );
         } else {
-            job = imported_run_job(ui, p, preview.as_deref(), None, None, width, zoom);
+            job = imported_run_job(ui, p, styles, preview.as_deref(), None, None, width, zoom);
         }
         ui.fonts(|fonts| fonts.layout_job(job))
     };
@@ -3048,7 +3063,7 @@ fn word_cell_paragraph(
     if word.locked_reason.is_some() || !p.editable() || word.body_range.is_some() {
         let plain = p.plain();
         if !plain.is_empty() {
-            ui.label(RichText::new(plain).size(14. * zoom));
+            imported_readonly_label(ui, word, p, None, zoom);
         }
         if p.has_picture {
             ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");
@@ -4244,6 +4259,119 @@ mod measured_import_tests {
         b
     }
     #[test]
+    fn inherited_style_measures_and_toolbar_explicit_off() {
+        let bytes = include_bytes!("../tests/data/inherited-style.docx");
+        let td = tempfile::tempdir().unwrap();
+        let source = td.path().join("style.docx");
+        std::fs::write(&source, bytes).unwrap();
+        let mut doc = crate::document::Document::open(411, &source).unwrap();
+        let ctx = egui::Context::default();
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen()),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let p = &w.parts[0].paragraphs[1];
+                    let actual = imported_measure(ui, p, &w.styles, 4500).unwrap();
+                    let fallback =
+                        imported_measure(ui, p, &crate::word::StyleSheet::default(), 4500).unwrap();
+                    assert!(
+                        actual.lines.len() > fallback.lines.len(),
+                        "inherited font size must affect wrapping"
+                    );
+                    let para = w.styles.paragraph(&w.parts[0].paragraphs[0]);
+                    let galley = imported_run_job(
+                        ui,
+                        &w.parts[0].paragraphs[0],
+                        &w.styles,
+                        None,
+                        None,
+                        None,
+                        600.,
+                        1.,
+                    );
+                    assert_eq!(para.alignment, Some(crate::composer::Align::Center));
+                    assert!(galley.sections.iter().any(|s| s.format.font_id.size == 24.
+                        && s.format.color == Color32::from_rgb(0, 83, 190)));
+                });
+            },
+        );
+        let render = |doc: &mut crate::document::Document, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen()),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, doc, 1., true).unwrap(),
+            );
+        };
+        render(&mut doc, vec![]);
+        render(&mut doc, vec![]);
+        let widget = Id::new(("word-paragraph", 411u64, 0usize, 0usize, false));
+        let mut state = TextEdit::load_state(&ctx, widget).unwrap();
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        let len = w.parts[0].paragraphs[0].runs[0].text.chars().count();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(len),
+            )));
+        state.store(&ctx, widget);
+        ctx.memory_mut(|m| m.request_focus(widget));
+        render(&mut doc, vec![]);
+        render(&mut doc, vec![]);
+        let pos = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("word-format", 411u64, "B"))))
+            .unwrap()
+            .center();
+        render(&mut doc, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render(
+                &mut doc,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        render(&mut doc, vec![]);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        let p = &w.parts[0].paragraphs[0];
+        assert!(
+            !w.styles.run(&w.styles.paragraph(p), &p.runs[0]).bold,
+            "{}",
+            w.tool_notice
+        );
+        let output = td.path().join("style-edited.docx");
+        doc.save(&output).unwrap();
+        let edited = std::fs::read(&output).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        assert_eq!(write(w), bytes);
+        assert!(w.redo());
+        assert_eq!(write(w), edited);
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+        if let Ok(dir) = std::env::var("DT_WORD_STYLE_SMOKE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join("style-edited.docx"), edited).unwrap();
+        }
+    }
+    #[test]
     fn measured_imported_paragraph_graphemes_coverage_and_section_number() {
         use unicode_segmentation::UnicodeSegmentation;
         let w = WordDoc::open(SOURCE.to_vec()).unwrap();
@@ -4256,12 +4384,15 @@ mod measured_import_tests {
             },
             |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    let narrower = imported_measure(ui, &w.parts[0].paragraphs[0], 3500).unwrap();
-                    let wider = imported_measure(ui, &w.parts[0].paragraphs[0], 7500).unwrap();
+                    let narrower =
+                        imported_measure(ui, &w.parts[0].paragraphs[0], &w.styles, 3500).unwrap();
+                    let wider =
+                        imported_measure(ui, &w.parts[0].paragraphs[0], &w.styles, 7500).unwrap();
                     assert!(narrower.lines.len() > wider.lines.len());
-                    let pages =
-                        word_layout::pages_measured(&w, |p, width| imported_measure(ui, p, width))
-                            .unwrap();
+                    let pages = word_layout::pages_measured(&w, |p, width| {
+                        imported_measure(ui, p, &w.styles, width)
+                    })
+                    .unwrap();
                     let firsts = pages.iter().filter(|p| p.section == 0).collect::<Vec<_>>();
                     println!(
                         "Measured preview: {} pages, {} in section A",

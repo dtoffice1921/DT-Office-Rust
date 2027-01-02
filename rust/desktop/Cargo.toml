@@ -1,6 +1,6 @@
 [package]
 name = "dt-office"
-version = "2.0.0-alpha.40"
+version = "2.0.0-alpha.41"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -18,6 +18,8 @@ hayro = "0.10.0"
 krilla = { version = "0.8.2", default-features = false, features = ["simple-text"] }
 rustybuzz = "0.20.1"
 unicode-segmentation = "1"
+fontdb = "0.23.0"
+ab_glyph = "0.2"
 arboard = { version = "3.7.0", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 

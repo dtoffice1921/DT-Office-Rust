@@ -300,6 +300,7 @@ fn push_page(
     });
     Ok(())
 }
+#[cfg(test)]
 pub fn pages(word: &WordDoc) -> Result<Vec<Page>, String> {
     pages_measured(word, |_, _| None)
 }

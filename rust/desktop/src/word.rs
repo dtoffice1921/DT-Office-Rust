@@ -5,6 +5,8 @@ use crate::ooxml;
 #[path = "word_hf.rs"]
 mod hf;
 pub use hf::{SectionHfKind, SectionHfVariant};
+#[path = "word_styles.rs"]
+mod styles;
 use quick_xml::{
     NsReader,
     escape::{escape, unescape},
@@ -17,6 +19,7 @@ use std::{
     io::{Cursor, Read, Seek, Write},
     ops::Range,
 };
+pub use styles::{EffectiveParagraph, EffectiveRun, StyleSheet};
 use zip::{ZipArchive, ZipWriter};
 
 type Result<T> = std::result::Result<T, String>;
@@ -413,6 +416,7 @@ impl StyleAnchor {
 }
 #[derive(Debug)]
 pub struct Run {
+    preview_hint: Option<styles::RunHint>,
     tag: Range<usize>,
     span: Range<usize>,
     original: String,
@@ -828,6 +832,7 @@ impl ParagraphPieces {
 }
 #[derive(Debug)]
 pub struct Paragraph {
+    preview_hint: Option<styles::ParaHint>,
     pub location: String,
     // Text inside drawings/text boxes or an AlternateContent branch is
     // preserved and previewed separately; it is not ordinary body flow.
@@ -852,21 +857,29 @@ impl Paragraph {
     pub fn plain(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
-    pub fn preview_page_text(&self, number: u32) -> String {
-        let mut text = String::new();
+    pub fn preview_page_runs(&self, number: u32) -> Vec<String> {
         let mut last = None;
-        for r in &self.runs {
-            if let Some(field) = r.page_field {
-                if last != Some(field) {
-                    text.push_str(&number.to_string());
+        self.runs
+            .iter()
+            .map(|r| {
+                if let Some(field) = r.page_field {
+                    let text = if last != Some(field) {
+                        number.to_string()
+                    } else {
+                        String::new()
+                    };
+                    last = Some(field);
+                    text
+                } else {
+                    last = None;
+                    r.text.clone()
                 }
-                last = Some(field);
-            } else {
-                text.push_str(&r.text);
-                last = None;
-            }
-        }
-        text
+            })
+            .collect()
+    }
+    #[cfg(test)]
+    pub fn preview_page_text(&self, number: u32) -> String {
+        self.preview_page_runs(number).concat()
     }
     pub fn editable(&self) -> bool {
         !self.protected && !self.merge_continuation && !self.runs.is_empty()
@@ -1910,6 +1923,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                             }
                         }
                         paragraphs[p].runs.push(Run {
+                            preview_hint: None,
                             tag: start..end,
                             span: end..end,
                             original: "\n".into(),
@@ -2208,6 +2222,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     .is_some_and(|v| v != "restart")
                             });
                         paragraphs.push(Paragraph {
+                            preview_hint: None,
                             location,
                             embedded,
                             merge_continuation,
@@ -2364,6 +2379,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     p.protected = true;
                                 }
                                 p.runs.push(Run {
+                                    preview_hint: None,
                                     tag: t.tag,
                                     span,
                                     original: decoded.clone(),
@@ -2460,6 +2476,7 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
             p.blank_context = false;
         }
     }
+    styles::attach_hints(&source, &mut paragraphs);
     Ok(Part {
         title: kind.title().into(),
         name,
@@ -3469,7 +3486,7 @@ impl Part {
                     .iter()
                     .map(|p| {
                         p.location.len()
-                            + 496
+                            + 608
                             + p.split_anchor.new_opening.len()
                             + p.spacing.as_ref().map_or(0, |s| {
                                 256 + s.values.iter().flatten().map(|v| v.len()).sum::<usize>()
@@ -3484,7 +3501,7 @@ impl Part {
                                 .map(|r| {
                                     r.text.len()
                                         + r.original.len()
-                                        + 512
+                                        + 672
                                         + r.style_anchor
                                             .as_ref()
                                             .map_or(0, |a| a.rpr_children.len() * 16)
@@ -3523,6 +3540,7 @@ struct TableDeletePlan {
 }
 pub struct WordDoc {
     bytes: Vec<u8>,
+    pub styles: StyleSheet,
     pub parts: Vec<Part>,
     pub locked_reason: Option<String>,
     pub part_index: usize,
@@ -3574,11 +3592,17 @@ impl WordDoc {
             .any(|s| s.to_ascii_lowercase().starts_with("_xmlsignatures/"))
             || (names.contains("_rels/.rels")
                 && xml(&mut z, "_rels/.rels")?.contains("/digital-signature/origin"));
-        let links = if names.contains(REL) {
-            relationships(&xml(&mut z, REL)?)?
+        let rel_xml = if names.contains(REL) {
+            Some(xml(&mut z, REL)?)
+        } else {
+            None
+        };
+        let links = if let Some(rel) = rel_xml.as_ref() {
+            relationships(rel)?
         } else {
             vec![]
         };
+        let mut styles = StyleSheet::read(&mut z, &names, rel_xml.as_deref());
         let mut locked_reason = if signed {
             Some("Tài liệu có chữ ký số; chỉ cho phép lưu bản sao nguyên vẹn.".into())
         } else {
@@ -3647,9 +3671,11 @@ impl WordDoc {
             locked_reason =
                 Some("Tài liệu có bảo vệ chỉnh sửa; chỉ cho phép lưu bản sao nguyên vẹn.".into());
         }
+        styles.note_hints(&parts);
         drop(z);
         Ok(Self {
             bytes,
+            styles,
             parts,
             locked_reason,
             part_index: 0,
@@ -9433,6 +9459,19 @@ mod tests {
             "{before:?} -> {doubled:?}"
         );
         let next_before = ctx.data(|d| d.get_temp::<Rect>(next_key)).unwrap();
+        // With inherited paragraph styles the original gaps need not be zero.
+        // Check the actual displayed delta against the resolved previous gaps,
+        // while still requiring the precise direct properties in the saved XML.
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        let spacing = w
+            .styles
+            .paragraph(&w.parts[0].paragraphs[0])
+            .spacing
+            .unwrap_or_default();
+        let previous_before = spacing.before().unwrap_or(0) as f32;
+        let previous_after = spacing.after().unwrap_or(0) as f32;
         click(&mut doc, Id::new(("word-spacing-menu", 72u64, 1i32)));
         click(
             &mut doc,
@@ -9440,7 +9479,13 @@ mod tests {
         );
         render(&mut doc, RawInput::default());
         let first_gap = ctx.data(|d| d.get_temp::<Rect>(rect_key)).unwrap();
-        assert!(first_gap.top() >= doubled.top() + 7.);
+        let expected_before = (120. - previous_before) / 15.;
+        assert!(
+            (first_gap.top() - doubled.top() - expected_before).abs() < 3.,
+            "{} vs {}",
+            first_gap.top() - doubled.top(),
+            expected_before
+        );
         click(&mut doc, Id::new(("word-spacing-menu", 72u64, 2i32)));
         click(
             &mut doc,
@@ -9448,7 +9493,13 @@ mod tests {
         );
         render(&mut doc, RawInput::default());
         let next_after = ctx.data(|d| d.get_temp::<Rect>(next_key)).unwrap();
-        assert!(next_after.top() >= next_before.top() + 23.);
+        let expected_delta = (360. - previous_before - previous_after) / 15.;
+        assert!(
+            (next_after.top() - next_before.top() - expected_delta).abs() < 3.,
+            "{} vs {}",
+            next_after.top() - next_before.top(),
+            expected_delta
+        );
         let crate::document::Content::Word(w) = &mut doc.content else {
             panic!()
         };
