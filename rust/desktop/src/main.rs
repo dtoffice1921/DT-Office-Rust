@@ -413,6 +413,24 @@ impl Office {
                         w.find_next();
                     }
                 }
+            } else if path == "--word-paper-section-view" {
+                o.zoom = 0.48;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        w.show_paper = true;
+                        w.query = "Phần B. Kết luận mô phỏng".into();
+                        w.find_next();
+                    }
+                }
+            } else if path == "--word-section-second-view" {
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        w.show_sections = true;
+                        ctx.data_mut(|data| {
+                            data.insert_temp(Id::new(("word-section-edit-selection", d.id)), 1usize)
+                        });
+                    }
+                }
             } else if path == "--word-section-view" {
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
                     if let Content::Word(w) = &mut d.content {
@@ -1281,7 +1299,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α37");
+                        ui.weak("DT Office   /   Rust 2.0 α38");
                     });
                 });
             });

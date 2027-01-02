@@ -1061,6 +1061,209 @@ pub struct SectionLayout {
     pub page_start: Option<u32>,
     pub references: Vec<(String, String, String)>,
 }
+#[derive(Debug, Clone, Copy)]
+pub enum SectionEdit {
+    Paper {
+        width: u32,
+        height: u32,
+        landscape: bool,
+    },
+    Margins([i32; 4]), // top, right, bottom, left, in twips
+    PageStart(Option<u32>),
+}
+
+// Locate only section properties belonging to direct body paragraphs or the
+// final body element. Cross-check all anchors, not just the selected ordinal.
+fn section_nodes<'a, 'i>(
+    doc: &'a roxmltree::Document<'i>,
+    part: &Part,
+) -> Result<Vec<roxmltree::Node<'a, 'i>>> {
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace().ok_or("Thiếu namespace Word")?;
+    if ![
+        std::str::from_utf8(W_NS).unwrap(),
+        std::str::from_utf8(W_STRICT).unwrap(),
+    ]
+    .contains(&ns)
+        || !root.has_tag_name((ns, "document"))
+    {
+        return Err("Không xác định thân bài Word".into());
+    }
+    let body = root
+        .children()
+        .filter(|n| n.has_tag_name((ns, "body")))
+        .collect::<Vec<_>>();
+    if body.len() != 1 {
+        return Err("Thân bài không duy nhất".into());
+    }
+    let mut nodes = Vec::new();
+    for node in body[0].children().filter(|n| n.is_element()) {
+        if node.has_tag_name((ns, "sectPr")) {
+            if node.next_siblings().skip(1).any(|n| n.is_element()) {
+                return Err("Section cuối không ở cuối thân bài".into());
+            }
+            nodes.push((node, None));
+        } else if node.has_tag_name((ns, "p")) {
+            let ppr = node
+                .children()
+                .filter(|n| n.has_tag_name((ns, "pPr")))
+                .collect::<Vec<_>>();
+            if ppr.len() > 1 {
+                return Err("Thuộc tính đoạn không duy nhất".into());
+            }
+            if let Some(ppr) = ppr.first() {
+                let props = ppr
+                    .children()
+                    .filter(|n| n.has_tag_name((ns, "sectPr")))
+                    .collect::<Vec<_>>();
+                if props.len() > 1 {
+                    return Err("Mốc section trùng".into());
+                }
+                for sec in props {
+                    nodes.push((sec, Some(node.range())));
+                }
+            }
+        }
+    }
+    if nodes.len() != part.sections.len()
+        || nodes.is_empty()
+        || nodes.last().is_none_or(|(_, p)| p.is_some())
+    {
+        return Err("Không xác định đầy đủ các phần Word".into());
+    }
+    for ((_, range), layout) in nodes.iter().zip(&part.sections) {
+        if *range
+            != layout
+                .end_paragraph
+                .and_then(|p| part.paragraphs.get(p).map(|p| p.split_anchor.range.clone()))
+        {
+            return Err("Mốc section không khớp".into());
+        }
+    }
+    Ok(nodes.into_iter().map(|(n, _)| n).collect())
+}
+
+// These are the ordered children of CT_SectPr; unknown extensions/revisions
+// remain untouched, but we will not edit an ambiguous section.
+const SECTION_ORDER: &[&str] = &[
+    "headerReference",
+    "footerReference",
+    "footnotePr",
+    "endnotePr",
+    "type",
+    "pgSz",
+    "pgMar",
+    "paperSrc",
+    "pgBorders",
+    "lnNumType",
+    "pgNumType",
+    "cols",
+    "formProt",
+    "vAlign",
+    "noEndnote",
+    "titlePg",
+    "textDirection",
+    "bidi",
+    "rtlGutter",
+    "docGrid",
+    "printerSettings",
+    "sectPrChange",
+];
+fn section_leaf<'a, 'i>(
+    sec: roxmltree::Node<'a, 'i>,
+    ns: &str,
+    name: &str,
+) -> Result<Option<roxmltree::Node<'a, 'i>>> {
+    let mut iter = sec.children().filter(|n| n.has_tag_name((ns, name)));
+    let node = iter.next();
+    if iter.next().is_some()
+        || node.is_some_and(|n| {
+            n.children()
+                .any(|c| c.is_element() || c.is_text() && !c.text().unwrap_or("").trim().is_empty())
+        })
+    {
+        return Err("Thuộc tính section không đơn giản".into());
+    }
+    Ok(node)
+}
+fn section_prefix(node: roxmltree::Node<'_, '_>) -> Result<String> {
+    (0..100)
+        .map(|i| format!("dtsec{i}"))
+        .find(|p| node.lookup_namespace_uri(Some(p)).is_none())
+        .ok_or_else(|| "Không có prefix XML an toàn".into())
+}
+// Patch only the exact attributes: never serialize sibling properties, and
+// preserve unknown but legal attributes (e.g. numbering format and chapter).
+fn section_attrs(
+    source: &str,
+    node: roxmltree::Node<'_, '_>,
+    ns: &str,
+    fields: &[(&str, Option<String>)],
+) -> Result<(Range<usize>, String)> {
+    let mut patches = Vec::new();
+    let mut added = String::new();
+    let prefix = section_prefix(node)?;
+    for (name, value) in fields {
+        if node
+            .attributes()
+            .any(|a| a.name() == *name && a.namespace() != Some(ns))
+        {
+            return Err("Namespace thuộc tính section không rõ".into());
+        }
+        match (node.attribute_node((ns, *name)), value) {
+            (Some(a), Some(v)) => patches.push((a.range_value(), v.clone())),
+            (Some(a), None) => patches.push((a.range(), String::new())),
+            (None, Some(v)) => added.push_str(&format!(r#" {prefix}:{name}="{v}""#)),
+            (None, None) => {}
+        }
+    }
+    if !added.is_empty() {
+        let raw = &source[node.range()];
+        let (_, end, empty) = xml_opening(raw)?;
+        let at = node.range().start + end - if empty { 2 } else { 1 };
+        patches.push((at..at, format!(r#" xmlns:{prefix}="{ns}"{added}"#)));
+    }
+    Ok((
+        node.range(),
+        patch_xml_fragment(source, node.range(), patches)?,
+    ))
+}
+fn section_insert(
+    source: &str,
+    sec: roxmltree::Node<'_, '_>,
+    ns: &str,
+    local: &str,
+    attrs: &[(&str, String)],
+) -> Result<(Range<usize>, String)> {
+    let prefix = section_prefix(sec)?;
+    let attrs = attrs
+        .iter()
+        .map(|(n, v)| format!(r#" {prefix}:{n}="{v}""#))
+        .collect::<String>();
+    let xml = format!(r#"<{prefix}:{local} xmlns:{prefix}="{ns}"{attrs}/>"#);
+    let index = SECTION_ORDER.iter().position(|n| *n == local).unwrap();
+    if let Some(next) = sec.children().filter(|n| n.is_element()).find(|n| {
+        SECTION_ORDER
+            .iter()
+            .position(|x| *x == n.tag_name().name())
+            .is_some_and(|i| i > index)
+    }) {
+        return Ok((next.range().start..next.range().start, xml));
+    }
+    Ok((sec.range(), append_inside(&source[sec.range()], &xml)?))
+}
+fn section_geometry_ok(s: &SectionLayout, gutter: u32) -> bool {
+    let Some((w, h)) = s.size else { return false };
+    let [Some(t), Some(r), Some(b), Some(l)] = s.margins else {
+        return false;
+    };
+    (2000..=31680).contains(&w)
+        && (2000..=31680).contains(&h)
+        && [t, r, b, l].iter().all(|n| (0..=31680).contains(n))
+        && ((r + l) as u32).saturating_add(gutter).saturating_add(600) <= w
+        && ((t + b) as u32).saturating_add(gutter).saturating_add(600) <= h
+}
+
 fn positive(e: &BytesStart<'_>, name: &[u8], max: u32) -> Result<Option<u32>> {
     Ok(local_attr(e, name)?
         .and_then(|v| v.parse::<u32>().ok())
@@ -3711,6 +3914,177 @@ impl WordDoc {
         self.pending_empty = None;
         self.reveal_split_focus = None;
         Ok(true)
+    }
+    /// Change one existing section, without rewriting its header/footer
+    /// relationships, break type, text, tables, or other package parts.
+    pub fn edit_section(&mut self, section: usize, edit: SectionEdit) -> Result<bool> {
+        let base = self.table_base(0)?;
+        let doc = roxmltree::Document::parse(&base.original).map_err(err)?;
+        let nodes = section_nodes(&doc, &base)?;
+        let sec = *nodes.get(section).ok_or("Không có section")?;
+        let ns = sec.tag_name().namespace().unwrap();
+        let mut previous = 0;
+        let mut seen = HashSet::new();
+        let mut body_props = false;
+        for child in sec.children().filter(|n| n.is_element()) {
+            let name = child.tag_name().name();
+            let Some(order) = SECTION_ORDER.iter().position(|n| *n == name) else {
+                return Err("Section có thuộc tính mở rộng; giữ nguyên".into());
+            };
+            let reference = matches!(name, "headerReference" | "footerReference");
+            if child.tag_name().namespace() != Some(ns)
+                || name == "sectPrChange"
+                || (reference && body_props)
+                || (!reference && (!seen.insert(name) || order < previous))
+            {
+                return Err("Section có cấu trúc không rõ hoặc đang theo dõi sửa đổi".into());
+            }
+            if !reference {
+                previous = order;
+                body_props = true;
+            }
+        }
+        let mut expected = base.sections.clone();
+        let target = &mut expected[section];
+        let (patch, needs_geometry) = match edit {
+            SectionEdit::Paper {
+                width,
+                height,
+                landscape,
+            } => {
+                let pg = section_leaf(sec, ns, "pgSz")?.ok_or("Section chưa có khổ giấy cụ thể")?;
+                if pg.attribute((ns, "code")).is_some()
+                    || target.size.is_none()
+                    || (landscape && width < height)
+                    || (!landscape && width > height)
+                {
+                    return Err("Khổ giấy hoặc mã máy in không hỗ trợ".into());
+                }
+                // Require explicit numeric sizes and genuine Word attributes.
+                for key in ["w", "h"] {
+                    if pg
+                        .attribute((ns, key))
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .is_none()
+                    {
+                        return Err("Khổ giấy gốc không rõ".into());
+                    }
+                }
+                target.size = Some((width, height));
+                target.orientation = Some(if landscape { "landscape" } else { "portrait" }.into());
+                (
+                    section_attrs(
+                        &base.original,
+                        pg,
+                        ns,
+                        &[
+                            ("w", Some(width.to_string())),
+                            ("h", Some(height.to_string())),
+                            ("orient", target.orientation.clone()),
+                        ],
+                    )?,
+                    true,
+                )
+            }
+            SectionEdit::Margins(margins) => {
+                let pg = section_leaf(sec, ns, "pgMar")?.ok_or("Section chưa có lề cụ thể")?;
+                for key in ["top", "right", "bottom", "left"] {
+                    if pg
+                        .attribute((ns, key))
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .is_none()
+                    {
+                        return Err("Lề gốc không rõ".into());
+                    }
+                }
+                target.margins = margins.map(Some);
+                (
+                    section_attrs(
+                        &base.original,
+                        pg,
+                        ns,
+                        &[
+                            ("top", Some(margins[0].to_string())),
+                            ("right", Some(margins[1].to_string())),
+                            ("bottom", Some(margins[2].to_string())),
+                            ("left", Some(margins[3].to_string())),
+                        ],
+                    )?,
+                    true,
+                )
+            }
+            SectionEdit::PageStart(start) => {
+                if start.is_some_and(|n| n == 0 || n > 99999) {
+                    return Err("Số trang bắt đầu phải từ 1 đến 99999".into());
+                }
+                let pg = section_leaf(sec, ns, "pgNumType")?;
+                if let Some(pg) = pg {
+                    if pg
+                        .attribute((ns, "start"))
+                        .is_some_and(|v| v.parse::<u32>().is_err())
+                    {
+                        return Err("Số trang gốc không rõ".into());
+                    }
+                    target.page_start = start;
+                    (
+                        section_attrs(
+                            &base.original,
+                            pg,
+                            ns,
+                            &[("start", start.map(|n| n.to_string()))],
+                        )?,
+                        false,
+                    )
+                } else if let Some(n) = start {
+                    target.page_start = start;
+                    (
+                        section_insert(
+                            &base.original,
+                            sec,
+                            ns,
+                            "pgNumType",
+                            &[("start", n.to_string())],
+                        )?,
+                        false,
+                    )
+                } else {
+                    return Ok(false);
+                }
+            }
+        };
+        if needs_geometry {
+            let mar = section_leaf(sec, ns, "pgMar")?.ok_or("Thiếu lề")?;
+            let gutter = mar
+                .attribute((ns, "gutter"))
+                .map(|v| v.parse::<u32>().map_err(err))
+                .transpose()?
+                .unwrap_or(0);
+            if !section_geometry_ok(target, gutter) {
+                return Err("Khổ giấy/lề không còn vùng soạn thảo hợp lệ".into());
+            }
+        }
+        if expected == base.sections {
+            return Ok(false);
+        }
+        let source = patch_xml_fragment(&base.original, 0..base.original.len(), vec![patch])?;
+        let next = parse_part(base.name.clone(), base.kind, source)?;
+        // Only requested section metadata may differ; verify every run and
+        // paragraph, including embedded objects and the section-end paragraph.
+        if next.sections != expected
+            || next.tables != base.tables
+            || next.paragraphs.len() != base.paragraphs.len()
+            || !base
+                .paragraphs
+                .iter()
+                .zip(&next.paragraphs)
+                .all(|(a, b)| same_paragraph_structure(a, b) && same_runs(a, b))
+        {
+            return Err("Kiểm chứng section không khớp; không sửa".into());
+        }
+        let reparsed = roxmltree::Document::parse(&next.original).map_err(err)?;
+        section_nodes(&reparsed, &next)?;
+        self.paper_group = 0;
+        self.install_verified_part(0, next)
     }
     // Insert a blank structural clone of an ordinary template row; delete only
     // a completely blank, ordinary row. Raw bytes outside the row never change.
@@ -7021,6 +7395,280 @@ mod tests {
         assert!(w.undo());
         assert!(w.undo());
         assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn section_geometry_numbering_preserves_exam_package_and_history() {
+        let bytes = include_bytes!("../tests/data/exam-synthetic.docx").to_vec();
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert_eq!(w.parts[0].sections.len(), 2);
+        let initial = w.parts[0].sections.clone();
+        let body = member(&bytes, MAIN);
+        assert!(
+            w.edit_section(
+                1,
+                SectionEdit::Paper {
+                    width: 16838,
+                    height: 11906,
+                    landscape: true
+                }
+            )
+            .unwrap()
+        );
+        assert!(
+            w.edit_section(1, SectionEdit::Margins([1000, 1200, 1000, 1200]))
+                .unwrap()
+        );
+        assert!(w.edit_section(1, SectionEdit::PageStart(Some(7))).unwrap());
+        let edited = save(&w).unwrap();
+        let next = WordDoc::open(edited.clone()).unwrap();
+        assert_eq!(next.parts[0].sections[0], initial[0]);
+        let s = &next.parts[0].sections[1];
+        assert_eq!(s.size, Some((16838, 11906)));
+        assert_eq!(s.margins, [Some(1000), Some(1200), Some(1000), Some(1200)]);
+        assert_eq!(s.page_start, Some(7));
+        assert_eq!(s.references, initial[1].references);
+        assert_eq!(s.break_type, initial[1].break_type);
+        assert!(s.first_page);
+        let plan = crate::word_layout::pages(&next).unwrap();
+        let page = plan.iter().find(|p| p.section == 1).unwrap();
+        assert_eq!(
+            (page.geometry.width, page.geometry.height, page.number),
+            (16838, 11906, 7)
+        );
+        assert!(page.first && page.header.is_some() && page.footer.is_some());
+        let source = roxmltree::Document::parse(&body).unwrap();
+        let updated = member(&edited, MAIN);
+        let result = roxmltree::Document::parse(&updated).unwrap();
+        let oldbase = &WordDoc::open(bytes.clone()).unwrap().parts[0];
+        let a = section_nodes(&source, oldbase).unwrap()[1].range();
+        let b = section_nodes(&result, &next.parts[0]).unwrap()[1].range();
+        assert_eq!(&body[..a.start], &updated[..b.start]);
+        assert_eq!(&body[a.end..], &updated[b.end..]);
+        assert!(w.edit_section(1, SectionEdit::PageStart(None)).unwrap());
+        let continuous = save(&w).unwrap();
+        let reopened = WordDoc::open(continuous.clone()).unwrap();
+        assert_eq!(reopened.parts[0].sections[1].page_start, None);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), edited);
+        assert!(w.undo());
+        assert!(w.undo());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        for _ in 0..4 {
+            assert!(w.redo());
+        }
+        assert_eq!(save(&w).unwrap(), continuous);
+    }
+    #[test]
+    fn section_edit_preserves_prior_edits_and_number_format_strict_namespace() {
+        let strict = r#"<document xmlns="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:q="http://purl.oclc.org/ooxml/wordprocessingml/main"><body><p><pPr><sectPr><type q:val="nextPage"/><pgSz q:w="11906" q:h="16838"/><pgMar q:top="1440" q:right="1440" q:bottom="1440" q:left="1440" q:header="720" q:footer="720" q:gutter="0"/><cols q:space="720"/></sectPr></pPr><r><t>Trang A</t></r></p><p><r><t>Trang B</t></r></p><sectPr><pgSz q:w="11906" q:h="16838"/><pgMar q:top="1440" q:right="1440" q:bottom="1440" q:left="1440"/><pgNumType q:fmt="upperRoman" q:start='3'/><titlePg/></sectPr></body></document>"#;
+        let bytes = fixture(strict, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(
+            w.edit_paragraph(0, 1, "Trang B đã sửa".into(), None, None)
+                .unwrap()
+        );
+        let dirty = save(&w).unwrap();
+        assert!(w.edit_section(0, SectionEdit::PageStart(Some(5))).unwrap());
+        let first = save(&w).unwrap();
+        let xml = member(&first, MAIN);
+        assert!(xml.contains(r#"dtsec0:start="5"/><cols"#));
+        assert_eq!(
+            w.parts[0].sections[0].break_type.as_deref(),
+            Some("nextPage")
+        );
+        assert!(w.edit_section(1, SectionEdit::PageStart(None)).unwrap());
+        let second = save(&w).unwrap();
+        let xml = member(&second, MAIN);
+        assert!(xml.contains(r#"<pgNumType q:fmt="upperRoman" />"#));
+        assert!(
+            w.edit_section(
+                1,
+                SectionEdit::Paper {
+                    width: 15840,
+                    height: 12240,
+                    landscape: true
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            w.parts[0].sections[1].orientation.as_deref(),
+            Some("landscape")
+        );
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), second);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), first);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), dirty);
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn section_edit_refuses_ambiguous_or_invalid_properties() {
+        let bytes = include_bytes!("../tests/data/exam-synthetic.docx").to_vec();
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        for edit in [
+            SectionEdit::Paper {
+                width: 1000,
+                height: 1000,
+                landscape: false,
+            },
+            SectionEdit::Margins([10000, 10000, 10000, 10000]),
+            SectionEdit::PageStart(Some(0)),
+        ] {
+            assert!(w.edit_section(1, edit).is_err());
+            assert_eq!(save(&w).unwrap(), bytes);
+        }
+        assert!(w.edit_section(3, SectionEdit::PageStart(Some(1))).is_err());
+        assert!(!w.can_undo());
+        for props in [
+            r#"<w:pgNumType w:start="2"/><w:pgNumType w:start="3"/>"#,
+            r#"<w:sectPrChange w:id="1"><w:sectPr/></w:sectPrChange>"#,
+            r#"<w:pgNumType w:start="broken"/>"#,
+            r#"<w:pgNumType xmlns:x="urn:other" x:start="3"/>"#,
+        ] {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>A</w:t></w:r></w:p><w:sectPr>{props}</w:sectPr></w:body></w:document>"#
+            );
+            let bytes = fixture(&xml, None);
+            let mut w = WordDoc::open(bytes.clone()).unwrap();
+            assert!(
+                w.edit_section(0, SectionEdit::PageStart(Some(4))).is_err(),
+                "{props}"
+            );
+            assert_eq!(save(&w).unwrap(), bytes);
+        }
+    }
+    #[test]
+    fn section_geometry_gui_save() {
+        use eframe::egui;
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        let td = tempfile::tempdir().unwrap();
+        let source = td.path().join("exam.docx");
+        let bytes = include_bytes!("../tests/data/exam-synthetic.docx");
+        std::fs::write(&source, bytes).unwrap();
+        let mut doc = crate::document::Document::open(381, &source).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        w.show_sections = true;
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::new(("word-section-edit-selection", 381u64)), 1usize));
+        let render = |doc: &mut crate::document::Document, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, doc, 1., true).unwrap(),
+            );
+        };
+        let click = |doc: &mut crate::document::Document, label: &str| {
+            render(doc, vec![]);
+            render(doc, vec![]);
+            let pos = ctx
+                .data(|d| d.get_temp::<Rect>(Id::new(("word-section-action", 381u64, label))))
+                .unwrap()
+                .center();
+            render(doc, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            render(doc, vec![]);
+        };
+        click(&mut doc, "landscape");
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].sections[1].size,
+            Some((16838, 11906)),
+            "{}",
+            w.tool_notice
+        );
+        let sec = w.parts[0].sections[1].clone();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new(("word-section-edit-draft", 381u64, 1usize)),
+                (sec, [1.7638889f32, 2.1166666, 1.7638889, 2.1166666], 7u32),
+            )
+        });
+        click(&mut doc, "margins");
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].sections[1].margins,
+            [Some(1000), Some(1200), Some(1000), Some(1200)],
+            "{}",
+            w.tool_notice
+        );
+        let sec = w.parts[0].sections[1].clone();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new(("word-section-edit-draft", 381u64, 1usize)),
+                (sec, [1.7638889f32, 2.1166666, 1.7638889, 2.1166666], 7u32),
+            )
+        });
+        click(&mut doc, "start");
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].sections[1].page_start,
+            Some(7),
+            "{}",
+            w.tool_notice
+        );
+        let path = td.path().join("section-edited.docx");
+        doc.save(&path).unwrap();
+        let edited = std::fs::read(&path).unwrap();
+        click(&mut doc, "continue");
+        let path = td.path().join("section-continued.docx");
+        doc.save(&path).unwrap();
+        let continued = std::fs::read(&path).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(w.parts[0].sections[1].page_start, None);
+        assert!(w.undo());
+        assert_eq!(save(w).unwrap(), edited);
+        for _ in 0..3 {
+            assert!(w.undo());
+        }
+        assert_eq!(save(w).unwrap(), bytes);
+        for _ in 0..4 {
+            assert!(w.redo());
+        }
+        assert_eq!(save(w).unwrap(), continued);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        if let Ok(dir) = std::env::var("DT_WORD_SECTION_SMOKE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join("section-edited.docx"),
+                edited,
+            )
+            .unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join("section-continued.docx"),
+                continued,
+            )
+            .unwrap();
+        }
     }
     #[test]
     fn rectangle_merge_split_gui_save() {

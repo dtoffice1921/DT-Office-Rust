@@ -531,11 +531,14 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                     }
                 });
             }
-            if !word.parts[part_index].sections.is_empty(){if ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy").changed(){word.clear_body_range();word.show_paper=false;word.format_target=None;}}
+            if !word.parts[part_index].sections.is_empty(){if ui.toggle_value(&mut word.show_sections,"Các phần / khổ giấy").changed(){word.clear_body_range();word.show_paper=false;word.format_target=None;if word.show_sections{word.table_view=None;}}}
             if ui.toggle_value(&mut word.show_runs,"Mảnh chữ gốc").on_hover_text("Sửa riêng từng thẻ chữ khi cần kiểm soát định dạng tại ranh giới.").changed(){word.clear_body_range();word.show_paper=false;word.format_target=None;}
 
         });
         if word.show_sections {
+            if part_index==0 && word.table_view.is_none() && !word.parts[0].sections.is_empty() {
+                word_section_tools(ui,word,id,dirty);
+            }
             let mut jump=None;
             ScrollArea::vertical().id_salt(("section-list",id,part_index)).max_height(160.).show(ui,|ui|{
             for (i,s) in word.parts[part_index].sections.iter().enumerate().take(25) {
@@ -768,6 +771,167 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         ctx.request_repaint();
     }
 }
+// Section geometry is an explicit operation, not a change from previewing.
+fn word_section_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirty: &mut bool) {
+    use crate::word::{SectionEdit, SectionLayout};
+    let ctx = ui.ctx().clone();
+    let selection_id = Id::new(("word-section-edit-selection", id));
+    let count = word.parts[0].sections.len().min(25);
+    let mut selected = ctx
+        .data(|d| d.get_temp::<usize>(selection_id))
+        .unwrap_or(0)
+        .min(count - 1);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Chỉnh bố cục phần:");
+        ComboBox::from_id_salt(("word-section-edit-select", id))
+            .selected_text(format!("Phần {}", selected + 1))
+            .show_ui(ui, |ui| {
+                for i in 0..count {
+                    ui.selectable_value(&mut selected, i, format!("Phần {}", i + 1));
+                }
+            });
+    });
+    ctx.data_mut(|d| d.insert_temp(selection_id, selected));
+    let section = word.parts[0].sections[selected].clone();
+    let draft_id = Id::new(("word-section-edit-draft", id, selected));
+    let (old, mut margins, mut start) = ctx
+        .data(|d| d.get_temp::<(SectionLayout, [f32; 4], u32)>(draft_id))
+        .filter(|(old, _, _)| *old == section)
+        .unwrap_or_else(|| {
+            (
+                section.clone(),
+                section
+                    .margins
+                    .map(|m| m.unwrap_or(1440) as f32 * 2.54 / 1440.),
+                section.page_start.unwrap_or(1).clamp(1, 99999),
+            )
+        });
+    let unlocked = word.locked_reason.is_none();
+    let mut op = None;
+    ui.add_enabled_ui(unlocked, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let landscape = section.orientation.as_deref() == Some("landscape")
+                || section.size.is_some_and(|(w, h)| w > h);
+            for (label, _key, w, h) in [
+                ("A3", "a3", 16838, 23811),
+                ("A4", "a4", 11906, 16838),
+                ("A5", "a5", 8391, 11906),
+                ("Letter", "letter", 12240, 15840),
+                ("Legal", "legal", 12240, 20160),
+            ] {
+                let button = ui.add_enabled(section.size.is_some(), Button::new(label));
+                #[cfg(test)]
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::new(("word-section-action", id, _key)), button.rect)
+                });
+                if button.clicked() {
+                    let (width, height) = if landscape { (h, w) } else { (w, h) };
+                    op = Some(SectionEdit::Paper {
+                        width,
+                        height,
+                        landscape,
+                    });
+                }
+            }
+            for (label, _key, landscape) in
+                [("Dọc", "portrait", false), ("Ngang", "landscape", true)]
+            {
+                let button = ui.add_enabled(section.size.is_some(), Button::new(label));
+                #[cfg(test)]
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::new(("word-section-action", id, _key)), button.rect)
+                });
+                if button.clicked() {
+                    if let Some((w, h)) = section.size {
+                        let (width, height) = if landscape {
+                            (w.max(h), w.min(h))
+                        } else {
+                            (w.min(h), w.max(h))
+                        };
+                        op = Some(SectionEdit::Paper {
+                            width,
+                            height,
+                            landscape,
+                        });
+                    }
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Lề (cm)");
+            for (n, m) in ["Trên", "Phải", "Dưới", "Trái"]
+                .into_iter()
+                .zip(&mut margins)
+            {
+                ui.label(n);
+                ui.add(
+                    DragValue::new(m)
+                        .speed(0.05)
+                        .range(0.0..=55.0)
+                        .fixed_decimals(2),
+                );
+            }
+            let button = ui.add_enabled(
+                section.margins.iter().all(Option::is_some),
+                Button::new("Áp dụng lề"),
+            );
+            #[cfg(test)]
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::new(("word-section-action", id, "margins")), button.rect)
+            });
+            if button.clicked() {
+                op = Some(SectionEdit::Margins(
+                    margins.map(|v| (v * 1440. / 2.54).round() as i32),
+                ));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Số trang");
+            ui.add(DragValue::new(&mut start).range(1..=99999));
+            let button = ui.button("Bắt đầu tại số này");
+            #[cfg(test)]
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::new(("word-section-action", id, "start")), button.rect)
+            });
+            if button.clicked() {
+                op = Some(SectionEdit::PageStart(Some(start)));
+            }
+            let button = ui.add_enabled(
+                section.page_start.is_some(),
+                Button::new("Tiếp tục phần trước"),
+            );
+            #[cfg(test)]
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::new(("word-section-action", id, "continue")),
+                    button.rect,
+                )
+            });
+            if button.clicked() {
+                op = Some(SectionEdit::PageStart(None));
+            }
+        });
+    });
+    ctx.data_mut(|d| d.insert_temp(draft_id, (old, margins, start)));
+    if let Some(op) = op {
+        match word.edit_section(selected, op) {
+            Ok(changed) => {
+                *dirty |= changed;
+                word.tool_notice = if changed {
+                    format!(
+                        "Đã chỉnh phần {} · đầu/chân trang và dữ liệu khác giữ nguyên",
+                        selected + 1
+                    )
+                } else {
+                    "Không có thay đổi".into()
+                };
+            }
+            Err(e) => word.tool_notice = e,
+        }
+    }
+    ui.weak("Chỉ sửa phần đã chọn. Không tạo/xóa section hoặc đổi liên kết đầu/chân trang.");
+}
+
 // Approximate page surface: uses physical section dimensions, flow order,
 // direct paragraph styles and a normalized table grid. No writeback of
 // estimated pages; the original XML remains the only save representation.

@@ -165,6 +165,10 @@ python3 packaging/ordinary-rectangle-check.py "$work/rectangle"
 run_case vertical_merged "$work/rectangle/vertical-merged.docx" --word-table-view
 run_case rectangle_merged "$work/rectangle/rectangle-merged.docx" --word-table-view
 run_case rectangle_split "$work/rectangle/rectangle-split.docx" --word-table-view
+DT_WORD_SECTION_SMOKE_DIR="$work/section" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::section_geometry_gui_save -- --nocapture
+python3 packaging/imported-section-check.py "$work/section"
+run_case section_edited "$work/section/section-edited.docx" --word-section-second-view
+run_case section_paper "$work/section/section-edited.docx" --word-paper-section-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
   cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture
