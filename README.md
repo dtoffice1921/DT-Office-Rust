@@ -26,7 +26,7 @@ Nhấn **Ctrl+O** để mở, **Ctrl+N** để tạo văn bản, **Ctrl+S** đ�
 | PDF | Mở chỉ đọc, đổi trang, thu phóng; dựng ảnh một trang trên luồng riêng bằng Hayro | Chưa chọn/tìm văn bản trong trình đọc, chú thích, sửa hoặc giải mã PDF có mật khẩu. |
 | TXT, Markdown, HTML | Chỉnh sửa mã nguồn UTF-8 | Chưa có trình xem HTML hoặc Markdown. |
 
-Chế độ **Trang giấy (ước lượng)** của DOCX nhập hiển thị khổ/lề và ngắt trang theo section, lưới hàng bảng, đầu/chân trang và PAGE đơn giản; sửa thân bài/ô bảng ngay trên trang. Đối tượng được đánh dấu giữ nguyên, chưa là render Word hoặc in chính xác.
+Chế độ **Trang giấy (ước lượng)** của DOCX nhập đo dòng chữ thường theo glyph/độ rộng giấy, chia đoạn dài qua trang tại ranh giới cụm Unicode (không thêm ngắt trang XML), zoom không làm đổi vùng chia. Sửa chữ và định dạng vùng ngay trong đoạn kéo dài, con trỏ reflow, Arrow/Backspace/Delete qua mép trang của cùng đoạn, Undo/Redo xuyên Save. Enter/ngắt mềm/dán nhiều dòng qua fragment cần dùng Đoạn văn. Khổ/lề/section, lưới hàng bảng, HF/PAGE đơn giản; đối tượng, style/phông kế thừa, bảng phức tạp và ngắt liên tục vẫn ước lượng, chưa render/in chính xác như Word.
 
 **Sao chép toàn bộ DOCX trong DT Office:** Cmd/Ctrl+A/C, tạo DOCX mới hoàn toàn trống rồi Cmd/Ctrl+V (hoặc menu Sao chép). Gói snapshot giữ cấu trúc cả chỉnh sửa chưa lưu; Undo/Redo xuyên Save. Clipboard không liên kết nếu HTML/nonce/chữ đã thay đổi; app ngoài chỉ nhận chữ/HTML văn bản, không phải rich DOCX. Chưa paste định dạng vào giữa tài liệu.
 
@@ -44,7 +44,7 @@ DOCX nhập vào luôn lưu thành **bản sao mới**, kể cả sau khi lưu l
 
 Nút **Xuất PDF…** tạo một tệp PDF nội dung cơ bản từ Docs, Sheets hoặc Slides (và tệp chữ UTF-8). PDF được nhúng phông Open Sans, hỗ trợ tiếng Việt và có thể chọn/sao chép chữ trong trình đọc PDF hỗ trợ văn bản. Xuất bảng tính gồm các trang tính hiển thị và giá trị đã tính, chia hàng/cột theo trang. Không ghi đè tệp đã tồn tại hoặc thay đổi trạng thái lưu của nguồn. DOCX nhập có ảnh/hình vẽ/hộp văn bản/Equation bị chặn xuất PDF thiếu nội dung. Bản xuất **chưa** tái tạo bố cục trang, ảnh, biểu đồ, hiệu ứng, kiểu ô hoặc công thức gốc như Office. Giới hạn: 50.000 ô trong vùng xuất, 2 MiB chữ và 1.000 trang. Hãy mở bản PDF để đối chiếu trước khi sử dụng.
 
-Ứng dụng đang phát triển. In ấn, AI, định dạng qua vùng Word phức tạp trong tệp nhập, chèn ảnh/công thức giữa dòng chữ, đối tượng nâng cao, dựng bố cục trang chính xác và khôi phục tự động chưa có trong bản này. Xem [kiến trúc và cách kiểm thử](rust/README.md), [chuẩn nghiệm thu trước phát hành](docs/RELEASE_GATE.md), [handoff Alpha 39](docs/DOCX_ALPHA39_HANDOFF.md), [bàn giao tổng](HANDOFF.md) và [hướng dẫn Claude/Codex](CLAUDE.md).
+Ứng dụng đang phát triển. In ấn, AI, định dạng qua vùng Word phức tạp trong tệp nhập, chèn ảnh/công thức giữa dòng chữ, đối tượng nâng cao, dựng bố cục trang chính xác và khôi phục tự động chưa có trong bản này. Xem [kiến trúc và cách kiểm thử](rust/README.md), [chuẩn nghiệm thu trước phát hành](docs/RELEASE_GATE.md), [handoff Alpha 40](docs/DOCX_ALPHA40_HANDOFF.md), [bàn giao tổng](HANDOFF.md) và [hướng dẫn Claude/Codex](CLAUDE.md).
 
 ## Nguồn gốc
 

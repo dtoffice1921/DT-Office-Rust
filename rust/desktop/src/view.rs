@@ -1108,6 +1108,482 @@ fn word_section_hf_tools(
 // Approximate page surface: uses physical section dimensions, flow order,
 // direct paragraph styles and a normalized table grid. No writeback of
 // estimated pages; the original XML remains the only save representation.
+// Shared direct-run layout used by the measured paper plan and its fragment
+// editors. This is a font-metric preview, not a Word style engine.
+fn imported_run_job(
+    ui: &Ui,
+    p: &crate::word::Paragraph,
+    values: Option<&[String]>,
+    range: Option<std::ops::Range<usize>>,
+    highlight: Option<std::ops::Range<usize>>,
+    width: f32,
+    zoom: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(32.);
+    job.justify = p.alignment == Some(crate::composer::Align::Justify);
+    let mut offset = 0usize;
+    let spacing = p.spacing.as_deref();
+    for (i, r) in p.runs.iter().enumerate() {
+        let s = values.map_or(r.text.as_str(), |v| v[i].as_str());
+        let n = s.chars().count();
+        let start = range
+            .as_ref()
+            .map_or(0, |r| r.start.saturating_sub(offset).min(n));
+        let end = range
+            .as_ref()
+            .map_or(n, |r| r.end.saturating_sub(offset).min(n));
+        if start < end {
+            let st = r.style;
+            let size = st.half_points.map_or(16., |v| v as f32 * 2. / 3.) * zoom;
+            let color = st
+                .color
+                .map_or(Color32::BLACK, |[r, g, b]| Color32::from_rgb(r, g, b));
+            let font_id = if st.bold
+                && ui.fonts(|f| f.families().contains(&FontFamily::Name("strong".into())))
+            {
+                font(size)
+            } else {
+                FontId::proportional(size)
+            };
+            let mut fmt = TextFormat {
+                line_height: spacing
+                    .and_then(|s| s.preview_height(ui.fonts(|f| f.row_height(&font_id)), zoom)),
+                font_id,
+                color,
+                italics: st.italic,
+                underline: if st.underline {
+                    Stroke::new(1_f32, color)
+                } else {
+                    Stroke::NONE
+                },
+                ..Default::default()
+            };
+            let chars = s.chars().collect::<Vec<_>>();
+            if let Some(h) = highlight.as_ref() {
+                let lo = h.start.saturating_sub(offset).clamp(start, end);
+                let hi = h.end.saturating_sub(offset).clamp(start, end);
+                if lo < hi {
+                    job.append(
+                        &chars[start..lo].iter().collect::<String>(),
+                        0.,
+                        fmt.clone(),
+                    );
+                    fmt.background = Color32::from_rgb(172, 205, 255);
+                    job.append(&chars[lo..hi].iter().collect::<String>(), 0., fmt.clone());
+                    fmt.background = Color32::TRANSPARENT;
+                    job.append(&chars[hi..end].iter().collect::<String>(), 0., fmt);
+                } else {
+                    job.append(&chars[start..end].iter().collect::<String>(), 0., fmt);
+                }
+            } else {
+                job.append(&chars[start..end].iter().collect::<String>(), 0., fmt);
+            }
+        }
+        offset += n;
+    }
+    job
+}
+fn imported_gap(p: &crate::word::Paragraph, first: bool) -> u32 {
+    if p.contextual_spacing {
+        return 0;
+    }
+    p.spacing
+        .as_ref()
+        .and_then(|s| if first { s.before() } else { s.after() })
+        .unwrap_or(0)
+        .min(1440) as u32
+}
+fn imported_measure(
+    ui: &Ui,
+    p: &crate::word::Paragraph,
+    width: u32,
+) -> Option<crate::word_layout::MeasuredParagraph> {
+    use crate::word_layout::{MeasuredLine, MeasuredParagraph};
+    use unicode_segmentation::UnicodeSegmentation;
+    if !p.continuous_editable()
+        || p.has_picture
+        || p.has_equation
+        || p.has_page_break
+        || p.runs.iter().any(|r| r.soft_break)
+    {
+        return None;
+    }
+    let text = p.plain();
+    if text.is_empty() || text.len() > 256 * 1024 || text.contains(['\n', '\r']) {
+        return None;
+    }
+    // Measure in canonical physical units, independent of the UI zoom.
+    // TextEdit's 4pt left/right margins match the actual fragment editor.
+    let job = imported_run_job(
+        ui,
+        p,
+        None,
+        None,
+        None,
+        (width as f32 / 15. - 8.).max(32.),
+        1.,
+    );
+    let galley = ui.fonts(|f| f.layout_job(job));
+    if galley.rows.len() > 20000 {
+        return None;
+    }
+    let mut graphemes = text.graphemes(true);
+    let mut boundary = 0usize;
+    let mut end = 0usize;
+    let mut height = 0f32;
+    let mut prior = 0f32;
+    let mut lines = Vec::new();
+    for row in &galley.rows {
+        end += row.char_count_including_newline();
+        height += (row.max_y() - prior).max(row.rect.height()).max(1.);
+        prior = row.max_y();
+        while boundary < end {
+            boundary += graphemes.next()?.chars().count();
+        }
+        if boundary == end {
+            if lines.last().is_some_and(|l: &MeasuredLine| l.end == end) {
+                return None;
+            }
+            lines.push(MeasuredLine {
+                end,
+                height: (height * 15.).ceil() as u32,
+            });
+            height = 0.;
+        }
+    }
+    if end != text.chars().count() || lines.is_empty() {
+        return None;
+    }
+    Some(MeasuredParagraph {
+        lines,
+        before: imported_gap(p, true),
+        after: imported_gap(p, false),
+        padding: 90,
+    })
+}
+fn char_slice(s: &str, r: std::ops::Range<usize>) -> String {
+    s.chars()
+        .skip(r.start)
+        .take(r.end.saturating_sub(r.start))
+        .collect()
+}
+// Compute one exact replacement inside the visible fragment, even when
+// identical text repeats on both sides of a page boundary.
+fn fragment_difference(
+    old: &str,
+    new: &str,
+    selected: Option<std::ops::Range<usize>>,
+    caret: Option<usize>,
+) -> std::ops::Range<usize> {
+    let a = old.chars().collect::<Vec<_>>();
+    let b = new.chars().collect::<Vec<_>>();
+    let selected = selected.map(|r| {
+        if r.is_empty() && a.len() > b.len() {
+            let n = a.len() - b.len();
+            if caret.is_some() && caret == r.start.checked_sub(n) {
+                return r.start.saturating_sub(n)..r.start;
+            }
+            if caret == Some(r.start) {
+                return r.start..r.start.saturating_add(n);
+            }
+        }
+        r
+    });
+    if let Some(r) = selected.filter(|r| {
+        r.start <= r.end
+            && r.end <= a.len()
+            && b.len() >= r.start + a.len() - r.end
+            && a[..r.start] == b[..r.start]
+            && a[r.end..] == b[b.len() - (a.len() - r.end)..]
+    }) {
+        return r;
+    }
+    let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    prefix..a.len() - suffix
+}
+struct ImportedFragmentEdit {
+    paragraph: usize,
+    expected: String,
+    text: String,
+    range: std::ops::Range<usize>,
+    caret: usize,
+}
+fn word_fragment_editor(
+    ui: &mut Ui,
+    word: &mut crate::word::WordDoc,
+    id: u64,
+    idx: usize,
+    start: usize,
+    end: usize,
+    zoom: f32,
+    focus: Option<(usize, usize)>,
+    pending: &mut Option<ImportedFragmentEdit>,
+) {
+    let p = &word.parts[0].paragraphs[idx];
+    let full = p.plain();
+    let len = full.chars().count();
+    if start >= end || end > len {
+        ui.weak("Bố cục đang cập nhật");
+        return;
+    }
+    let original = char_slice(&full, start..end);
+    let left = char_slice(&full, 0..start);
+    let right = char_slice(&full, end..len);
+    let align = match p.alignment {
+        Some(crate::composer::Align::Center) => egui::Align::Center,
+        Some(crate::composer::Align::Right) => egui::Align::Max,
+        _ => egui::Align::Min,
+    };
+    let before = if start == 0 {
+        imported_gap(p, true) as f32 * zoom / 15.
+    } else {
+        0.
+    };
+    let after = if end == len {
+        imported_gap(p, false) as f32 * zoom / 15.
+    } else {
+        0.
+    };
+    ui.add_space(before);
+    let width = ui.available_width().max(40.);
+    let widget = Id::new(("word-fragment", id, idx, start));
+    let highlight = word.body_range.and_then(|r| {
+        if (r.start.0..=r.end.0).contains(&idx) {
+            Some(
+                (if idx == r.start.0 { r.start.1 } else { 0 })..(if idx == r.end.0 {
+                    r.end.1
+                } else {
+                    len
+                }),
+            )
+        } else {
+            None
+        }
+    });
+    if word.body_range.is_some() || word.locked_reason.is_some() {
+        let mut job = imported_run_job(ui, p, None, Some(start..end), highlight, width - 8., zoom);
+        job.halign = align;
+        ui.label(job);
+        ui.add_space(after);
+        return;
+    }
+    let mut reveal = false;
+    if let Some((i, caret)) =
+        focus.filter(|(i, c)| *i == idx && start <= *c && (*c < end || end == len && *c == end))
+    {
+        let _ = i;
+        let mut state = TextEdit::load_state(ui.ctx(), widget).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(caret - start),
+            )));
+        state.store(ui.ctx(), widget);
+        ui.memory_mut(|m| m.request_focus(widget));
+        ui.ctx().data_mut(|d| {
+            d.remove::<(usize, usize)>(Id::new(("word-fragment-focus", id)));
+        });
+        reveal = true;
+    }
+    let previous = TextEdit::load_state(ui.ctx(), widget).and_then(|s| s.cursor.char_range());
+    let selection = if ui.memory(|m| m.has_focus(widget)) {
+        previous
+            .map(|r| r.primary.index.min(r.secondary.index)..r.primary.index.max(r.secondary.index))
+    } else {
+        None
+    };
+    // Backspace/Delete at a page seam remove one full grapheme of the same
+    // paragraph, not an artificial page-break character.
+    let seam_key = ui.input(|i| {
+        let mut keys = i
+            .events
+            .iter()
+            .filter(|e| matches!(e, egui::Event::Key { pressed: true, .. }));
+        keys.next().is_some()
+            && keys.next().is_none()
+            && !i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Ime(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::Cut
+                )
+            })
+    });
+    if let Some(r) = selection.as_ref().filter(|r| r.is_empty() && seam_key) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let boundary = if r.start == 0
+            && start > 0
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace))
+        {
+            let n = left
+                .graphemes(true)
+                .next_back()
+                .map(|g| g.chars().count())
+                .unwrap_or(0);
+            Some(start - n..start)
+        } else if r.start == end - start
+            && end < len
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+        {
+            let n = right
+                .graphemes(true)
+                .next()
+                .map(|g| g.chars().count())
+                .unwrap_or(0);
+            Some(end..end + n)
+        } else {
+            None
+        };
+        if let Some(range) = boundary.filter(|r| !r.is_empty()) {
+            let text = char_slice(&full, 0..range.start) + &char_slice(&full, range.end..len);
+            *pending = Some(ImportedFragmentEdit {
+                paragraph: idx,
+                expected: full.clone(),
+                text,
+                caret: range.start,
+                range,
+            });
+        } else {
+            let next = if r.start == 0
+                && start > 0
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft))
+            {
+                Some(
+                    start
+                        - left
+                            .graphemes(true)
+                            .next_back()
+                            .map(|g| g.chars().count())
+                            .unwrap_or(0),
+                )
+            } else if r.start == end - start
+                && end < len
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+            {
+                Some(
+                    end + right
+                        .graphemes(true)
+                        .next()
+                        .map(|g| g.chars().count())
+                        .unwrap_or(0),
+                )
+            } else {
+                None
+            };
+            if let Some(next) = next {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(Id::new(("word-fragment-focus", id)), (idx, next)));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    let mut text = original.clone();
+    let mut layouter = |ui: &Ui, value: &str, w: f32| {
+        let job = if value == original {
+            imported_run_job(ui, p, None, Some(start..end), None, w, zoom)
+        } else {
+            let new_full = format!("{left}{value}{right}");
+            let local = fragment_difference(&original, value, selection.clone(), None);
+            let range = start + local.start..start + local.end;
+            if let Ok(values) = p.proposed_texts(&new_full, Some(range), None) {
+                imported_run_job(
+                    ui,
+                    p,
+                    Some(&values),
+                    Some(start..start + value.chars().count()),
+                    None,
+                    w,
+                    zoom,
+                )
+            } else {
+                egui::text::LayoutJob::simple(
+                    value.into(),
+                    FontId::proportional(16. * zoom),
+                    Color32::BLACK,
+                    w,
+                )
+            }
+        };
+        ui.fonts(|f| f.layout_job(job))
+    };
+    let response = ui
+        .scope(|ui| {
+            ui.visuals_mut().extreme_bg_color = Color32::WHITE;
+            TextEdit::multiline(&mut text)
+                .id(widget)
+                .desired_rows(1)
+                .desired_width(width)
+                .margin(Margin::symmetric(
+                    (4. * zoom).round() as i8,
+                    (2. * zoom).round() as i8,
+                ))
+                .horizontal_align(align)
+                .font(FontId::proportional(16. * zoom))
+                .text_color(Color32::BLACK)
+                .layouter(&mut layouter)
+                .show(ui)
+        })
+        .inner;
+    if reveal {
+        response.response.scroll_to_me(Some(egui::Align::Center));
+    }
+    ui.add_space(after);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            Id::new(("word-fragment-rect", id, idx, start)),
+            response.response.rect,
+        )
+    });
+    if response.response.has_focus() {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new(("doc-editor-focus", id)), response.response.id);
+            d.insert_temp(Id::new(("word-fragment-active", id)), idx);
+        });
+    }
+    if response.response.has_focus() || response.response.clicked() {
+        word.format_target = response.cursor_range.map(|r| {
+            let a = start + r.primary.ccursor.index.min(end - start);
+            let b = start + r.secondary.ccursor.index.min(end - start);
+            (0, idx, a.min(b)..a.max(b), false)
+        });
+    }
+    if response.response.changed() {
+        word.format_target = None;
+        if text.contains(['\r', '\n']) || pending.is_some() {
+            word.tool_notice =
+                "Để ngắt/ghép đoạn hoặc dán nhiều dòng qua trang, mở chế độ Đoạn văn.".into();
+            let mut state = response.state;
+            state.cursor.set_char_range(previous);
+            state.store(ui.ctx(), widget);
+            return;
+        }
+        let caret = response
+            .cursor_range
+            .map(|r| r.primary.ccursor.index)
+            .unwrap_or(text.chars().count())
+            .min(text.chars().count());
+        let local = fragment_difference(&original, &text, selection, Some(caret));
+        *pending = Some(ImportedFragmentEdit {
+            paragraph: idx,
+            expected: full.clone(),
+            text: format!("{left}{text}{right}"),
+            range: start + local.start..start + local.end,
+            caret: start + caret,
+        });
+    }
+}
+
 fn word_paper_view(
     ui: &mut Ui,
     word: &mut crate::word::WordDoc,
@@ -1117,7 +1593,7 @@ fn word_paper_view(
 ) {
     use crate::word_layout::{self, Item};
     const GROUP: usize = 8;
-    let pages = match word_layout::pages(word) {
+    let pages = match word_layout::pages_measured(word, |p, width| imported_measure(ui, p, width)) {
         Ok(p) => p,
         Err(e) => {
             ui.colored_label(Color32::DARK_RED, e);
@@ -1128,8 +1604,28 @@ fn word_paper_view(
         }
     };
     #[cfg(test)]
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(Id::new(("word-paper-count", id)), pages.len()));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(Id::new(("word-paper-count", id)), pages.len());
+        d.insert_temp(
+            Id::new(("word-paper-fragments", id)),
+            pages
+                .iter()
+                .flat_map(|p| p.items.iter())
+                .filter_map(|item| {
+                    if let Item::Fragment {
+                        paragraph,
+                        start,
+                        end,
+                    } = *item
+                    {
+                        Some((paragraph, start, end))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+    });
     let reveal = word
         .reveal_split_focus
         .filter(|(part, _, _)| *part == 0)
@@ -1141,7 +1637,48 @@ fn word_paper_view(
                 .filter(|(part, _)| *part == 0)
                 .map(|(_, idx)| idx)
         });
-    let target_page = reveal.and_then(|idx| pages.iter().position(|p| p.contains(word, idx)));
+    let focus = ui
+        .ctx()
+        .data(|d| d.get_temp::<(usize, usize)>(Id::new(("word-fragment-focus", id))));
+    let focus = focus
+        .filter(|(i, _)| *i < word.parts[0].paragraphs.len())
+        .map(|(i, c)| {
+            (
+                i,
+                c.min(word.parts[0].paragraphs[i].plain().chars().count()),
+            )
+        });
+    let focus_page = focus.and_then(|(idx, caret)| {
+        pages.iter().position(|p| {
+            p.items.iter().any(|item| match *item {
+                Item::Text(i) => i == idx,
+                Item::Fragment {
+                    paragraph,
+                    start,
+                    end,
+                } => {
+                    paragraph == idx
+                        && start <= caret
+                        && (caret < end
+                            || caret == end
+                                && end == word.parts[0].paragraphs[idx].plain().chars().count())
+                }
+                _ => false,
+            })
+        })
+    });
+    let search_caret = word.search_hit.filter(|(p, _)| *p == 0).and_then(|(_, i)| {
+        let text = word.parts[0].paragraphs.get(i)?.plain();
+        let at = text.find(&word.query)?;
+        Some((i, text[..at].chars().count()))
+    });
+    let search_page=reveal.and_then(|idx| {
+        if let Some((_,at))=search_caret.filter(|(i,_)|*i==idx) {
+            pages.iter().position(|p|p.items.iter().any(|item|matches!(*item,Item::Fragment{paragraph,start,end} if paragraph==idx&&start<=at&&at<end)))
+                .or_else(||pages.iter().position(|p|p.contains(word,idx)))
+        }else{pages.iter().position(|p|p.contains(word,idx))}
+    });
+    let target_page = focus_page.or(search_page);
     if let Some(p) = target_page {
         word.paper_group = p / GROUP;
     } else if let Some(idx) = reveal.filter(|_| word.reveal_search) {
@@ -1161,7 +1698,7 @@ fn word_paper_view(
             word.format_target = None;
         }
         ui.label(format!(
-            "{} trang ước lượng · nhóm {}/{}",
+            "{} trang đo dòng (xem trước) · nhóm {}/{}",
             pages.len(),
             word.paper_group + 1,
             groups
@@ -1174,10 +1711,11 @@ fn word_paper_view(
             word.format_target = None;
         }
     });
-    ui.weak("Xem gần bố cục: sửa đoạn và ô bảng bằng XML gốc. Phông/style kế thừa, bảng lồng/gộp dọc, vị trí ảnh/hộp, đầu/chân chẵn-lẻ, trường phức tạp và ngắt section liên tục chưa dựng chính xác; không dùng làm bản in.");
+    ui.weak("Đo dòng chữ trực tiếp theo khổ giấy; đoạn dài thường chia qua trang, sửa chữ tại chỗ. Bố cục style kế thừa, bảng phức tạp, đối tượng/ảnh/Equation, chẵn-lẻ, ngắt mềm/phần liên tục vẫn ước lượng; chưa dùng làm bản in.");
     let scale = zoom.clamp(0.25, 2.5) / 15.;
     let mut jump_hf = None;
     let mut jump_table = None;
+    let mut fragment_edit = None;
     let start = word.paper_group * GROUP;
     let end = (start + GROUP).min(pages.len());
     ScrollArea::both().id_salt(("word-paper",id,word.paper_group)).show(ui,|ui|{
@@ -1209,6 +1747,7 @@ fn word_paper_view(
                             }
                             ui.add_space((g.margins[0] as f32*scale-(ui.cursor().min.y-top)).max(0.));
                             let body_top=ui.cursor().min.y;
+                            ui.spacing_mut().item_spacing.y=0.;
                             for item in &page.items{
                                 match *item{
                                     Item::Text(idx)=>{
@@ -1216,7 +1755,12 @@ fn word_paper_view(
                                         let editable=word.locked_reason.is_none()&&p.continuous_editable();
                                         let hit=word.search_hit==Some((0,idx));
                                         if hit{let label=ui.colored_label(BLUE,"Tìm thấy");if std::mem::take(&mut word.reveal_search){label.scroll_to_me(Some(egui::Align::Center));}}
-                                        if editable{word_paragraph_editor(ui,word,id,0,idx,zoom,false,dirty);}
+                                        if editable{
+                                            if let Some((i,caret))=focus.filter(|(i,_)|*i==idx){
+                                                let w=Id::new(("word-paragraph",id,0usize,i,false));let mut state=TextEdit::load_state(ui.ctx(),w).unwrap_or_default();state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));state.store(ui.ctx(),w);ui.memory_mut(|m|m.request_focus(w));ui.ctx().data_mut(|d|{d.remove::<(usize,usize)>(Id::new(("word-fragment-focus",id)));});
+                                            }
+                                            word_paragraph_editor(ui,word,id,0,idx,zoom,false,dirty);
+                                        }
                                         else if word_empty_button(ui,word,id,0,idx,false) {}
                                         else{
                                             let p=&word.parts[0].paragraphs[idx];
@@ -1227,6 +1771,10 @@ fn word_paper_view(
                                             if p.has_equation{ui.label(format!("Equation · {}",p.equation_tokens.join(" "))); }
                                             if p.runs.is_empty()&&!p.has_picture&&!p.has_equation&&!p.has_page_break{ui.add_space(10.*zoom);}
                                         }
+                                    }
+                                    Item::Fragment{paragraph,start,end}=>{
+                                        if word.search_hit==Some((0,paragraph))&&search_caret.is_none_or(|(_,at)|start<=at&&at<end){let label=ui.colored_label(BLUE,"Tìm thấy");if std::mem::take(&mut word.reveal_search){label.scroll_to_me(Some(egui::Align::Center));}}
+                                        word_fragment_editor(ui,word,id,paragraph,start,end,zoom,focus,&mut fragment_edit);
                                     }
                                     Item::Row{table,row}=>{
                                         let t=&word.parts[0].tables[table];
@@ -1272,6 +1820,40 @@ fn word_paper_view(
             }
         });
     });
+    if let Some(edit) = fragment_edit {
+        if word.parts[0]
+            .paragraphs
+            .get(edit.paragraph)
+            .is_some_and(|p| p.plain() == edit.expected)
+        {
+            match word.edit_paragraph(
+                0,
+                edit.paragraph,
+                edit.text,
+                Some(edit.range),
+                Some(edit.caret),
+            ) {
+                Ok(changed) => {
+                    *dirty |= changed;
+                    if changed {
+                        word.tool_notice.clear();
+                        word.clear_body_range();
+                        word.format_target = None;
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                Id::new(("word-fragment-focus", id)),
+                                (edit.paragraph, edit.caret),
+                            )
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                }
+                Err(e) => word.tool_notice = e,
+            }
+        } else {
+            word.tool_notice = "Vùng trang đã đổi; chưa áp dụng chỉnh sửa".into();
+        }
+    }
     if let Some(part) = jump_hf {
         word.part_index = part;
         word.show_paper = false;
@@ -2048,7 +2630,8 @@ fn word_format_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dirt
             if let Some(para)=word.parts.get(p).and_then(|p|p.paragraphs.get(i)){
                 for run in &para.runs{let next=offset+run.text.chars().count();if offset<next&&offset<r.end&&r.start<next{start.get_or_insert(offset);end=next;}offset=next;}
             }
-            if let Some(start)=start.filter(|&start|start!=r.start||end!=r.end){
+            let fragment_active=word.show_paper&&ui.ctx().data(|d|d.get_temp::<usize>(Id::new(("word-fragment-active",id))))==Some(i);
+            if let Some(start)=start.filter(|&start|!fragment_active&&(start!=r.start||end!=r.end)){
                 let expand=ui.button("Chọn trọn mảnh").on_hover_text("Mở rộng vùng chọn theo ranh giới các mảnh chữ gốc; không đổi nội dung hay định dạng.");
                 #[cfg(test)]
                 ui.ctx().data_mut(|d|d.insert_temp(Id::new(("word-format-expand",id)),expand.rect));
@@ -2309,36 +2892,7 @@ fn word_paragraph_editor(
                 },
             );
         } else {
-            for (n, run) in p.runs.iter().enumerate() {
-                let st = run.style;
-                let size = st.half_points.map_or(16., |v| v as f32 * 2. / 3.) * zoom;
-                let color = st
-                    .color
-                    .map_or(Color32::BLACK, |[r, g, b]| Color32::from_rgb(r, g, b));
-                let strong = st.bold
-                    && ui.fonts(|f| f.families().contains(&FontFamily::Name("strong".into())));
-                let font_id = if strong {
-                    font(size)
-                } else {
-                    FontId::proportional(size)
-                };
-                let format = TextFormat {
-                    line_height: line_height(&font_id),
-                    font_id,
-                    color,
-                    italics: st.italic,
-                    underline: if st.underline {
-                        Stroke::new(1.0_f32, color)
-                    } else {
-                        Stroke::NONE
-                    },
-                    ..Default::default()
-                };
-                let segment = preview
-                    .as_ref()
-                    .map_or(run.text.as_str(), |runs| runs[n].as_str());
-                job.append(segment, 0., format);
-            }
+            job = imported_run_job(ui, p, preview.as_deref(), None, None, width, zoom);
         }
         ui.fonts(|fonts| fonts.layout_job(job))
     };
@@ -2353,6 +2907,10 @@ fn word_paragraph_editor(
                 .id(widget)
                 .desired_rows(1)
                 .desired_width(width)
+                .margin(Margin::symmetric(
+                    (4. * zoom).round() as i8,
+                    (2. * zoom).round() as i8,
+                ))
                 .horizontal_align(align)
                 .font(FontId::proportional(16. * zoom))
                 .text_color(Color32::BLACK)
@@ -2377,8 +2935,10 @@ fn word_paragraph_editor(
         }
     });
     if response.response.has_focus() {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(Id::new(("doc-editor-focus", id)), response.response.id));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new(("doc-editor-focus", id)), response.response.id);
+            d.remove::<usize>(Id::new(("word-fragment-active", id)));
+        });
     }
     if response.response.has_focus() || response.response.clicked() {
         let target = response.cursor_range.map(|r| {
@@ -3661,5 +4221,391 @@ fn edit_composer_para_instance(
             let b = r.secondary.ccursor.index.min(len);
             a.min(b)..a.max(b)
         });
+    }
+}
+
+#[cfg(test)]
+mod measured_import_tests {
+    use super::*;
+    use crate::word::{Paragraph, WordDoc};
+    use crate::word_layout::{self, Item};
+    use egui::{Event, RawInput, Rect};
+    const SOURCE: &[u8] = include_bytes!("../tests/data/measured-word.docx");
+    fn screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, vec2(1200., 1000.))
+    }
+    fn write(w: &WordDoc) -> Vec<u8> {
+        use std::io::{Read, Seek};
+        let mut f = tempfile::tempfile().unwrap();
+        w.save(&mut f).unwrap();
+        f.rewind().unwrap();
+        let mut b = vec![];
+        f.read_to_end(&mut b).unwrap();
+        b
+    }
+    #[test]
+    fn measured_imported_paragraph_graphemes_coverage_and_section_number() {
+        use unicode_segmentation::UnicodeSegmentation;
+        let w = WordDoc::open(SOURCE.to_vec()).unwrap();
+        let text = w.parts[0].paragraphs[0].plain();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen()),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let narrower = imported_measure(ui, &w.parts[0].paragraphs[0], 3500).unwrap();
+                    let wider = imported_measure(ui, &w.parts[0].paragraphs[0], 7500).unwrap();
+                    assert!(narrower.lines.len() > wider.lines.len());
+                    let pages =
+                        word_layout::pages_measured(&w, |p, width| imported_measure(ui, p, width))
+                            .unwrap();
+                    let firsts = pages.iter().filter(|p| p.section == 0).collect::<Vec<_>>();
+                    println!(
+                        "Measured preview: {} pages, {} in section A",
+                        pages.len(),
+                        firsts.len()
+                    );
+                    assert!(firsts.len() >= 3, "{pages:?}");
+                    assert!(
+                        firsts
+                            .iter()
+                            .enumerate()
+                            .all(|(i, p)| p.number == i as u32 + 1)
+                    );
+                    let last = pages.iter().find(|p| p.section == 1).unwrap();
+                    assert_eq!(last.number, 7);
+                    assert!(last.first && last.geometry.width > last.geometry.height);
+                    let fragments = pages
+                        .iter()
+                        .flat_map(|p| p.items.iter())
+                        .filter_map(|item| {
+                            if let Item::Fragment {
+                                paragraph: 0,
+                                start,
+                                end,
+                            } = *item
+                            {
+                                Some(start..end)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(fragments.len() >= 3, "{pages:?}");
+                    let mut boundary = 0;
+                    let mut offsets = vec![0];
+                    for g in text.graphemes(true) {
+                        boundary += g.chars().count();
+                        offsets.push(boundary);
+                    }
+                    let mut at = 0;
+                    let mut reconstructed = String::new();
+                    for r in fragments {
+                        assert_eq!(r.start, at);
+                        assert!(offsets.contains(&r.end));
+                        at = r.end;
+                        reconstructed += &char_slice(&text, r);
+                    }
+                    assert_eq!(reconstructed, text);
+                    assert!(pages.iter().all(|p| !p.overfull));
+                });
+            },
+        );
+        assert_eq!(write(&w), SOURCE);
+    }
+    #[test]
+    fn measured_invalid_line_boundary_falls_back_and_oversize_retains_text() {
+        use crate::word_layout::{MeasuredLine, MeasuredParagraph};
+        let w = WordDoc::open(SOURCE.to_vec()).unwrap();
+        let text = w.parts[0].paragraphs[0].plain();
+        let combining = text.chars().position(|ch| ch == '\u{0301}').unwrap();
+        let invalid = word_layout::pages_measured(&w, |p: &Paragraph, _| {
+            if p.plain() == text {
+                Some(MeasuredParagraph {
+                    lines: vec![
+                        MeasuredLine {
+                            end: combining,
+                            height: 10,
+                        },
+                        MeasuredLine {
+                            end: text.chars().count(),
+                            height: 10,
+                        },
+                    ],
+                    before: 0,
+                    after: 0,
+                    padding: 10,
+                })
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert!(
+            invalid
+                .iter()
+                .flat_map(|p| p.items.iter())
+                .any(|i| *i == Item::Text(0))
+        );
+        assert!(
+            !invalid
+                .iter()
+                .flat_map(|p| p.items.iter())
+                .any(|i| matches!(i, Item::Fragment { paragraph: 0, .. }))
+        );
+        let large = word_layout::pages_measured(&w, |p, _| {
+            if p.plain() == text {
+                Some(MeasuredParagraph {
+                    lines: vec![MeasuredLine {
+                        end: text.chars().count(),
+                        height: 999999,
+                    }],
+                    before: 0,
+                    after: 0,
+                    padding: 90,
+                })
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert!(
+            large
+                .iter()
+                .any(|p| p.overfull && p.items.contains(&Item::Text(0)))
+        );
+        assert_eq!(write(&w), SOURCE);
+    }
+    #[test]
+    fn measured_fragment_gui_edit_reflow_and_save() {
+        let td = tempfile::tempdir().unwrap();
+        let source = td.path().join("measured.docx");
+        std::fs::write(&source, SOURCE).unwrap();
+        let mut doc = crate::document::Document::open(401, &source).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        w.show_paper = true;
+        let original = w.parts[0].paragraphs[0].plain();
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, zoom: f32, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen()),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, doc, zoom, true).unwrap(),
+            );
+        };
+        let fragments = || {
+            ctx.data(|d| {
+                d.get_temp::<Vec<(usize, usize, usize)>>(Id::new(("word-paper-fragments", 401u64)))
+            })
+            .unwrap()
+        };
+        render(&mut doc, 1., vec![]);
+        render(&mut doc, 1., vec![]);
+        let before = fragments();
+        assert!(before.len() >= 3, "{before:?}");
+        render(&mut doc, 0.8, vec![]);
+        assert_eq!(fragments(), before, "zoom must not move page seams");
+        render(&mut doc, 1., vec![]);
+        let (i, start, end) = before[1];
+        assert_eq!(i, 0);
+        let local = char_slice(&original, start..end);
+        let chars = local.chars().collect::<Vec<_>>();
+        let at = chars
+            .windows(3)
+            .position(|v| v[0] == 'M' && v[1].is_ascii_digit() && v[2].is_ascii_digit())
+            .unwrap()
+            + 3;
+        let focus_at = |ctx: &egui::Context, start: usize, caret: usize| {
+            let widget = Id::new(("word-fragment", 401u64, 0usize, start));
+            let mut state = TextEdit::load_state(ctx, widget).unwrap();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(caret),
+                )));
+            state.store(ctx, widget);
+            ctx.memory_mut(|m| m.request_focus(widget));
+        };
+        focus_at(&ctx, start, at);
+        render(&mut doc, 1., vec![]);
+        render(&mut doc, 1., vec![Event::Text(" [SỬA]".into())]);
+        let expected = char_slice(&original, 0..start + at)
+            + " [SỬA]"
+            + &char_slice(&original, start + at..original.chars().count());
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            expected,
+            "{}",
+            w.tool_notice
+        );
+        render(&mut doc, 1., vec![]);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.format_target.as_ref().unwrap().2,
+            (start + at + 6)..(start + at + 6)
+        );
+        let output = td.path().join("measured-edited.docx");
+        doc.save(&output).unwrap();
+        let edited = std::fs::read(&output).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        assert_eq!(write(w), SOURCE);
+        assert!(w.redo());
+        assert_eq!(write(w), edited);
+        assert!(w.undo());
+        render(&mut doc, 1., vec![]);
+        let (_, start, _) = fragments()[1];
+        focus_at(&ctx, start, 0);
+        render(&mut doc, 1., vec![]);
+        render(
+            &mut doc,
+            1.,
+            vec![Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        use unicode_segmentation::UnicodeSegmentation;
+        let prev = char_slice(&original, 0..start);
+        let n = prev.graphemes(true).next_back().unwrap().chars().count();
+        let erased = char_slice(&original, 0..start - n)
+            + &char_slice(&original, start..original.chars().count());
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.parts[0].paragraphs[0].plain(),
+            erased,
+            "{}",
+            w.tool_notice
+        );
+        assert!(w.undo());
+        assert_eq!(write(w), SOURCE);
+        render(&mut doc, 1., vec![]);
+        let (_, start, _) = fragments()[1];
+        focus_at(&ctx, start, 0);
+        render(&mut doc, 1., vec![]);
+        render(
+            &mut doc,
+            1.,
+            vec![Event::Key {
+                key: Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        render(&mut doc, 1., vec![]);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        let n = char_slice(&original, 0..start)
+            .graphemes(true)
+            .next_back()
+            .unwrap()
+            .chars()
+            .count();
+        assert_eq!(
+            w.format_target.as_ref().unwrap().2,
+            (start - n)..(start - n)
+        );
+        assert_eq!(write(w), SOURCE);
+        let (_, start, end) = fragments()[1];
+        // Select a whole recognizable label inside the fragment; the global
+        // model range is used by the existing real formatting ribbon.
+        let local = char_slice(&original, start..end);
+        let chars = local.chars().collect::<Vec<_>>();
+        let at = chars
+            .windows(3)
+            .position(|v| v[0] == 'M' && v[1].is_ascii_digit() && v[2].is_ascii_digit())
+            .unwrap();
+        let widget = Id::new(("word-fragment", 401u64, 0usize, start));
+        let mut state = TextEdit::load_state(&ctx, widget).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(at),
+                egui::text::CCursor::new(at + 3),
+            )));
+        state.store(&ctx, widget);
+        ctx.memory_mut(|m| m.request_focus(widget));
+        render(&mut doc, 1., vec![]);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.format_target.as_ref().unwrap().2,
+            (start + at)..(start + at + 3)
+        );
+        let pos = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new(("word-format", 401u64, "U"))))
+            .unwrap()
+            .center();
+        render(&mut doc, 1., vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render(
+                &mut doc,
+                1.,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        render(&mut doc, 1., vec![]);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        let formatted = w.parts[0].paragraphs[0]
+            .runs
+            .iter()
+            .flat_map(|r| r.text.chars().map(move |_| r.style.underline))
+            .collect::<Vec<_>>();
+        assert!(formatted[start + at..start + at + 3].iter().all(|b| *b));
+        assert!(
+            formatted[..start + at].iter().all(|b| !*b)
+                && formatted[start + at + 3..].iter().all(|b| !*b)
+        );
+        assert!(w.undo());
+        assert_eq!(write(w), SOURCE);
+        render(&mut doc, 1., vec![]);
+        let (_, start, _) = fragments()[1];
+        focus_at(&ctx, start, 2);
+        render(&mut doc, 1., vec![]);
+        render(&mut doc, 1., vec![Event::Paste("a\nb".into())]);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(write(w), SOURCE);
+        assert_eq!(std::fs::read(&source).unwrap(), SOURCE);
+        if let Ok(dir) = std::env::var("DT_WORD_MEASURED_SMOKE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join("measured-edited.docx"),
+                edited,
+            )
+            .unwrap();
+        }
     }
 }

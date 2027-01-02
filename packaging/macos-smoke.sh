@@ -174,6 +174,9 @@ python3 packaging/imported-hf-check.py "$work/hf"
 run_case hf_picture "$work/hf/hf-edited.docx" --word-hf-last-header-view
 run_case hf_section "$work/hf/hf-exam-separate.docx" --word-section-second-view
 run_case hf_paper "$work/hf/hf-exam-separate.docx" --word-paper-section-view
+DT_WORD_MEASURED_SMOKE_DIR="$work/measured" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace view::measured_import_tests -- --nocapture
+python3 packaging/imported-measured-check.py "$work/measured"
+run_case measured_paper "$work/measured/measured-edited.docx" --word-paper-measured-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
   cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture

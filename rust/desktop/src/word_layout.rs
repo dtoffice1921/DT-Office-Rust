@@ -5,7 +5,15 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Text(usize),
-    Row { table: usize, row: usize },
+    Fragment {
+        paragraph: usize,
+        start: usize,
+        end: usize,
+    },
+    Row {
+        table: usize,
+        row: usize,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
@@ -66,11 +74,69 @@ impl Page {
     pub fn contains(&self, word: &WordDoc, idx: usize) -> bool {
         self.items.iter().any(|i| match *i {
             Item::Text(p) => p == idx,
+            Item::Fragment { paragraph, .. } => paragraph == idx,
             Item::Row { table, row } => word.parts[0].tables[table].rows[row]
                 .cells
                 .iter()
                 .any(|c| c.paragraphs.contains(&idx)),
         })
+    }
+}
+/// Heights are physical twips; line ends are Unicode scalar offsets, always
+/// grapheme boundaries verified by the renderer. No XML breaks are inserted.
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredLine {
+    pub end: usize,
+    pub height: u32,
+}
+#[derive(Clone, Debug)]
+pub struct MeasuredParagraph {
+    pub lines: Vec<MeasuredLine>,
+    pub before: u32,
+    pub after: u32,
+    pub padding: u32,
+}
+impl MeasuredParagraph {
+    fn total(&self) -> u32 {
+        self.lines.iter().fold(
+            self.before
+                .saturating_add(self.after)
+                .saturating_add(self.padding),
+            |n, l| n.saturating_add(l.height),
+        )
+    }
+    fn valid(&self, p: &Paragraph) -> bool {
+        let text = p.plain();
+        if self.lines.is_empty()
+            || self.lines.len() > 20000
+            || self
+                .lines
+                .last()
+                .is_none_or(|l| l.end != text.chars().count())
+            || self.lines.iter().any(|l| l.height == 0)
+        {
+            return false;
+        }
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut clusters = text.graphemes(true);
+        let mut boundary = 0usize;
+        let mut prior = 0usize;
+        for l in &self.lines {
+            if l.end <= prior {
+                return false;
+            }
+            while boundary < l.end {
+                let Some(g) = clusters.next() else {
+                    return false;
+                };
+                boundary += g.chars().count();
+            }
+            if boundary != l.end {
+                return false;
+            }
+            prior = l.end;
+        }
+        true
     }
 }
 pub fn column_widths(t: &TableLayout, available: u32) -> Vec<u32> {
@@ -137,7 +203,13 @@ fn text_height(p: &Paragraph, width: u32) -> u32 {
         .saturating_add(if p.has_equation { 400 } else { 0 })
         .max(240)
 }
-fn row_height(word: &WordDoc, t: usize, r: usize, width: u32) -> u32 {
+fn row_height(
+    word: &WordDoc,
+    t: usize,
+    r: usize,
+    width: u32,
+    measure: &mut impl FnMut(&Paragraph, u32) -> Option<MeasuredParagraph>,
+) -> u32 {
     let body = &word.parts[0];
     let table = &body.tables[t];
     let widths = column_widths(table, width);
@@ -152,7 +224,11 @@ fn row_height(word: &WordDoc, t: usize, r: usize, width: u32) -> u32 {
             .paragraphs
             .iter()
             .filter_map(|i| body.paragraphs.get(*i))
-            .map(|p| text_height(p, cw))
+            .map(|p| {
+                measure(p, cw)
+                    .filter(|m| m.valid(p))
+                    .map_or_else(|| text_height(p, cw), |m| m.total())
+            })
             .fold(180u32, u32::saturating_add);
         let nested = body
             .tables
@@ -191,7 +267,48 @@ fn root_table(tables: &[TableLayout], mut i: usize) -> Option<usize> {
     }
     None
 }
+fn push_page(
+    out: &mut Vec<Page>,
+    word: &WordDoc,
+    section: usize,
+    g: Geometry,
+) -> Result<(), String> {
+    let first = out.last().is_none_or(|p| p.section != section);
+    let inherited = out.last().map_or(1, |p| p.number.saturating_add(1));
+    let number = if first {
+        word.parts[0]
+            .sections
+            .get(section)
+            .and_then(|s| s.page_start)
+            .unwrap_or(inherited)
+    } else {
+        inherited
+    };
+    if out.len() >= 2000 {
+        return Err("Quá 2.000 trang xem trước; dùng chế độ Đoạn văn.".into());
+    }
+    out.push(Page {
+        section,
+        number,
+        first,
+        geometry: g,
+        header: hf(word, section, first, "headerReference"),
+        footer: hf(word, section, first, "footerReference"),
+        items: vec![],
+        estimated_height: 0,
+        overfull: false,
+    });
+    Ok(())
+}
 pub fn pages(word: &WordDoc) -> Result<Vec<Page>, String> {
+    pages_measured(word, |_, _| None)
+}
+/// A renderer supplies measured glyph rows using its font/layout engine.
+/// Unknown or structurally complex blocks retain the conservative estimate.
+pub fn pages_measured(
+    word: &WordDoc,
+    mut measure: impl FnMut(&Paragraph, u32) -> Option<MeasuredParagraph>,
+) -> Result<Vec<Page>, String> {
     let b = &word.parts[0];
     if b.paragraphs.len() > 10_000 || b.tables.len() > 400 {
         return Err("Tài liệu lớn: dùng chế độ Đoạn văn/Bảng để không làm chậm.".into());
@@ -248,43 +365,120 @@ pub fn pages(word: &WordDoc) -> Result<Vec<Page>, String> {
         let section = section_at(idx);
         let props = b.sections.get(section);
         let g = Geometry::new(props);
-        let h = match item {
-            Item::Text(p) => text_height(&b.paragraphs[p], g.body_width()),
-            Item::Row { table, row } => row_height(word, table, row, g.body_width()),
-        };
         let before = matches!(item,Item::Text(p) if b.paragraphs[p].page_break_before);
         let new_section = out.last().is_none_or(|p| p.section != section);
+        let force = new_section || manual || before;
+        let measured = if let Item::Text(p) = item {
+            let p = &b.paragraphs[p];
+            if p.continuous_editable()
+                && !p.has_picture
+                && !p.has_equation
+                && !p.has_page_break
+                && !p.runs.iter().any(|r| r.soft_break)
+            {
+                measure(p, g.body_width()).filter(|m| m.valid(p))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let (Item::Text(paragraph), Some(m)) = (item, measured) {
+            let room = if force {
+                g.body_height()
+            } else {
+                out.last().map_or(g.body_height(), |p| {
+                    g.body_height().saturating_sub(p.estimated_height)
+                })
+            };
+            if m.total() <= room {
+                if force {
+                    push_page(&mut out, word, section, g)?;
+                }
+                let page = out.last_mut().ok_or("Không tạo được trang")?;
+                page.estimated_height = page.estimated_height.saturating_add(m.total());
+                page.items.push(item);
+            } else {
+                // Pack complete measured lines into each page. Before/after
+                // spacing belongs only to first/last fragments. A single
+                // oversized line is displayed with an explicit warning.
+                let mut line = 0usize;
+                let mut start = 0usize;
+                let mut needs_page = force;
+                while line < m.lines.len() {
+                    if needs_page || out.is_empty() {
+                        push_page(&mut out, word, section, g)?;
+                    }
+                    let page = out.last_mut().unwrap();
+                    let gap = if line == 0 { m.before } else { 0 };
+                    let available = g.body_height().saturating_sub(page.estimated_height);
+                    let mut used = m.padding.saturating_add(gap);
+                    let mut last = line;
+                    while last < m.lines.len() {
+                        let next = used.saturating_add(m.lines[last].height).saturating_add(
+                            if last + 1 == m.lines.len() {
+                                m.after
+                            } else {
+                                0
+                            },
+                        );
+                        if next > available {
+                            break;
+                        }
+                        used = next;
+                        last += 1;
+                    }
+                    if last == line {
+                        if !page.items.is_empty() {
+                            needs_page = true;
+                            continue;
+                        }
+                        used = used.saturating_add(m.lines[line].height).saturating_add(
+                            if line + 1 == m.lines.len() {
+                                m.after
+                            } else {
+                                0
+                            },
+                        );
+                        last += 1;
+                    }
+                    let end = m.lines[last - 1].end;
+                    let fragment = if start == 0 && last == m.lines.len() {
+                        item
+                    } else {
+                        Item::Fragment {
+                            paragraph,
+                            start,
+                            end,
+                        }
+                    };
+                    page.items.push(fragment);
+                    page.estimated_height = page.estimated_height.saturating_add(used);
+                    page.overfull = page.estimated_height > g.body_height();
+                    line = last;
+                    start = end;
+                    needs_page = true;
+                }
+            }
+            manual = false;
+            continue;
+        }
+        let h = match item {
+            Item::Text(p) => text_height(&b.paragraphs[p], g.body_width()),
+            Item::Row { table, row } => row_height(word, table, row, g.body_width(), &mut measure),
+            Item::Fragment { .. } => unreachable!(),
+        };
         let overflow = out.last().is_some_and(|p| {
             !p.items.is_empty() && p.estimated_height.saturating_add(h) > g.body_height()
         });
-        if new_section || manual || before || overflow {
-            let first = new_section;
-            let inherited = out.last().map_or(1, |p| p.number.saturating_add(1));
-            let number = if first {
-                props.and_then(|s| s.page_start).unwrap_or(inherited)
-            } else {
-                inherited
-            };
-            out.push(Page {
-                section,
-                number,
-                first,
-                geometry: g,
-                header: hf(word, section, first, "headerReference"),
-                footer: hf(word, section, first, "footerReference"),
-                items: vec![],
-                estimated_height: 0,
-                overfull: false,
-            });
-            if out.len() > 2000 {
-                return Err("Quá 2.000 trang ước lượng; dùng chế độ Đoạn văn.".into());
-            }
+        if force || overflow {
+            push_page(&mut out, word, section, g)?;
         }
-        let p = out.last_mut().ok_or("Không tạo được trang")?;
-        p.estimated_height = p.estimated_height.saturating_add(h);
-        p.overfull = p.estimated_height > g.body_height();
+        let page = out.last_mut().ok_or("Không tạo được trang")?;
+        page.estimated_height = page.estimated_height.saturating_add(h);
+        page.overfull = page.estimated_height > g.body_height();
         manual = matches!(item,Item::Text(p) if b.paragraphs[p].has_page_break);
-        p.items.push(item);
+        page.items.push(item);
     }
     if out.is_empty() {
         out.push(Page {

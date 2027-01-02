@@ -413,6 +413,15 @@ impl Office {
                         w.find_next();
                     }
                 }
+            } else if path == "--word-paper-measured-view" {
+                o.zoom = 0.8;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        w.show_paper = true;
+                        w.query = "[SỬA]".into();
+                        w.find_next();
+                    }
+                }
             } else if path == "--word-paper-section-view" {
                 o.zoom = 0.48;
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
@@ -1314,7 +1323,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α39");
+                        ui.weak("DT Office   /   Rust 2.0 α40");
                     });
                 });
             });
