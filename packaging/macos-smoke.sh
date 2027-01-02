@@ -169,6 +169,11 @@ DT_WORD_SECTION_SMOKE_DIR="$work/section" cargo +stable test --locked --manifest
 python3 packaging/imported-section-check.py "$work/section"
 run_case section_edited "$work/section/section-edited.docx" --word-section-second-view
 run_case section_paper "$work/section/section-edited.docx" --word-paper-section-view
+DT_WORD_HF_SMOKE_DIR="$work/hf" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::hf::tests::section_hf -- --nocapture
+python3 packaging/imported-hf-check.py "$work/hf"
+run_case hf_picture "$work/hf/hf-edited.docx" --word-hf-last-header-view
+run_case hf_section "$work/hf/hf-exam-separate.docx" --word-section-second-view
+run_case hf_paper "$work/hf/hf-exam-separate.docx" --word-paper-section-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
   cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture

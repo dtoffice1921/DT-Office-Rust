@@ -2,6 +2,9 @@
 //! Word document: edit individual text nodes, leave complex paragraphs locked,
 //! and preserve all other XML and package members verbatim.
 use crate::ooxml;
+#[path = "word_hf.rs"]
+mod hf;
+pub use hf::{SectionHfKind, SectionHfVariant};
 use quick_xml::{
     NsReader,
     escape::{escape, unescape},
@@ -1070,6 +1073,7 @@ pub enum SectionEdit {
     },
     Margins([i32; 4]), // top, right, bottom, left, in twips
     PageStart(Option<u32>),
+    TitlePage(bool),
 }
 
 // Locate only section properties belonging to direct body paragraphs or the
@@ -1169,6 +1173,30 @@ const SECTION_ORDER: &[&str] = &[
     "printerSettings",
     "sectPrChange",
 ];
+fn validate_section_children(sec: roxmltree::Node<'_, '_>, ns: &str) -> Result<()> {
+    let mut previous = 0;
+    let mut seen = HashSet::new();
+    let mut body_props = false;
+    for child in sec.children().filter(|n| n.is_element()) {
+        let name = child.tag_name().name();
+        let Some(order) = SECTION_ORDER.iter().position(|n| *n == name) else {
+            return Err("Section có thuộc tính mở rộng; giữ nguyên".into());
+        };
+        let reference = matches!(name, "headerReference" | "footerReference");
+        if child.tag_name().namespace() != Some(ns)
+            || name == "sectPrChange"
+            || (reference && body_props)
+            || (!reference && (!seen.insert(name) || order < previous))
+        {
+            return Err("Section có cấu trúc không rõ hoặc đang theo dõi sửa đổi".into());
+        }
+        if !reference {
+            previous = order;
+            body_props = true;
+        }
+    }
+    Ok(())
+}
 fn section_leaf<'a, 'i>(
     sec: roxmltree::Node<'a, 'i>,
     ns: &str,
@@ -3406,13 +3434,27 @@ impl TextChange {
         self.before.len() + self.after.len() + 48
     }
 }
+struct PackageState {
+    bytes: Vec<u8>,
+    parts: Vec<Part>,
+    section_parts: HashMap<String, usize>,
+}
+impl PackageState {
+    fn size(&self) -> usize {
+        self.bytes
+            .len()
+            .saturating_add(self.parts.iter().map(Part::snapshot_size).sum::<usize>())
+    }
+}
 enum History {
+    Package(Box<PackageState>),
     Runs(Vec<TextChange>),
     Part { index: usize, other: Box<Part> },
 }
 impl History {
     fn size(&self) -> usize {
         match self {
+            Self::Package(state) => state.size(),
             Self::Runs(changes) => changes.iter().map(TextChange::size).sum(),
             Self::Part { other, .. } => other.snapshot_size(),
         }
@@ -3714,6 +3756,12 @@ impl WordDoc {
     }
     fn apply_history(&mut self, change: &mut History, forward: bool) {
         match change {
+            History::Package(state) => {
+                std::mem::swap(&mut self.bytes, &mut state.bytes);
+                std::mem::swap(&mut self.parts, &mut state.parts);
+                std::mem::swap(&mut self.section_parts, &mut state.section_parts);
+                self.reset_after_package();
+            }
             History::Runs(changes) => self.apply_changes(changes, forward),
             History::Part { index, other } => {
                 if self.parts[*index].paragraphs.len() != other.paragraphs.len()
@@ -3894,6 +3942,27 @@ impl WordDoc {
         }
         Ok(base)
     }
+    fn reset_after_package(&mut self) {
+        self.part_index = 0;
+        self.page = 0;
+        self.table_view = None;
+        self.table_page = 0;
+        self.show_sections = true;
+        self.show_paper = false;
+        self.paper_group = 0;
+        self.show_runs = false;
+        self.reveal_search = false;
+        self.reset_focus = true;
+        self.format_target = None;
+        self.clear_body_range();
+        self.search_hit = None;
+        self.pending_join = None;
+        self.pending_split = None;
+        self.pending_break_delete = None;
+        self.pending_empty = None;
+        self.reveal_split_focus = None;
+        self.table_delete = None;
+    }
     fn install_verified_part(&mut self, part: usize, mut next: Part) -> Result<bool> {
         if next.original.len() > SPLIT_PART_LIMIT || next.snapshot_size() > SNAPSHOT_LIMIT {
             return Err("Phần Word sau đổi quá lớn".into());
@@ -3923,27 +3992,7 @@ impl WordDoc {
         let nodes = section_nodes(&doc, &base)?;
         let sec = *nodes.get(section).ok_or("Không có section")?;
         let ns = sec.tag_name().namespace().unwrap();
-        let mut previous = 0;
-        let mut seen = HashSet::new();
-        let mut body_props = false;
-        for child in sec.children().filter(|n| n.is_element()) {
-            let name = child.tag_name().name();
-            let Some(order) = SECTION_ORDER.iter().position(|n| *n == name) else {
-                return Err("Section có thuộc tính mở rộng; giữ nguyên".into());
-            };
-            let reference = matches!(name, "headerReference" | "footerReference");
-            if child.tag_name().namespace() != Some(ns)
-                || name == "sectPrChange"
-                || (reference && body_props)
-                || (!reference && (!seen.insert(name) || order < previous))
-            {
-                return Err("Section có cấu trúc không rõ hoặc đang theo dõi sửa đổi".into());
-            }
-            if !reference {
-                previous = order;
-                body_props = true;
-            }
-        }
+        validate_section_children(sec, ns)?;
         let mut expected = base.sections.clone();
         let target = &mut expected[section];
         let (patch, needs_geometry) = match edit {
@@ -4012,6 +4061,35 @@ impl WordDoc {
                     )?,
                     true,
                 )
+            }
+            SectionEdit::TitlePage(first) => {
+                let leaf = section_leaf(sec, ns, "titlePg")?;
+                if target.first_page == first {
+                    return Ok(false);
+                }
+                target.first_page = first;
+                if let Some(leaf) = leaf {
+                    if leaf
+                        .attribute((ns, "val"))
+                        .is_some_and(|v| !matches!(v, "0" | "1" | "true" | "false" | "on" | "off"))
+                    {
+                        return Err("Thuộc tính trang đầu không rõ".into());
+                    }
+                    (
+                        section_attrs(
+                            &base.original,
+                            leaf,
+                            ns,
+                            &[("val", Some(if first { "1" } else { "0" }.into()))],
+                        )?,
+                        false,
+                    )
+                } else {
+                    (
+                        section_insert(&base.original, sec, ns, "titlePg", &[("val", "1".into())])?,
+                        false,
+                    )
+                }
             }
             SectionEdit::PageStart(start) => {
                 if start.is_some_and(|n| n == 0 || n > 99999) {

@@ -422,6 +422,21 @@ impl Office {
                         w.find_next();
                     }
                 }
+            } else if path == "--word-hf-last-header-view" {
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        if let Some(section) = w.parts[0].sections.len().checked_sub(1) {
+                            if let Some((_, p)) = w.section_hf_source(
+                                section,
+                                word::SectionHfKind::Header,
+                                word::SectionHfVariant::Default,
+                            ) {
+                                w.part_index = p;
+                                w.page = 0;
+                            }
+                        }
+                    }
+                }
             } else if path == "--word-section-second-view" {
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
                     if let Content::Word(w) = &mut d.content {
@@ -1299,7 +1314,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α38");
+                        ui.weak("DT Office   /   Rust 2.0 α39");
                     });
                 });
             });

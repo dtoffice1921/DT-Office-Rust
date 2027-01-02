@@ -538,6 +538,7 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
         if word.show_sections {
             if part_index==0 && word.table_view.is_none() && !word.parts[0].sections.is_empty() {
                 word_section_tools(ui,word,id,dirty);
+                if word.part_index!=part_index{return;}
             }
             let mut jump=None;
             ScrollArea::vertical().id_salt(("section-list",id,part_index)).max_height(160.).show(ui,|ui|{
@@ -910,6 +911,15 @@ fn word_section_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dir
             if button.clicked() {
                 op = Some(SectionEdit::PageStart(None));
             }
+            let mut first = section.first_page;
+            let title = ui.checkbox(&mut first, "Trang đầu khác");
+            #[cfg(test)]
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::new(("word-section-action", id, "title")), title.rect)
+            });
+            if title.changed() {
+                op = Some(SectionEdit::TitlePage(first));
+            }
         });
     });
     ctx.data_mut(|d| d.insert_temp(draft_id, (old, margins, start)));
@@ -919,7 +929,7 @@ fn word_section_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dir
                 *dirty |= changed;
                 word.tool_notice = if changed {
                     format!(
-                        "Đã chỉnh phần {} · đầu/chân trang và dữ liệu khác giữ nguyên",
+                        "Đã chỉnh phần {} · dữ liệu gốc đầu/chân và phần khác giữ nguyên",
                         selected + 1
                     )
                 } else {
@@ -929,7 +939,170 @@ fn word_section_tools(ui: &mut Ui, word: &mut crate::word::WordDoc, id: u64, dir
             Err(e) => word.tool_notice = e,
         }
     }
-    ui.weak("Chỉ sửa phần đã chọn. Không tạo/xóa section hoặc đổi liên kết đầu/chân trang.");
+    word_section_hf_tools(ui, word, id, selected, dirty);
+    ui.weak("Chỉ sửa section đã chọn. Không tạo/xóa section. Đầu/chân liên kết còn ảnh hưởng các phần sau dùng chung.");
+}
+
+fn word_section_hf_tools(
+    ui: &mut Ui,
+    word: &mut crate::word::WordDoc,
+    id: u64,
+    section: usize,
+    dirty: &mut bool,
+) {
+    use crate::word::{SectionHfKind as K, SectionHfVariant as V};
+    let ctx = ui.ctx().clone();
+    let pick = Id::new(("word-hf-pick", id));
+    let (mut kind, mut variant) = ctx
+        .data(|d| d.get_temp::<(K, V)>(pick))
+        .unwrap_or((K::Header, V::Default));
+    let klabel = |k| {
+        if k == K::Header {
+            "Đầu trang"
+        } else {
+            "Chân trang"
+        }
+    };
+    let vlabel = |v| match v {
+        V::Default => "Thường",
+        V::First => "Trang đầu",
+        V::Even => "Trang chẵn (nếu bật)",
+    };
+    ui.horizontal_wrapped(|ui| {
+        ComboBox::from_id_salt(("word-hf-kind", id))
+            .selected_text(klabel(kind))
+            .show_ui(ui, |ui| {
+                for k in [K::Header, K::Footer] {
+                    ui.selectable_value(&mut kind, k, klabel(k));
+                }
+            });
+        ComboBox::from_id_salt(("word-hf-variant", id))
+            .selected_text(vlabel(variant))
+            .show_ui(ui, |ui| {
+                for v in [V::Default, V::First, V::Even] {
+                    ui.selectable_value(&mut variant, v, vlabel(v));
+                }
+            });
+    });
+    ctx.data_mut(|d| d.insert_temp(pick, (kind, variant)));
+    let source = word.section_hf_source(section, kind, variant);
+    let previous = section
+        .checked_sub(1)
+        .and_then(|i| word.section_hf_source(i, kind, variant));
+    let explicit = word.parts[0].sections[section]
+        .references
+        .iter()
+        .any(|(k, v, _)| k == kind.reference() && v == variant.key());
+    let unlocked = word.locked_reason.is_none();
+    let mut op = None;
+    let mut jump = None;
+    ui.horizontal_wrapped(|ui| {
+        if let Some((i, p)) = source {
+            ui.label(if i == section {
+                "Riêng phần này".into()
+            } else {
+                format!("Liên kết phần {}", i + 1)
+            });
+            let edit = ui.button("Chỉnh nội dung");
+            #[cfg(test)]
+            ctx.data_mut(|d| d.insert_temp(Id::new(("word-hf-action", id, "edit")), edit.rect));
+            if edit.clicked() {
+                jump = Some(p);
+            }
+        } else if explicit {
+            ui.weak("Liên kết không xác định");
+        } else {
+            ui.weak("Chưa có nội dung loại này");
+        }
+        if !explicit {
+            let text = if source.is_some() {
+                "Tách riêng (sao chép)"
+            } else {
+                "Tạo riêng trống"
+            };
+            let btn = ui.add_enabled(unlocked, Button::new(text));
+            #[cfg(test)]
+            ctx.data_mut(|d| d.insert_temp(Id::new(("word-hf-action", id, "separate")), btn.rect));
+            if btn.clicked() {
+                op = Some(false);
+            }
+        }
+    });
+    // Confirmation is scoped to the exact current and preceding reference
+    // selections; no automatic removal of an independent story.
+    if explicit && source.is_some() && previous.is_some() {
+        let check_id = Id::new((
+            "word-hf-confirm",
+            id,
+            section,
+            kind.reference(),
+            variant.key(),
+        ));
+        let current = (source, previous);
+        let mut confirmed = ctx
+            .data(|d| {
+                d.get_temp::<((Option<(usize, usize)>, Option<(usize, usize)>), bool)>(check_id)
+            })
+            .filter(|(old, _)| *old == current)
+            .is_some_and(|(_, v)| v);
+        ui.horizontal_wrapped(|ui| {
+            let checkbox = ui.add_enabled(
+                unlocked,
+                Checkbox::new(
+                    &mut confirmed,
+                    "Dùng nội dung phần trước; giữ phần cũ trong tệp",
+                ),
+            );
+            #[cfg(test)]
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::new(("word-hf-action", id, "confirm")), checkbox.rect)
+            });
+            let btn = ui.add_enabled(unlocked && confirmed, Button::new("Liên kết phần trước"));
+            #[cfg(test)]
+            ctx.data_mut(|d| d.insert_temp(Id::new(("word-hf-action", id, "link")), btn.rect));
+            if btn.clicked() {
+                op = Some(true);
+                confirmed = false;
+            }
+        });
+        ctx.data_mut(|d| d.insert_temp(check_id, (current, confirmed)));
+    }
+    if variant == V::First && !word.parts[0].sections[section].first_page {
+        ui.weak("Bật Trang đầu khác để sử dụng phần này.");
+    }
+    if variant == V::Even {
+        ui.weak("Chưa chỉnh thiết lập chẵn/lẻ toàn tệp; xem trước chẵn/lẻ chưa chính xác.");
+    }
+    if let Some(link) = op {
+        let result = if link {
+            word.link_section_hf(section, kind, variant, true)
+        } else {
+            word.separate_section_hf(section, kind, variant)
+        };
+        match result {
+            Ok(changed) => {
+                *dirty |= changed;
+                word.tool_notice = if changed {
+                    if link {
+                        "Đã liên kết; phần cũ vẫn còn trong tệp".into()
+                    } else {
+                        "Đã tạo đầu/chân trang riêng".into()
+                    }
+                } else {
+                    "Không có thay đổi".into()
+                };
+            }
+            Err(e) => word.tool_notice = e,
+        }
+    }
+    if let Some(p) = jump {
+        word.cancel_table_delete();
+        word.part_index = p;
+        word.page = 0;
+        word.table_view = None;
+        word.show_sections = false;
+        word.format_target = None;
+    }
 }
 
 // Approximate page surface: uses physical section dimensions, flow order,
