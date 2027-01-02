@@ -415,6 +415,13 @@ impl Office {
                         w.find_next();
                     }
                 }
+            } else if path == "--word-paper-inline-view" {
+                o.zoom = 0.85;
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        w.show_paper = true;
+                    }
+                }
             } else if path == "--word-paper-style-view" {
                 o.zoom = 0.86;
                 if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
@@ -1334,7 +1341,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α41");
+                        ui.weak("DT Office   /   Rust 2.0 α42");
                     });
                 });
             });

@@ -189,11 +189,11 @@ fn element_name(source: &str, root: roxmltree::Node<'_, '_>, local: &str) -> Res
     let (name, _, _) = xml_opening(&source[root.range()])?;
     Ok(word_child_name(&name, local))
 }
-fn part_rels(path: &str) -> Result<String> {
+pub(super) fn part_rels(path: &str) -> Result<String> {
     let (dir, name) = path.rsplit_once('/').ok_or("Đường dẫn part không rõ")?;
     Ok(format!("{dir}/_rels/{name}.rels"))
 }
-fn resolved_target(owner: &str, target: &str) -> Option<String> {
+pub(super) fn resolved_target(owner: &str, target: &str) -> Option<String> {
     if target.is_empty() || target.starts_with("//") || target.contains(['%', '\\', ':', '?', '#'])
     {
         return None;
@@ -390,7 +390,7 @@ fn clone_xml(
     }
     patch_xml_fragment(source, 0..source.len(), patches)
 }
-fn zip_with_changes(
+pub(super) fn zip_with_changes(
     bytes: &[u8],
     changed: &HashMap<String, String>,
     added: &[(String, String)],
@@ -601,7 +601,8 @@ impl WordDoc {
         let old_size = self
             .bytes
             .len()
-            .saturating_add(self.parts.iter().map(Part::snapshot_size).sum::<usize>());
+            .saturating_add(self.parts.iter().map(Part::snapshot_size).sum::<usize>())
+            .saturating_add(self.images.mem());
         if old_size > SNAPSHOT_LIMIT {
             return Err("Gói Word quá lớn để hoàn tác toàn phần".into());
         }
@@ -849,11 +850,14 @@ impl WordDoc {
         let new_size = next
             .bytes
             .len()
-            .saturating_add(next.parts.iter().map(Part::snapshot_size).sum::<usize>());
+            .saturating_add(next.parts.iter().map(Part::snapshot_size).sum::<usize>())
+            .saturating_add(next.images.mem());
         if new_size > SNAPSHOT_LIMIT {
             return Err("Gói Word sau đổi quá lớn để hoàn tác".into());
         }
+        self.images.clear_textures();
         let other = PackageState {
+            images: std::mem::replace(&mut self.images, next.images),
             bytes: std::mem::replace(&mut self.bytes, next.bytes),
             parts: std::mem::replace(&mut self.parts, next.parts),
             section_parts: std::mem::replace(&mut self.section_parts, next.section_parts),

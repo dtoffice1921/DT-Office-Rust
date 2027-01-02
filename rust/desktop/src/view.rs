@@ -615,9 +615,8 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
                         if word_empty_button(ui,word,id,part_index,idx,false) {
                             // Explicit action; keep the original empty XML until clicked.
                         } else if locked||!editable||(word.body_range.is_some()&&!word.parts[part_index].paragraphs[idx].continuous_editable()){
-                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty(){imported_readonly_label(ui,word,&word.parts[part_index].paragraphs[idx],None,zoom);}
+                            ui.weak("Chỉ đọc · giữ nguyên cấu trúc");if !plain.is_empty()||has_picture{imported_readonly_label(ui,word,part_index,&word.parts[part_index].paragraphs[idx],None,zoom);}
                             if has_page_break{ui.label("Ngắt trang thủ công · giữ nguyên");}
-                            if has_picture{ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");}
                             if has_equation {ui.label("Công thức Equation · giữ nguyên");if !tokens.is_empty(){ui.weak(format!("Ký hiệu gốc (không phải bố cục): {tokens}"));}}
                         }else if !word.show_runs&&word.parts[part_index].paragraphs[idx].continuous_editable(){
                             word_paragraph_editor(ui,word,id,part_index,idx,zoom,false,dirty);
@@ -1727,7 +1726,7 @@ fn word_paper_view(
             word.format_target = None;
         }
     });
-    ui.weak("Đo dòng theo style trực tiếp/kế thừa và phông trên máy; sửa đoạn dài qua trang. Bảng phức tạp, thụt lề/danh sách, đối tượng/ảnh/Equation, chẵn-lẻ và ngắt mềm/phần liên tục vẫn ước lượng; chưa dùng làm bản in.");
+    ui.weak("Đo dòng theo style trực tiếp/kế thừa và phông trên máy; sửa đoạn dài qua trang. Ảnh inline PNG/JPEG hiện thật (text cùng đoạn xếp theo thứ tự), bảng phức tạp, thụt lề/danh sách, shape/Equation, chẵn-lẻ và ngắt mềm/phần liên tục vẫn ước lượng; chưa dùng làm bản in.");
     let scale = zoom.clamp(0.25, 2.5) / 15.;
     let mut jump_hf = None;
     let mut jump_table = None;
@@ -1781,9 +1780,8 @@ fn word_paper_view(
                                         else{
                                             let p=&word.parts[0].paragraphs[idx];
                                             let plain=p.plain();
-                                            if !plain.is_empty(){imported_readonly_label(ui,word,p,None,zoom);}
+                                            if !plain.is_empty()||p.has_picture{imported_readonly_label(ui,word,0,p,None,zoom);}
                                             if p.has_page_break||p.page_break_before{ui.weak("Ngắt trang gốc");}
-                                            if p.has_picture{ui.label("Ảnh/hình/hộp văn bản · giữ nguyên");}
                                             if p.has_equation{ui.label(format!("Equation · {}",p.equation_tokens.join(" "))); }
                                             if p.runs.is_empty()&&!p.has_picture&&!p.has_equation&&!p.has_page_break{ui.add_space(10.*zoom);}
                                         }
@@ -1886,6 +1884,7 @@ fn word_paper_view(
 fn imported_readonly_label(
     ui: &mut Ui,
     word: &crate::word::WordDoc,
+    part: usize,
     p: &crate::word::Paragraph,
     values: Option<&[String]>,
     zoom: f32,
@@ -1896,27 +1895,92 @@ fn imported_readonly_label(
     if before > 0. {
         ui.add_space(before);
     }
-    let mut job = imported_run_job(
-        ui,
-        p,
-        &word.styles,
-        values,
-        None,
-        None,
-        ui.available_width().max(32.),
-        zoom,
-    );
-    job.halign = match para.alignment {
+    let align = match para.alignment {
         Some(crate::composer::Align::Center) => egui::Align::Center,
         Some(crate::composer::Align::Right) => egui::Align::Max,
         _ => egui::Align::Min,
     };
+    let draw = |ui: &mut Ui| {
+        let width = ui.available_width().max(32.);
+        let label = |ui: &mut Ui, range: std::ops::Range<usize>| {
+            if range.is_empty() {
+                return;
+            }
+            let mut job =
+                imported_run_job(ui, p, &word.styles, values, Some(range), None, width, zoom);
+            job.halign = align;
+            if !job.text.is_empty() {
+                ui.label(job);
+            }
+        };
+        let offsets = std::iter::once(0)
+            .chain(p.runs.iter().enumerate().scan(0usize, |n, (i, r)| {
+                *n += values
+                    .map_or(r.text.as_str(), |v| v[i].as_str())
+                    .chars()
+                    .count();
+                Some(*n)
+            }))
+            .collect::<Vec<_>>();
+        let mut start = 0usize;
+        for slot in &p.picture_slots {
+            let end = offsets[slot.before_run.min(p.runs.len())];
+            label(ui, start..end);
+            start = end;
+            if let Some(im) = &slot.picture {
+                let available = (width * 15. / zoom.max(0.25)).round().clamp(1., 86400.) as u32;
+                let (w, h) = im.fitted(available);
+                let size = vec2(w as f32 * zoom / 15., h as f32 * zoom / 15.);
+                if let Some(texture) = word.imported_image_texture(ui.ctx(), part, &im.rid) {
+                    let response = ui
+                        .allocate_ui_with_layout(
+                            vec2(width, size.y),
+                            Layout::top_down(align),
+                            |ui| {
+                                ui.add(
+                                    Image::new((texture.id(), size))
+                                        .maintain_aspect_ratio(false)
+                                        .fit_to_exact_size(size),
+                                )
+                            },
+                        )
+                        .inner
+                        .on_hover_text(format!(
+                            "{} · {:.2} × {:.2} cm · chỉ đọc{}",
+                            im.label,
+                            im.width_twips as f32 * 2.54 / 1440.,
+                            im.height_twips as f32 * 2.54 / 1440.,
+                            word.imported_image_info(part, &im.rid)
+                                .map(|((w, h), _)| format!(" · {w}×{h} px"))
+                                .unwrap_or_default()
+                        ));
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            Id::new(("word-inline-preview", part, im.rid.as_str())),
+                            response.rect,
+                        )
+                    });
+                    let _ = response;
+                    if w < im.width_twips {
+                        ui.weak("Ảnh vượt vùng; xem trước thu nhỏ, kích thước gốc giữ nguyên.");
+                    }
+                } else {
+                    ui.weak("Ảnh inline chưa giải mã được; media gốc giữ nguyên.");
+                }
+            } else {
+                ui.weak("Hình/ảnh phức tạp · giữ nguyên dữ liệu");
+            }
+        }
+        label(ui, start..offsets[p.runs.len()]);
+        if p.has_picture && (p.picture_other || p.picture_slots.is_empty()) {
+            ui.weak("Đối tượng/hình ảnh chưa hỗ trợ · giữ nguyên dữ liệu");
+        }
+    };
     if ui.visuals().dark_mode && !word.show_paper {
-        Frame::new().fill(Color32::WHITE).show(ui, |ui| {
-            ui.label(job);
-        });
+        Frame::new().fill(Color32::WHITE).show(ui, draw);
     } else {
-        ui.label(job);
+        draw(ui);
     }
     if after > 0. {
         ui.add_space(after);
@@ -1930,10 +1994,10 @@ fn word_paper_hf(ui: &mut Ui, word: &crate::word::WordDoc, part: usize, number: 
         .take(20)
     {
         let values = p.preview_page_runs(number);
-        if values.iter().any(|v| !v.is_empty()) {
-            imported_readonly_label(ui, word, p, Some(&values), zoom);
+        if values.iter().any(|v| !v.is_empty()) || p.has_picture {
+            imported_readonly_label(ui, word, part, p, Some(&values), zoom);
         }
-        if p.has_picture || p.has_equation {
+        if p.has_equation {
             ui.weak("Đối tượng đầu/chân trang · giữ nguyên");
         }
     }
@@ -3062,11 +3126,8 @@ fn word_cell_paragraph(
     let p = &word.parts[part].paragraphs[idx];
     if word.locked_reason.is_some() || !p.editable() || word.body_range.is_some() {
         let plain = p.plain();
-        if !plain.is_empty() {
-            imported_readonly_label(ui, word, p, None, zoom);
-        }
-        if p.has_picture {
-            ui.label("Ảnh / hình vẽ · giữ nguyên dữ liệu");
+        if !plain.is_empty() || p.has_picture {
+            imported_readonly_label(ui, word, part, p, None, zoom);
         }
         if p.has_equation {
             ui.label("Equation · giữ nguyên");

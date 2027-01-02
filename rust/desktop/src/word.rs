@@ -20,6 +20,9 @@ use std::{
     ops::Range,
 };
 pub use styles::{EffectiveParagraph, EffectiveRun, StyleSheet};
+#[path = "word_images.rs"]
+mod images;
+pub use images::PictureSlot;
 use zip::{ZipArchive, ZipWriter};
 
 type Result<T> = std::result::Result<T, String>;
@@ -832,6 +835,8 @@ impl ParagraphPieces {
 }
 #[derive(Debug)]
 pub struct Paragraph {
+    pub picture_slots: Vec<PictureSlot>,
+    pub picture_other: bool,
     preview_hint: Option<styles::ParaHint>,
     pub location: String,
     // Text inside drawings/text boxes or an AlternateContent branch is
@@ -2222,6 +2227,8 @@ fn parse_part(name: String, kind: Kind, source: String) -> Result<Part> {
                                     .is_some_and(|v| v != "restart")
                             });
                         paragraphs.push(Paragraph {
+                            picture_slots: vec![],
+                            picture_other: false,
                             preview_hint: None,
                             location,
                             embedded,
@@ -3453,6 +3460,7 @@ impl TextChange {
 }
 struct PackageState {
     bytes: Vec<u8>,
+    images: images::ImageStore,
     parts: Vec<Part>,
     section_parts: HashMap<String, usize>,
 }
@@ -3461,6 +3469,7 @@ impl PackageState {
         self.bytes
             .len()
             .saturating_add(self.parts.iter().map(Part::snapshot_size).sum::<usize>())
+            .saturating_add(self.images.mem())
     }
 }
 enum History {
@@ -3540,6 +3549,7 @@ struct TableDeletePlan {
 }
 pub struct WordDoc {
     bytes: Vec<u8>,
+    images: images::ImageStore,
     pub styles: StyleSheet,
     pub parts: Vec<Part>,
     pub locked_reason: Option<String>,
@@ -3672,9 +3682,11 @@ impl WordDoc {
                 Some("Tài liệu có bảo vệ chỉnh sửa; chỉ cho phép lưu bản sao nguyên vẹn.".into());
         }
         styles.note_hints(&parts);
+        let images = images::ImageStore::load(&mut z, &parts, &names);
         drop(z);
         Ok(Self {
             bytes,
+            images,
             styles,
             parts,
             locked_reason,
@@ -3783,6 +3795,9 @@ impl WordDoc {
     fn apply_history(&mut self, change: &mut History, forward: bool) {
         match change {
             History::Package(state) => {
+                self.images.clear_textures();
+                state.images.clear_textures();
+                std::mem::swap(&mut self.images, &mut state.images);
                 std::mem::swap(&mut self.bytes, &mut state.bytes);
                 std::mem::swap(&mut self.parts, &mut state.parts);
                 std::mem::swap(&mut self.section_parts, &mut state.section_parts);

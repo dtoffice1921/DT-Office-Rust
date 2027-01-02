@@ -236,6 +236,7 @@ pub(super) fn attach_hints(source: &str, paragraphs: &mut [Paragraph]) {
         else {
             continue;
         };
+        super::images::attach(p, pn, ns);
         let pp = child(pn, ns, "pPr");
         p.preview_hint = Some(ParaHint {
             style: pp

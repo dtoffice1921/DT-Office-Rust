@@ -162,11 +162,12 @@ pub fn cell_width(widths: &[u32], col: usize, span: usize) -> u32 {
         .sum::<u32>()
         .max(120)
 }
-fn text_height(p: &Paragraph, width: u32) -> u32 {
+fn text_height(word: &WordDoc, p: &Paragraph, width: u32) -> u32 {
+    let effective = word.styles.paragraph(p);
     let font = p
         .runs
         .iter()
-        .filter_map(|r| r.style.half_points)
+        .filter_map(|r| word.styles.run(&effective, r).half_points)
         .max()
         .unwrap_or(24) as u32
         * 10;
@@ -186,20 +187,41 @@ fn text_height(p: &Paragraph, width: u32) -> u32 {
     let lines = lines
         .saturating_add(count.div_ceil(chars).max(1))
         .min(100_000) as u32;
-    let spacing = p.spacing.as_deref();
+    let spacing = effective.spacing.as_ref();
     let line = spacing
         .and_then(|s| s.auto_line())
         .map_or(1.2, |v| (v as f32 / 240.).clamp(1., 4.));
-    let gaps = if p.contextual_spacing {
+    let gaps = if effective.contextual {
         0
     } else {
         spacing.and_then(|s| s.before()).unwrap_or(0) as u32
             + spacing.and_then(|s| s.after()).unwrap_or(0) as u32
     };
-    lines
-        .saturating_mul((font as f32 * line).ceil() as u32 + 40)
-        .saturating_add(gaps)
-        .saturating_add(if p.has_picture { 600 } else { 0 })
+    let image_height = p
+        .picture_slots
+        .iter()
+        .map(|s| s.picture.as_ref().map_or(320, |im| im.fitted(width).1))
+        .fold(0u32, u32::saturating_add);
+    let unsupported = if p.picture_other || p.has_picture && p.picture_slots.is_empty() {
+        320
+    } else {
+        0
+    };
+    let line_height = (font as f32 * line).ceil() as u32 + 40;
+    let text = if p.has_picture && p.plain().is_empty() {
+        0
+    } else {
+        lines
+            .saturating_add(if p.has_picture {
+                p.picture_slots.len() as u32
+            } else {
+                0
+            })
+            .saturating_mul(line_height)
+    };
+    text.saturating_add(gaps)
+        .saturating_add(image_height)
+        .saturating_add(unsupported)
         .saturating_add(if p.has_equation { 400 } else { 0 })
         .max(240)
 }
@@ -227,7 +249,7 @@ fn row_height(
             .map(|p| {
                 measure(p, cw)
                     .filter(|m| m.valid(p))
-                    .map_or_else(|| text_height(p, cw), |m| m.total())
+                    .map_or_else(|| text_height(word, p, cw), |m| m.total())
             })
             .fold(180u32, u32::saturating_add);
         let nested = body
@@ -465,7 +487,7 @@ pub fn pages_measured(
             continue;
         }
         let h = match item {
-            Item::Text(p) => text_height(&b.paragraphs[p], g.body_width()),
+            Item::Text(p) => text_height(word, &b.paragraphs[p], g.body_width()),
             Item::Row { table, row } => row_height(word, table, row, g.body_width(), &mut measure),
             Item::Fragment { .. } => unreachable!(),
         };
