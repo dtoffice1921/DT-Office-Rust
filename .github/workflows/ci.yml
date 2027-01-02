@@ -16,7 +16,7 @@ jobs:
       matrix:
         runner: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 75
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
     steps:
@@ -34,6 +34,17 @@ jobs:
       - name: Package native app
         shell: bash
         run: bash packaging/package.sh
+      - name: Smoke test packaged macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash packaging/macos-smoke.sh
+      - name: Upload macOS smoke evidence
+        if: always() && runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DT-Office-macOS-smoke
+          path: mac-smoke-report/
+          if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: DT-Office-${{ runner.os }}-${{ runner.arch }}

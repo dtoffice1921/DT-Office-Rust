@@ -1,5 +1,6 @@
 //! Preserve untouched ZIP members, relationships, pictures and formatting.
-//! For an existing file, only replace changed text inside individual paragraphs.
+//! For an existing presentation, only replace changed text inside individual paragraphs.
+//! Imported Word files use the safer run-based editor in word.rs.
 use quick_xml::{
     Reader,
     escape::{escape, unescape},
@@ -23,7 +24,7 @@ const LIMIT: u64 = 32 * 1024 * 1024;
 fn err(e: impl ToString) -> String {
     e.to_string()
 }
-fn read<R: Read + Seek>(z: &mut ZipArchive<R>, name: &str) -> Result<String> {
+pub(crate) fn read<R: Read + Seek>(z: &mut ZipArchive<R>, name: &str) -> Result<String> {
     let f = z.by_name(name).map_err(err)?;
     let mut xml = String::new();
     f.take(LIMIT + 1).read_to_string(&mut xml).map_err(err)?;
@@ -49,13 +50,13 @@ pub struct Package {
     parts: Vec<Part>,
 }
 
-fn spans(xml: &str, slides: bool) -> Result<Vec<Vec<Range<usize>>>> {
+fn spans(xml: &str) -> Result<Vec<Vec<Range<usize>>>> {
     let mut r = Reader::from_str(xml);
     let mut out = vec![];
     let mut p = Vec::new();
     let mut depth = 0;
-    let para = if slides { b"a:p" } else { b"w:p" };
-    let text = if slides { b"a:t" } else { b"w:t" };
+    let para = b"a:p";
+    let text = b"a:t";
     loop {
         match r.read_event().map_err(err)? {
             Event::Start(e) if e.name().as_ref() == para => depth += 1,
@@ -131,14 +132,10 @@ fn slide_names(pres: &str, rel: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 impl Package {
-    pub fn open(bytes: Vec<u8>, slides: bool) -> Result<(Self, Vec<String>)> {
+    pub fn open_slides(bytes: Vec<u8>) -> Result<(Self, Vec<String>)> {
         check(&bytes)?;
         let mut z = ZipArchive::new(Cursor::new(&bytes)).map_err(err)?;
-        let names = if slides {
-            slide_names(&read(&mut z, DECK)?, &read(&mut z, REL)?)?
-        } else {
-            vec![WORD.into()]
-        };
+        let names = slide_names(&read(&mut z, DECK)?, &read(&mut z, REL)?)?;
         let mut pages = Vec::new();
         let mut parts = Vec::new();
         let mut total = 0;
@@ -148,7 +145,7 @@ impl Package {
             if total > LIMIT as usize * 2 {
                 return Err("Tài liệu quá lớn".into());
             }
-            let paragraphs = spans(&xml, slides)?;
+            let paragraphs = spans(&xml)?;
             let lines = paragraphs
                 .iter()
                 .map(|p| decode(&xml, p))
@@ -208,16 +205,25 @@ impl Package {
     }
 }
 
-fn write(
+pub(crate) fn write(
+    bytes: &[u8],
+    changes: HashMap<String, String>,
+    out: &mut std::fs::File,
+) -> Result<()> {
+    write_with_media(bytes, changes, HashMap::new(), out)
+}
+pub(crate) fn write_with_media(
     bytes: &[u8],
     mut changes: HashMap<String, String>,
+    mut media: HashMap<String, std::sync::Arc<Vec<u8>>>,
     out: &mut std::fs::File,
 ) -> Result<()> {
     let mut z = ZipArchive::new(Cursor::new(bytes)).map_err(err)?;
     let mut w = ZipWriter::new(out);
     for i in 0..z.len() {
         let f = z.by_index(i).map_err(err)?;
-        if !changes.contains_key(f.name().map_err(err)?.as_ref()) {
+        let name = f.name().map_err(err)?;
+        if !changes.contains_key(name.as_ref()) && !media.contains_key(name.as_ref()) {
             w.raw_copy_file(f).map_err(err)?
         }
     }
@@ -228,6 +234,13 @@ fn write(
             .map_err(err)?;
         w.write_all(changes.remove(&name).unwrap().as_bytes())
             .map_err(err)?;
+    }
+    let mut names: Vec<_> = media.keys().cloned().collect();
+    names.sort();
+    for name in names {
+        w.start_file(&name, SimpleFileOptions::default())
+            .map_err(err)?;
+        w.write_all(&media.remove(&name).unwrap()).map_err(err)?;
     }
     w.finish().map_err(err)?;
     Ok(())
@@ -311,15 +324,15 @@ mod tests {
     }
     #[test]
     fn edit_keeps_formatting_and_unrelated_parts() {
-        let template = include_bytes!("../assets/blank.docx");
+        let template = include_bytes!("../assets/blank.pptx");
         let mut template_zip = ZipArchive::new(Cursor::new(template)).unwrap();
-        let xml=read(&mut template_zip,WORD).unwrap().replace("<w:p/>",r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Việt</w:t></w:r><w:r><w:t> Nam</w:t></w:r></w:p>"#);
+        let xml=read(&mut template_zip,SLIDE).unwrap().replace("</p:spTree>",r#"<a:p><a:r><a:rPr b="1"/><a:t>Việt</a:t></a:r><a:r><a:t> Nam</a:t></a:r></a:p></p:spTree>"#);
         let mut doc = tempfile::tempfile().unwrap();
         write(
             template,
             HashMap::from([
-                (WORD.into(), xml),
-                ("word/media/photo.bin".into(), "sample-media".into()),
+                (SLIDE.into(), xml),
+                ("ppt/media/photo.bin".into(), "sample-media".into()),
             ]),
             &mut doc,
         )
@@ -328,17 +341,17 @@ mod tests {
         doc.rewind().unwrap();
         let mut bytes = vec![];
         doc.read_to_end(&mut bytes).unwrap();
-        let (pkg, lines) = Package::open(bytes, false).unwrap();
+        let (pkg, lines) = Package::open_slides(bytes).unwrap();
         assert_eq!(lines, ["Việt Nam"]);
         let mut copy = tempfile::tempfile().unwrap();
         pkg.save(&["Việt Nam & Hà Nội".into()], &mut copy).unwrap();
         let mut zip = ZipArchive::new(copy).unwrap();
         assert_eq!(
-            read(&mut zip, "word/media/photo.bin").unwrap(),
+            read(&mut zip, "ppt/media/photo.bin").unwrap(),
             "sample-media"
         );
-        let xml = read(&mut zip, WORD).unwrap();
-        assert!(xml.contains("<w:b/>"));
+        let xml = read(&mut zip, SLIDE).unwrap();
+        assert!(xml.contains("b=\"1\""));
         assert!(xml.contains("&amp; Hà Nội"));
     }
 }
