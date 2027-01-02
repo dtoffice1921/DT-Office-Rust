@@ -2654,11 +2654,12 @@ fn blank_cell_xml(
     );
     patch_xml_fragment(&base.original, node.range(), patches)
 }
-fn cell_is_blank_deletable(
+fn cell_is_deletable(
     base: &Part,
     node: roxmltree::Node<'_, '_>,
     ns: &str,
     ids: Range<usize>,
+    allow_content: bool,
 ) -> bool {
     row_template_safe(node, ns)
         && !node
@@ -2666,9 +2667,10 @@ fn cell_is_blank_deletable(
             .filter(|n| n.is_element())
             .flat_map(|n| n.attributes())
             .any(row_identity)
-        && ids
-            .into_iter()
-            .all(|i| base.paragraphs[i].plain().is_empty())
+        && (allow_content
+            || ids
+                .into_iter()
+                .all(|i| base.paragraphs[i].plain().is_empty()))
 }
 fn blank_shape(node: roxmltree::Node<'_, '_>, ns: &str) -> bool {
     if !node.has_tag_name((ns, "p")) || !row_template_safe(node, ns) {
@@ -2889,6 +2891,20 @@ pub enum BodyFormat {
     Align(crate::composer::Align),
     Spacing(SpacingEdit),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableDeleteTarget {
+    Row(usize),
+    Column(usize),
+}
+struct TableDeletePlan {
+    part: usize,
+    table: usize,
+    target: TableDeleteTarget,
+    source: String,
+    next: Part,
+    nonempty: usize,
+    preview: Vec<String>,
+}
 pub struct WordDoc {
     bytes: Vec<u8>,
     pub parts: Vec<Part>,
@@ -2909,6 +2925,7 @@ pub struct WordDoc {
     pub pending_split: Option<(usize, usize, Range<usize>, bool, String, bool)>,
     pub pending_break_delete: Option<(usize, usize, usize, bool)>,
     pub pending_empty: Option<(usize, usize, bool)>,
+    table_delete: Option<TableDeletePlan>,
     pub reveal_split_focus: Option<(usize, usize, bool)>,
     pub reset_focus: bool,
     section_parts: HashMap<String, usize>,
@@ -3035,6 +3052,7 @@ impl WordDoc {
             pending_split: None,
             pending_break_delete: None,
             pending_empty: None,
+            table_delete: None,
             reveal_split_focus: None,
             reset_focus: false,
             section_parts,
@@ -3160,6 +3178,7 @@ impl WordDoc {
         self.apply_changes(std::slice::from_ref(&change), true);
         Self::push_history(&mut self.undo, History::Runs(vec![change]));
         self.redo.clear();
+        self.table_delete = None;
         Ok(true)
     }
     pub fn edit_paragraph(
@@ -3192,6 +3211,7 @@ impl WordDoc {
         self.apply_changes(&changes, true);
         Self::push_history(&mut self.undo, History::Runs(changes));
         self.redo.clear();
+        self.table_delete = None;
         Ok(true)
     }
     pub fn style_runs(
@@ -3309,6 +3329,7 @@ impl WordDoc {
         let other = Box::new(std::mem::replace(&mut self.parts[part], next));
         Self::push_history(&mut self.undo, History::Part { index: part, other });
         self.redo.clear();
+        self.table_delete = None;
         self.reset_focus = true;
         self.format_target = None;
         self.clear_body_range();
@@ -3329,6 +3350,17 @@ impl WordDoc {
         row: usize,
         insert_after: Option<bool>,
     ) -> Result<bool> {
+        let next = self.build_table_row(part, table, row, insert_after, false)?;
+        self.install_verified_part(part, next)
+    }
+    fn build_table_row(
+        &self,
+        part: usize,
+        table: usize,
+        row: usize,
+        insert_after: Option<bool>,
+        allow_content: bool,
+    ) -> Result<Part> {
         let base = self.table_base(part)?;
         let layout = base.tables.get(table).ok_or("Không có bảng")?;
         if row >= layout.rows.len()
@@ -3386,7 +3418,7 @@ impl WordDoc {
             {
                 return Err("Hàng có định danh đoạn gốc; chưa xóa để tránh mất liên kết".into());
             }
-            if ids.clone().any(|i| !base.paragraphs[i].plain().is_empty()) {
+            if !allow_content && ids.clone().any(|i| !base.paragraphs[i].plain().is_empty()) {
                 return Err("Chỉ xóa hàng hoàn toàn trống; chưa xóa hàng có nội dung".into());
             }
             let mut output = base.original.clone();
@@ -3469,7 +3501,7 @@ impl WordDoc {
                 }
             }
         }
-        self.install_verified_part(part, next)
+        Ok(next)
     }
     // Move a boundary between two fixed-width columns. Keep total table width,
     // patch only numeric w:w attributes on grid and all matched cells.
@@ -3573,6 +3605,17 @@ impl WordDoc {
         col: usize,
         insert_after: Option<bool>,
     ) -> Result<bool> {
+        let next = self.build_table_column(part, table, col, insert_after, false)?;
+        self.install_verified_part(part, next)
+    }
+    fn build_table_column(
+        &self,
+        part: usize,
+        table: usize,
+        col: usize,
+        insert_after: Option<bool>,
+        allow_content: bool,
+    ) -> Result<Part> {
         let base = self.table_base(part)?;
         let layout = base.tables.get(table).ok_or("Không có bảng")?;
         let cols = layout.widths.len();
@@ -3693,9 +3736,9 @@ impl WordDoc {
                 patches.push((pos..pos, copy));
                 patches.push((ws[col].clone(), kept.to_string()));
             } else {
-                if !cell_is_blank_deletable(&base, node, ns, ids.clone()) {
+                if !cell_is_deletable(&base, node, ns, ids.clone(), allow_content) {
                     return Err(
-                        "Chỉ xóa cột hoàn toàn trống, không định danh hoặc cấu trúc phức tạp"
+                        "Không xóa ô có định danh/cấu trúc phức tạp hoặc nội dung chưa xác nhận"
                             .into(),
                     );
                 }
@@ -3811,7 +3854,110 @@ impl WordDoc {
                 }
             }
         }
-        self.install_verified_part(part, next)
+        Ok(next)
+    }
+    // Precompute the same strictly checked XML patch that blank deletion uses,
+    // but do not install it. Only a confirmation on this exact source may
+    // install the verified result; changing any part/history cancels the plan.
+    pub fn prepare_table_delete(
+        &mut self,
+        part: usize,
+        table: usize,
+        target: TableDeleteTarget,
+    ) -> Result<()> {
+        self.table_delete = None;
+        let base = self.table_base(part)?;
+        let layout = base.tables.get(table).ok_or("Không có bảng")?;
+        let cells: Vec<&CellLayout> = match target {
+            TableDeleteTarget::Row(row) => layout
+                .rows
+                .get(row)
+                .ok_or("Không có hàng")?
+                .cells
+                .iter()
+                .collect(),
+            TableDeleteTarget::Column(col) => layout
+                .rows
+                .iter()
+                .map(|r| r.cells.get(col).ok_or_else(|| "Không có cột".to_owned()))
+                .collect::<Result<_>>()?,
+        };
+        let mut nonempty = 0;
+        let mut preview = vec![];
+        for cell in cells {
+            let paragraphs = cell
+                .paragraphs
+                .iter()
+                .map(|i| base.paragraphs[*i].plain())
+                .collect::<Vec<_>>();
+            if paragraphs.iter().all(String::is_empty) {
+                continue;
+            }
+            let mut text = paragraphs.join("\n");
+            // Count whitespace-only content as data, but make it visible.
+            nonempty += 1;
+            if preview.len() < 4 {
+                if text.trim().is_empty() {
+                    text = "[khoảng trắng]".into();
+                }
+                let excerpt: String = text
+                    .chars()
+                    .take(60)
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                preview.push(if text.chars().count() > 60 {
+                    format!("{excerpt}…")
+                } else {
+                    excerpt
+                });
+            }
+        }
+        let next = match target {
+            TableDeleteTarget::Row(row) => self.build_table_row(part, table, row, None, true)?,
+            TableDeleteTarget::Column(col) => {
+                self.build_table_column(part, table, col, None, true)?
+            }
+        };
+        if next.snapshot_size() > SNAPSHOT_LIMIT {
+            return Err("Phần Word sau đổi quá lớn".into());
+        }
+        self.table_delete = Some(TableDeletePlan {
+            part,
+            table,
+            target,
+            source: base.original,
+            next,
+            nonempty,
+            preview,
+        });
+        Ok(())
+    }
+    pub fn table_delete_summary(
+        &self,
+    ) -> Option<(usize, usize, TableDeleteTarget, usize, &[String])> {
+        self.table_delete
+            .as_ref()
+            .map(|p| (p.part, p.table, p.target, p.nonempty, p.preview.as_slice()))
+    }
+    pub fn cancel_table_delete(&mut self) {
+        self.table_delete = None;
+    }
+    pub fn confirm_table_delete(
+        &mut self,
+        part: usize,
+        table: usize,
+        target: TableDeleteTarget,
+    ) -> Result<bool> {
+        let plan = self
+            .table_delete
+            .take()
+            .ok_or("Xác nhận đã hết hiệu lực; chọn lại hàng/cột")?;
+        if (plan.part, plan.table, plan.target) != (part, table, target)
+            || self.table_base(part)?.original != plan.source
+        {
+            return Err("Tài liệu hoặc vùng chọn đã đổi; chọn lại hàng/cột".into());
+        }
+        self.install_verified_part(part, plan.next)
     }
     // Cheap candidate test for the explicit UI action. Exact XML is checked
     // again on invocation, including fields, merge continuation and props.
@@ -4144,6 +4290,7 @@ impl WordDoc {
                 },
             );
             self.redo.clear();
+            self.table_delete = None;
         } else {
             self.parts[0] = old;
         }
@@ -4209,6 +4356,7 @@ impl WordDoc {
         self.apply_changes(&changes, true);
         Self::push_history(&mut self.undo, History::Runs(changes));
         self.redo.clear();
+        self.table_delete = None;
         Ok(true)
     }
     fn format_partial(
@@ -4382,6 +4530,7 @@ impl WordDoc {
         let other = Box::new(std::mem::replace(&mut self.parts[part], next));
         Self::push_history(&mut self.undo, History::Part { index: part, other });
         self.redo.clear();
+        self.table_delete = None;
         Ok(true)
     }
     // Enter / multiline plain text inserts actual sibling paragraphs. All
@@ -4716,6 +4865,7 @@ impl WordDoc {
         let other = Box::new(std::mem::replace(&mut self.parts[part], next));
         Self::push_history(&mut self.undo, History::Part { index: part, other });
         self.redo.clear();
+        self.table_delete = None;
         self.format_target = None;
         self.search_hit = None;
         Ok(extra)
@@ -4834,6 +4984,7 @@ impl WordDoc {
         let other = Box::new(std::mem::replace(&mut self.parts[part], next));
         Self::push_history(&mut self.undo, History::Part { index: part, other });
         self.redo.clear();
+        self.table_delete = None;
         self.format_target = None;
         self.search_hit = None;
         Ok(position)
@@ -5019,6 +5170,7 @@ impl WordDoc {
         let other = Box::new(std::mem::replace(&mut self.parts[part], next));
         Self::push_history(&mut self.undo, History::Part { index: part, other });
         self.redo.clear();
+        self.table_delete = None;
         self.format_target = None;
         self.search_hit = None;
         Ok(caret)
@@ -5132,6 +5284,7 @@ impl WordDoc {
         let other = Box::new(std::mem::replace(&mut self.parts[part], next));
         Self::push_history(&mut self.undo, History::Part { index: part, other });
         self.redo.clear();
+        self.table_delete = None;
         Ok(true)
     }
     pub fn can_undo(&self) -> bool {
@@ -5141,6 +5294,7 @@ impl WordDoc {
         !self.redo.is_empty()
     }
     pub fn undo(&mut self) -> bool {
+        self.table_delete = None;
         let Some(mut edits) = self.undo.pop() else {
             return false;
         };
@@ -5151,6 +5305,7 @@ impl WordDoc {
         true
     }
     pub fn redo(&mut self) -> bool {
+        self.table_delete = None;
         let Some(mut edits) = self.redo.pop() else {
             return false;
         };
@@ -5247,6 +5402,7 @@ impl WordDoc {
             self.apply_changes(&changes, true);
             Self::push_history(&mut self.undo, History::Runs(changes));
             self.redo.clear();
+            self.table_delete = None;
         }
         Ok(count)
     }
@@ -5769,6 +5925,225 @@ mod tests {
         assert!(w.edit_table_column(0, 0, 0, Some(true)).is_err());
         assert_eq!(save(&w).unwrap(), bytes);
         assert!(!w.can_undo());
+    }
+    #[test]
+    fn confirmed_table_deletion_is_atomic_and_target_bound() {
+        let bytes = include_bytes!("../tests/data/ordinary-table.docx").to_vec();
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        let row = TableDeleteTarget::Row(0);
+        let col = TableDeleteTarget::Column(0);
+        assert!(w.edit_table_row(0, 0, 0, None).is_err());
+        assert!(w.edit_table_column(0, 0, 0, None).is_err());
+        w.prepare_table_delete(0, 0, row).unwrap();
+        let (_, _, _, count, preview) = w.table_delete_summary().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(preview, ["Đại lượng", "Đơn vị"]);
+        assert_eq!(save(&w).unwrap(), bytes);
+        assert!(!w.can_undo());
+        assert!(w.confirm_table_delete(0, 0, col).is_err());
+        assert_eq!(save(&w).unwrap(), bytes);
+        w.prepare_table_delete(0, 0, row).unwrap();
+        w.cancel_table_delete();
+        assert!(w.confirm_table_delete(0, 0, row).is_err());
+        w.prepare_table_delete(0, 0, col).unwrap();
+        let idx = w.parts[0].tables[0].rows[0].cells[0].paragraphs[0];
+        w.edit_run(0, idx, 0, "Thay đổi".into()).unwrap();
+        assert!(w.confirm_table_delete(0, 0, col).is_err());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), bytes);
+        w.prepare_table_delete(0, 0, col).unwrap();
+        assert!(w.redo());
+        assert!(w.undo());
+        assert!(w.confirm_table_delete(0, 0, col).is_err());
+        // Confirmed deletion is one history step and retains independent dirt.
+        w.edit_run(0, 0, 0, "Tiêu đề mới".into()).unwrap();
+        let before = save(&w).unwrap();
+        w.prepare_table_delete(0, 0, col).unwrap();
+        assert_eq!(
+            w.table_delete_summary().unwrap().4,
+            ["Đại lượng", "Quãng đường"]
+        );
+        assert!(w.confirm_table_delete(0, 0, col).unwrap());
+        let after = save(&w).unwrap();
+        assert_eq!(w.parts[0].tables[0].widths, vec![5760]);
+        assert_eq!(w.parts[0].paragraphs[0].plain(), "Tiêu đề mới");
+        assert!(w.confirm_table_delete(0, 0, col).is_err());
+        assert!(w.undo());
+        assert_eq!(save(&w).unwrap(), before);
+        assert!(w.redo());
+        assert_eq!(save(&w).unwrap(), after);
+        assert!(w.prepare_table_delete(0, 0, col).is_err()); // last column
+        assert!(w.prepare_table_delete(0, 1, row).is_err()); // merged/nested
+    }
+    #[test]
+    fn confirmed_table_deletion_refuses_ids_fields_and_width_mismatch() {
+        let src = include_bytes!("../tests/data/ordinary-table.docx").to_vec();
+        let xml = member(&src, MAIN);
+        let target = TableDeleteTarget::Row(0);
+        // Fixture root declares w14; attach an ID to the selected paragraph.
+        let id = xml.clone();
+        let start = id.find("Đại lượng").unwrap();
+        let p = id[..start].rfind("<w:p>").unwrap();
+        let id = format!("{}<w:p w14:paraId=\"ABCDEF12\">{}", &id[..p], &id[p + 5..]);
+        let field = xml.replacen(
+            "Đại lượng</w:t></w:r>",
+            "Đại lượng</w:t></w:r><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
+            1,
+        );
+        for broken in [id, field] {
+            let bytes = fixture(&broken, None);
+            let mut w = WordDoc::open(bytes.clone()).unwrap();
+            assert!(w.prepare_table_delete(0, 0, target).is_err());
+            assert!(
+                w.prepare_table_delete(0, 0, TableDeleteTarget::Column(0))
+                    .is_err()
+            );
+            assert_eq!(save(&w).unwrap(), bytes);
+            assert!(!w.can_undo());
+        }
+        let bad = xml.replacen(
+            "w:type=\"dxa\" w:w=\"2592\"",
+            "w:type=\"dxa\" w:w=\"2550\"",
+            1,
+        );
+        assert_ne!(bad, xml);
+        let bytes = fixture(&bad, None);
+        let mut w = WordDoc::open(bytes.clone()).unwrap();
+        assert!(
+            w.prepare_table_delete(0, 0, TableDeleteTarget::Column(0))
+                .is_err()
+        );
+        assert_eq!(save(&w).unwrap(), bytes);
+    }
+    #[test]
+    fn confirmed_table_deletion_gui_save() {
+        use eframe::egui;
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Rect};
+        let td = tempfile::tempdir().unwrap();
+        let source = td.path().join("table.docx");
+        let bytes = include_bytes!("../tests/data/ordinary-table.docx");
+        std::fs::write(&source, bytes).unwrap();
+        let mut doc = crate::document::Document::open(351, &source).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        w.table_view = Some(0);
+        let ctx = egui::Context::default();
+        let render = |doc: &mut crate::document::Document, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| crate::view::document(ctx, doc, 1., true).unwrap(),
+            );
+        };
+        let click = |doc: &mut crate::document::Document, id: Id| {
+            render(doc, vec![]);
+            render(doc, vec![]);
+            let pos = ctx.data(|d| d.get_temp::<Rect>(id)).unwrap().center();
+            render(doc, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    doc,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            render(doc, vec![]);
+        };
+        let row_id = Id::new(("word-table-delete-request", 351u64, "row"));
+        let col_id = Id::new(("word-table-delete-request", 351u64, "column"));
+        let cancel = Id::new(("word-table-delete-cancel", 351u64));
+        let yes = Id::new(("word-table-delete-confirm", 351u64));
+        click(&mut doc, row_id);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(w.table_delete_summary().unwrap().3, 2);
+        assert_eq!(save(w).unwrap(), bytes);
+        assert!(!doc.dirty);
+        click(&mut doc, cancel);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert!(w.table_delete_summary().is_none());
+        assert_eq!(save(w).unwrap(), bytes);
+        assert!(!doc.dirty);
+        click(&mut doc, row_id);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        w.table_view = None;
+        render(&mut doc, vec![]);
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.table_delete_summary().is_none());
+        w.table_view = Some(0);
+        click(&mut doc, row_id);
+        click(&mut doc, yes);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(w.parts[0].tables[0].rows.len(), 1, "{}", w.tool_notice);
+        assert!(doc.dirty);
+        let row_path = td.path().join("row-deleted.docx");
+        doc.save(&row_path).unwrap();
+        let row_after = std::fs::read(&row_path).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        assert_eq!(save(w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(save(w).unwrap(), row_after);
+        assert!(w.undo());
+        click(&mut doc, col_id);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(
+            w.table_delete_summary().unwrap().4,
+            ["Đại lượng", "Quãng đường"]
+        );
+        click(&mut doc, yes);
+        let crate::document::Content::Word(w) = &doc.content else {
+            panic!()
+        };
+        assert_eq!(w.parts[0].tables[0].widths, vec![5760], "{}", w.tool_notice);
+        let col_path = td.path().join("column-deleted.docx");
+        doc.save(&col_path).unwrap();
+        let col_after = std::fs::read(&col_path).unwrap();
+        let crate::document::Content::Word(w) = &mut doc.content else {
+            panic!()
+        };
+        assert!(w.undo());
+        assert_eq!(save(w).unwrap(), bytes);
+        assert!(w.redo());
+        assert_eq!(save(w).unwrap(), col_after);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        if let Ok(dir) = std::env::var("DT_WORD_DELETE_SMOKE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join("row-deleted.docx"),
+                row_after,
+            )
+            .unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join("column-deleted.docx"),
+                col_after,
+            )
+            .unwrap();
+        }
     }
     #[test]
     fn ordinary_column_gui_insert_delete_type_save() {

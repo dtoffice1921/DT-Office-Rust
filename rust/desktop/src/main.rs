@@ -428,6 +428,17 @@ impl Office {
                         }
                     }
                 }
+            } else if path == "--word-table-delete-preview" {
+                if let Some(d) = o.current.and_then(|i| o.docs.get_mut(i)) {
+                    if let Content::Word(w) = &mut d.content {
+                        w.table_view = Some(0);
+                        if let Err(e) =
+                            w.prepare_table_delete(0, 0, word::TableDeleteTarget::Row(0))
+                        {
+                            w.tool_notice = e;
+                        }
+                    }
+                }
             } else if path == "--save-dialog" {
                 o.new("docx");
                 o.startup_dialog = Some(true);
@@ -1245,10 +1256,12 @@ impl eframe::App for Office {
         }
         self.chrome(ctx);
         for (n, doc) in self.docs.iter_mut().enumerate() {
-            if self.current != Some(n)
-                && let Content::Pdf(pdf) = &mut doc.content
-            {
-                pdf.release_inactive();
+            if self.current != Some(n) {
+                match &mut doc.content {
+                    Content::Pdf(pdf) => pdf.release_inactive(),
+                    Content::Word(word) => word.cancel_table_delete(),
+                    _ => {}
+                }
             }
         }
         if let Some(i) = self.current {
@@ -1268,7 +1281,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α34");
+                        ui.weak("DT Office   /   Rust 2.0 α35");
                     });
                 });
             });

@@ -406,6 +406,16 @@ pub fn document(ctx: &Context, d: &mut Document, zoom: f32, sidebar: bool) -> Re
 fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32, dirty: &mut bool) {
     const PER_PAGE: usize = 30;
     if word
+        .table_delete_summary()
+        .is_some_and(|(part, table, _, _, _)| {
+            part != word.part_index || word.table_view != Some(table) || word.show_paper
+        })
+        || (word.table_delete_summary().is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
+    {
+        word.cancel_table_delete();
+    }
+    if word
         .format_target
         .as_ref()
         .is_some_and(|(part, idx, _, grid)| {
@@ -557,7 +567,10 @@ fn word_view(ctx: &Context, word: &mut crate::word::WordDoc, id: u64, zoom: f32,
             }
             if word.parts[part_index].sections.len()>25{ui.weak("Chỉ hiển thị 25 phần đầu; tất cả phần vẫn được giữ nguyên.");}
             });
-            if let Some(target)=jump{word.part_index=target;word.page=0;word.table_view=None;word.show_sections=false;word.format_target=None;return;}
+            if let Some(target)=jump{word.cancel_table_delete();word.part_index=target;word.page=0;word.table_view=None;word.show_sections=false;word.format_target=None;return;}
+        }
+        if word.table_delete_summary().is_some_and(|(part, table, _, _, _)| part != word.part_index || word.table_view != Some(table) || word.show_paper) {
+            word.cancel_table_delete();
         }
         if word.show_paper && part_index==0 {
             word_paper_view(ui,word,id,zoom,dirty);
@@ -969,6 +982,7 @@ fn word_table_tools(
     table: usize,
     dirty: &mut bool,
 ) {
+    use crate::word::TableDeleteTarget;
     let layout = &word.parts[part].tables[table];
     let rows = layout.rows.len();
     let cols = layout.widths.len();
@@ -1005,6 +1019,8 @@ fn word_table_tools(
         Row(Option<bool>),
         Column(Option<bool>),
         Resize(i32),
+        PrepareDelete(TableDeleteTarget),
+        ConfirmDelete(TableDeleteTarget),
     }
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
@@ -1036,6 +1052,16 @@ fn word_table_tools(
             if b.clicked() {
                 action = Some(TableAction::Row(operation));
             }
+        }
+        let b = ui.add_enabled(
+            rows > 1 && word.locked_reason.is_none(),
+            Button::new("Xóa hàng…"),
+        );
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new(("word-table-delete-request", id, "row")), b.rect));
+        if b.clicked() {
+            action = Some(TableAction::PrepareDelete(TableDeleteTarget::Row(row)));
         }
         ui.separator();
         ui.label("Cột");
@@ -1071,6 +1097,17 @@ fn word_table_tools(
                 action = Some(TableAction::Column(operation));
             }
         }
+        let b = ui.add_enabled(
+            cols > 1 && word.locked_reason.is_none(),
+            Button::new("Xóa cột…"),
+        );
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new(("word-table-delete-request", id, "column")), b.rect)
+        });
+        if b.clicked() {
+            action = Some(TableAction::PrepareDelete(TableDeleteTarget::Column(col)));
+        }
         for (label, delta) in [("− 0,5 cm", -280), ("+ 0,5 cm", 280)] {
             let b = ui.add_enabled(cols > 1 && word.locked_reason.is_none(), Button::new(label));
             #[cfg(test)]
@@ -1082,12 +1119,64 @@ fn word_table_tools(
             }
         }
     });
-    ui.weak("Chèn hàng/cột trống theo mẫu; chèn cột chia đôi bề rộng, xóa cột trống bù cột bên cạnh. Chỉ xóa hàng/cột trống; tổng rộng bảng cố định giữ nguyên. Bảng gộp/lồng/phức tạp được bảo vệ.");
+    ui.weak("Chèn hàng/cột trống theo mẫu; chèn cột chia đôi bề rộng, xóa cột trống bù cột bên cạnh. Xóa hàng/cột có chữ cần xác nhận; tổng rộng bảng cố định giữ nguyên. Bảng gộp/lồng/phức tạp được bảo vệ.");
+    if let Some((p, t, target, count, preview)) = word.table_delete_summary() {
+        let selected = match target {
+            TableDeleteTarget::Row(r) => r == row,
+            TableDeleteTarget::Column(c) => c == col,
+        };
+        if p != part || t != table || !selected || action.is_some() {
+            word.cancel_table_delete();
+        } else {
+            let title = match target {
+                TableDeleteTarget::Row(r) => format!("Xóa hàng {} của bảng {}?", r + 1, table + 1),
+                TableDeleteTarget::Column(c) => {
+                    format!("Xóa cột {} của bảng {}?", c + 1, table + 1)
+                }
+            };
+            let mut cancel = false;
+            ui.group(|ui| {
+                ui.colored_label(Color32::from_rgb(190, 100, 25), title);
+                ui.label(format!(
+                    "Sẽ xóa {count} ô có nội dung. Có thể hoàn tác; tệp gốc không đổi."
+                ));
+                for text in preview {
+                    ui.label(text);
+                }
+                if count > preview.len() {
+                    ui.weak(format!("Và {} ô khác", count - preview.len()));
+                }
+                let b = ui.button("Hủy xóa");
+                #[cfg(test)]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(Id::new(("word-table-delete-cancel", id)), b.rect));
+                if b.clicked() {
+                    cancel = true;
+                }
+                let b = ui.button("Xác nhận xóa");
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(Id::new(("word-table-delete-confirm", id)), b.rect)
+                });
+                if b.clicked() {
+                    action = Some(TableAction::ConfirmDelete(target));
+                }
+            });
+            if cancel {
+                word.cancel_table_delete();
+                action = None;
+            }
+        }
+    }
     if let Some(action) = action {
         let result = match action {
             TableAction::Row(op) => word.edit_table_row(part, table, row, op),
             TableAction::Column(op) => word.edit_table_column(part, table, col, op),
             TableAction::Resize(delta) => word.resize_table_column(part, table, col, delta),
+            TableAction::PrepareDelete(target) => word
+                .prepare_table_delete(part, table, target)
+                .map(|_| false),
+            TableAction::ConfirmDelete(target) => word.confirm_table_delete(part, table, target),
         };
         match result {
             Ok(changed) => {
@@ -1107,7 +1196,14 @@ fn word_table_tools(
                         }
                         col = col.min(word.parts[part].tables[table].widths.len() - 1);
                     }
-                    TableAction::Resize(_) => {}
+                    TableAction::ConfirmDelete(TableDeleteTarget::Row(_)) => {
+                        row = row.min(word.parts[part].tables[table].rows.len() - 1);
+                        word.table_page = row / 12;
+                    }
+                    TableAction::ConfirmDelete(TableDeleteTarget::Column(_)) => {
+                        col = col.min(word.parts[part].tables[table].widths.len() - 1);
+                    }
+                    TableAction::Resize(_) | TableAction::PrepareDelete(_) => {}
                 }
                 ui.ctx().memory_mut(|m| {
                     if let Some(f) = m.focused() {
@@ -1141,6 +1237,7 @@ fn word_table_view(
                 .button(format!("Về bảng {} · hàng {} · ô {}", p + 1, r + 1, c + 1))
                 .clicked()
             {
+                word.cancel_table_delete();
                 word.table_view = Some(p);
                 word.table_page = r / ROWS;
                 word.format_target = None;
