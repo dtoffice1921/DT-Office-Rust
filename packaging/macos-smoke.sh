@@ -160,6 +160,11 @@ DT_WORD_HORIZONTAL_SMOKE_DIR="$work/horizontal" cargo +stable test --locked --ma
 python3 packaging/ordinary-horizontal-check.py "$work/horizontal"
 run_case horizontal_merged "$work/horizontal/horizontal-merged.docx" --word-table-view
 run_case horizontal_split "$work/horizontal/horizontal-split.docx" --word-table-view
+DT_WORD_RECTANGLE_SMOKE_DIR="$work/rectangle" cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::rectangle_merge_split_gui_save -- --nocapture
+python3 packaging/ordinary-rectangle-check.py "$work/rectangle"
+run_case vertical_merged "$work/rectangle/vertical-merged.docx" --word-table-view
+run_case rectangle_merged "$work/rectangle/rectangle-merged.docx" --word-table-view
+run_case rectangle_split "$work/rectangle/rectangle-split.docx" --word-table-view
 python3 packaging/docx-smoke.py create "$work/sample.docx"
 DT_WORD_SMOKE_INPUT="$work/sample.docx" DT_WORD_SMOKE_OUTPUT="$work/sample-edited.docx" \
   cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace word::tests::optional_independent_fixture -- --nocapture

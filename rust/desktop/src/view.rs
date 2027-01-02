@@ -989,7 +989,7 @@ fn word_table_tools(
     if rows == 0 || cols == 0 {
         return;
     }
-    let horizontal = part == 0
+    let rectangle = part == 0
         && layout.parent.is_none()
         && (1..=64).contains(&cols)
         && (1..=256).contains(&rows)
@@ -1001,15 +1001,25 @@ fn word_table_tools(
             r.before == 0
                 && r.after == 0
                 && r.cells.iter().map(|c| c.span).sum::<usize>() == cols
-                && r.cells.iter().all(|c| c.span > 0 && c.vertical.is_none())
+                && r.cells.iter().all(|c| {
+                    c.span > 0
+                        && c.vertical
+                            .as_deref()
+                            .is_none_or(|v| matches!(v, "restart" | "continue"))
+                })
         });
+    let horizontal = rectangle
+        && layout
+            .rows
+            .iter()
+            .all(|r| r.cells.iter().all(|c| c.vertical.is_none()));
     let ordinary = horizontal
         && layout
             .rows
             .iter()
             .all(|r| r.cells.len() == cols && r.cells.iter().all(|c| c.span == 1));
-    if !horizontal {
-        ui.weak("Không đổi cấu trúc bảng gộp, lồng hoặc lệch lưới; chỉ sửa chữ an toàn.");
+    if !rectangle {
+        ui.weak("Không đổi cấu trúc bảng lồng, lệch lưới hoặc phức tạp; chỉ sửa chữ an toàn.");
         return;
     }
     let key = Id::new(("word-table-structure", id, part, table));
@@ -1027,6 +1037,7 @@ fn word_table_tools(
         PrepareDelete(TableDeleteTarget),
         ConfirmDelete(TableDeleteTarget),
         Horizontal(bool),
+        Rectangle(Option<(usize, usize)>),
     }
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
@@ -1142,7 +1153,10 @@ fn word_table_tools(
                 ("Gộp với ô phải", true, i + 1 < cells.len()),
                 ("Tách ô theo lưới", false, c.span > 1),
             ] {
-                let b = ui.add_enabled(enabled && word.locked_reason.is_none(), Button::new(label));
+                let b = ui.add_enabled(
+                    horizontal && enabled && word.locked_reason.is_none(),
+                    Button::new(label),
+                );
                 #[cfg(test)]
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(Id::new(("word-table-horizontal", id, label)), b.rect)
@@ -1156,7 +1170,70 @@ fn word_table_tools(
             ui.weak("Chọn cột đầu của ô gộp để gộp/tách.");
         }
     });
-    ui.weak("Chèn hàng/cột trống theo mẫu; chèn cột chia đôi bề rộng, xóa cột trống bù cột bên cạnh. Xóa hàng/cột có chữ cần xác nhận; tổng rộng bảng cố định giữ nguyên. Chỉ gộp/tách ngang bảng cố định tương thích; bảng lồng/gộp dọc/phức tạp được bảo vệ.");
+    let rect_key = Id::new(("word-table-rectangle", id, part, table));
+    let (mut high, mut wide) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(usize, usize)>(rect_key))
+        .unwrap_or((2, 1));
+    high = high.clamp(1, rows - row);
+    wide = wide.clamp(1, cols - col);
+    ui.horizontal_wrapped(|ui| {
+        let cells = &word.parts[part].tables[table].rows[row].cells;
+        let mut at = 0;
+        let sel = cells.iter().find(|c| {
+            let found = at == col;
+            at += c.span;
+            found
+        });
+        let can_merge = sel.is_some_and(|c| c.vertical.is_none())
+            && rows - row >= 2
+            && word.locked_reason.is_none();
+        ui.label("Vùng gộp từ ô đã chọn:");
+        ui.add_enabled(
+            can_merge,
+            DragValue::new(&mut high)
+                .range(1..=rows - row)
+                .suffix(" hàng"),
+        );
+        ui.add_enabled(
+            can_merge,
+            DragValue::new(&mut wide)
+                .range(1..=cols - col)
+                .suffix(" cột"),
+        );
+        let b = ui.add_enabled(
+            can_merge && high >= 2 && high * wide <= 256,
+            Button::new("Gộp vùng dọc/chữ nhật"),
+        );
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                Id::new(("word-table-rectangle-action", id, "merge")),
+                b.rect,
+            )
+        });
+        if b.clicked() {
+            action = Some(TableAction::Rectangle(Some((high, wide))));
+        }
+        let b = ui.add_enabled(
+            sel.is_some_and(|c| c.vertical.as_deref() == Some("restart"))
+                && word.locked_reason.is_none(),
+            Button::new("Tách vùng gộp"),
+        );
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                Id::new(("word-table-rectangle-action", id, "split")),
+                b.rect,
+            )
+        });
+        if b.clicked() {
+            action = Some(TableAction::Rectangle(None));
+        }
+        ui.weak("Giữ mọi đoạn; gộp vào ô đầu, tách theo lưới.");
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(rect_key, (high, wide)));
+    ui.weak("Chèn hàng/cột trống theo mẫu; chèn cột chia đôi bề rộng, xóa cột trống bù cột bên cạnh. Xóa hàng/cột có chữ cần xác nhận; tổng rộng bảng cố định giữ nguyên. Gộp/tách ngang hoặc vùng dọc/chữ nhật bảng cố định tương thích; ô tiếp nối chỉ đọc, bảng lồng/phức tạp được bảo vệ.");
     if let Some((p, t, target, count, preview)) = word.table_delete_summary() {
         let selected = match target {
             TableDeleteTarget::Row(r) => r == row,
@@ -1217,6 +1294,9 @@ fn word_table_tools(
             TableAction::Horizontal(merge) => {
                 word.edit_table_horizontal(part, table, row, col, merge)
             }
+            TableAction::Rectangle(extent) => {
+                word.edit_table_rectangle(part, table, row, col, extent)
+            }
         };
         match result {
             Ok(changed) => {
@@ -1245,7 +1325,8 @@ fn word_table_tools(
                     }
                     TableAction::Resize(_)
                     | TableAction::PrepareDelete(_)
-                    | TableAction::Horizontal(_) => {}
+                    | TableAction::Horizontal(_)
+                    | TableAction::Rectangle(_) => {}
                 }
                 ui.ctx().memory_mut(|m| {
                     if let Some(f) = m.focused() {
@@ -1301,7 +1382,7 @@ fn word_table_view(
             word.format_target = None;
         }
     });
-    ui.weak("Lưới ô gốc, sửa đoạn liên tục hoặc mảnh chữ. Gộp dọc được đánh dấu; bảng lồng mở riêng. Đổi cấu trúc bảng thường/gộp ngang an toàn qua công cụ trên.");
+    ui.weak("Lưới ô gốc, sửa đoạn liên tục hoặc mảnh chữ. Gộp dọc được đánh dấu; bảng lồng mở riêng. Đổi cấu trúc bảng thường/gộp ngang/dọc an toàn qua công cụ trên.");
     let start = word.table_page * ROWS;
     let end = (start + ROWS).min(rows);
     let widths = word.parts[part].tables[table].widths.clone();

@@ -1281,7 +1281,7 @@ impl eframe::App for Office {
                         }
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.weak("DT Office   /   Rust 2.0 α36");
+                        ui.weak("DT Office   /   Rust 2.0 α37");
                     });
                 });
             });
